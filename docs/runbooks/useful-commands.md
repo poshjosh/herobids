@@ -10,6 +10,24 @@ staging
 
 ## local
 
+Run from the herobids repo root. Traderton is a sibling checkout (`../traderton`).
+
+```sh
+cd ../traderton
+docker compose up -d --build boundary
+curl -s localhost:8080/health/ready
+```
+
+```sh
+export NPM_TOKEN="$(grep -E '^//npm\.pkg\.github\.com/:_authToken=' "$HOME/.npmrc" | head -1 | cut -d= -f2-)"
+docker compose -f docker-compose.yaml -f docker-compose.dev.yaml -f docker/xstack.override.yml up -d --build api worker
+```
+
+```sh
+docker compose -f docker-compose.yaml -f docker-compose.dev.yaml -f docker/xstack.override.yml ps
+docker compose -f docker-compose.yaml -f docker-compose.dev.yaml -f docker/xstack.override.yml logs --tail=100 worker
+```
+
 ```sh
 infra/hetzner/scripts/setup-env.sh --env staging --file infra/hetzner/.env.staging
 ```

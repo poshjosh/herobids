@@ -154,6 +154,19 @@ export class InstanceEventPublisher {
     await this.redis.expire(replyKey, 60);
   }
 
+  /**
+   * Publish the outcome of a create_and_start or start manage_bot request so the
+   * bot tool can BLPOP it. `accepted` means the boundary accepted the action.
+   */
+  async publishManageBotReply(
+    requestMessageId: string,
+    result: { status: 'accepted'; botId?: string } | { status: 'error' | 'rejected'; code: string; message: string },
+  ): Promise<void> {
+    const replyKey = `agent:bot:reply:${requestMessageId}`;
+    await this.redis.lpush(replyKey, JSON.stringify(result));
+    await this.redis.expire(replyKey, 60);
+  }
+
   async publishPeerSendReply(requestMessageId: string, result: PeerSendResult): Promise<void> {
     const replyKey = `agent:peer-send:reply:${requestMessageId}`;
     await this.redis.lpush(replyKey, JSON.stringify(result));

@@ -955,9 +955,13 @@ describe('AgentMessageBroker', () => {
 
       const result = await brokerWithBot.processInbound(makeManageBotEnvelope());
       expect(result.accepted).toBe(false);
-      // Ownership gate (herobids-side authz) blocks BEFORE any boundary call.
+      // Ownership gate (herobids-side authz) blocks BEFORE any boundary call, but the
+      // agent is still told the create did not happen.
       expect(invokeAndAwait).not.toHaveBeenCalled();
-      expect((eventPublisher as any).emitInstanceStatus).not.toHaveBeenCalled();
+      expect((eventPublisher as any).emitInstanceStatus).toHaveBeenCalledWith(
+        'agent-123',
+        expect.objectContaining({ reason: expect.stringMatching(/^bot_create_and_start_failed: /) }),
+      );
     });
 
     it('no longer enforces a client-side maxBots limit — Traderton owns the limit', async () => {
@@ -1012,8 +1016,47 @@ describe('AgentMessageBroker', () => {
       // The failure code is surfaced in the processing error.
       expect(result.error).toMatch(/risk\.exceeded/);
       expect(invokeAndAwait).toHaveBeenCalledTimes(1);
-      // No running status is emitted on a rejected create.
-      expect((eventPublisher as any).emitInstanceStatus).not.toHaveBeenCalled();
+      // The agent is told the create failed, with the boundary code, so it does not
+      // assume the bot exists and retry blindly.
+      expect((eventPublisher as any).emitInstanceStatus).toHaveBeenCalledTimes(1);
+      expect((eventPublisher as any).emitInstanceStatus).toHaveBeenCalledWith(
+        'agent-123',
+        expect.objectContaining({
+          status: 'running',
+          reason: expect.stringMatching(/^bot_create_and_start_failed: .*risk\.exceeded/),
+        }),
+      );
+    });
+
+    it('reports a rejected start_bot to the agent as a failed status', async () => {
+      const botRepo = {
+        isConnectionOwnedBy: vi.fn().mockResolvedValue(true),
+      };
+      const { boundary, invokeAndAwait } = makeBoundary({
+        kind: 'failure', requestId: 'r', correlationId: 'c', code: 'not_found.resource', message: 'no such bot', retryable: false,
+      });
+
+      const brokerWithBot = new AgentMessageBroker(
+        {} as any,
+        agentRepo as any,
+        decisionHandler,
+        sessionManager,
+        eventPublisher,
+        ...(makeBoundaryBrokerArgs(botRepo, boundary) as [any]),
+      );
+
+      const result = await brokerWithBot.processInbound(
+        makeManageBotEnvelope({ messageId: 'msg-start-1', payload: { action: 'start', botId: 'bot-1' } }),
+      );
+      expect(result.accepted).toBe(false);
+      expect(invokeAndAwait).toHaveBeenCalledTimes(1);
+      expect((eventPublisher as any).emitInstanceStatus).toHaveBeenCalledWith(
+        'agent-123',
+        expect.objectContaining({
+          status: 'running',
+          reason: expect.stringMatching(/^bot_start_failed: .*not_found\.resource/),
+        }),
+      );
     });
 
     it('forwards create_and_start risk.maxOrderNotional unchanged (no local capital clamp)', async () => {
@@ -1192,7 +1235,10 @@ describe('AgentMessageBroker', () => {
 
       expect(result.accepted).toBe(false);
       expect(result.error).toMatch(/not_found\.resource/);
-      expect((eventPublisher as any).emitInstanceStatus).not.toHaveBeenCalled();
+      expect((eventPublisher as any).emitInstanceStatus).toHaveBeenCalledWith(
+        'agent-123',
+        expect.objectContaining({ reason: expect.stringMatching(/^bot_start_failed: .*not_found\.resource/) }),
+      );
     });
 
     it('adjusts config over the boundary adjust_bot_config with the partial config + subject', async () => {
@@ -2120,6 +2166,122 @@ describe('manage_bot create_and_start — LLM inheritance (bug-report 001)', () 
     const params = forwardedStrategyParams(invokeAndAwait);
     expect(params?.['provider']).toBeUndefined();
     expect(params?.['model']).toBeUndefined();
+  });
+
+  describe('synchronous reply to the bot tool', () => {
+    function makeReplyPublisher() {
+      return { ...mockEventPublisher(), publishManageBotReply: vi.fn().mockResolvedValue(undefined) };
+    }
+
+    function makeReplyBroker(publisher: ReturnType<typeof makeReplyPublisher>, boundaryResult?: ExternalBackendClientResult) {
+      const agentRepo = makeLlmAgentRepo();
+      agentRepo.getActiveSession.mockResolvedValue({ id: 'sess-001', status: 'running' });
+      agentRepo.getUserAiModelConfig.mockResolvedValue(null);
+      const { boundary } = makeBoundary(boundaryResult);
+      return new AgentMessageBroker(
+        {} as any,
+        agentRepo as any,
+        mockDecisionHandler(),
+        mockSessionManager(),
+        publisher as any,
+        ...(makeBoundaryBrokerArgs(makeBotRepo(), boundary) as [any]),
+      );
+    }
+
+    it('replies accepted with the botId when the boundary creates the bot', async () => {
+      const publisher = makeReplyPublisher();
+      const broker = makeReplyBroker(publisher, { kind: 'success', requestId: 'r', correlationId: 'c', payload: { botId: 'bot-9' } });
+
+      await broker.processInbound(makeLlmManageBotEnvelope({ requestMessageId: 'req-1' }));
+
+      expect(publisher.publishManageBotReply).toHaveBeenCalledWith('req-1', { status: 'accepted', botId: 'bot-9' });
+    });
+
+    it('replies error with the boundary failure when the create is rejected', async () => {
+      const publisher = makeReplyPublisher();
+      const broker = makeReplyBroker(publisher, {
+        kind: 'failure', requestId: 'r', correlationId: 'c', code: 'validation.invalid_payload', message: 'bad config', retryable: false,
+      });
+
+      await broker.processInbound(makeLlmManageBotEnvelope({ requestMessageId: 'req-2' }));
+
+      expect(publisher.publishManageBotReply).toHaveBeenCalledWith('req-2', expect.objectContaining({
+        status: 'error',
+        code: 'bot_action_failed',
+        message: expect.stringContaining('validation.invalid_payload'),
+      }));
+    });
+
+    it('does not reply when the request carries no requestMessageId', async () => {
+      const publisher = makeReplyPublisher();
+      const broker = makeReplyBroker(publisher);
+
+      await broker.processInbound(makeLlmManageBotEnvelope());
+
+      expect(publisher.publishManageBotReply).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('early denials reply to the bot tool', () => {
+    function makeDenialBroker(agentOverrides: Record<string, unknown> = {}, sessionActive = true) {
+      const redis = { lpush: vi.fn().mockResolvedValue(1), expire: vi.fn().mockResolvedValue(1) };
+      const agentRepo = makeLlmAgentRepo(agentOverrides);
+      agentRepo.getActiveSession.mockResolvedValue({ id: 'sess-001', status: 'running' });
+      agentRepo.isActiveSession.mockResolvedValue(sessionActive);
+      agentRepo.getUserAiModelConfig.mockResolvedValue(null);
+      const { boundary, invokeAndAwait } = makeBoundary();
+      const broker = new AgentMessageBroker(
+        redis as any,
+        agentRepo as any,
+        mockDecisionHandler(),
+        mockSessionManager(),
+        { ...mockEventPublisher(), publishManageBotReply: vi.fn().mockResolvedValue(undefined) } as any,
+        ...(makeBoundaryBrokerArgs(makeBotRepo(), boundary) as [any]),
+      );
+      return { broker, redis, invokeAndAwait };
+    }
+
+    function replyBody(redis: { lpush: ReturnType<typeof vi.fn> }): Record<string, unknown> {
+      return JSON.parse(redis.lpush.mock.calls[0]![1] as string) as Record<string, unknown>;
+    }
+
+    it('replies rejected invalid_payload to the bot reply key', async () => {
+      const { broker, redis, invokeAndAwait } = makeDenialBroker();
+      const envelope = { ...makeLlmManageBotEnvelope(), payload: { requestMessageId: 'req-bad' } };
+
+      const result = await broker.processInbound(envelope);
+
+      expect(result).toEqual({ accepted: false, error: 'invalid_payload' });
+      expect(redis.lpush).toHaveBeenCalledWith('agent:bot:reply:req-bad', expect.any(String));
+      expect(redis.expire).toHaveBeenCalledWith('agent:bot:reply:req-bad', 60);
+      expect(replyBody(redis)).toEqual(expect.objectContaining({ status: 'rejected', code: 'invalid_payload' }));
+      expect(invokeAndAwait).not.toHaveBeenCalled();
+    });
+
+    it('replies rejected stale_session to the bot reply key', async () => {
+      const { broker, redis, invokeAndAwait } = makeDenialBroker({}, false);
+
+      const result = await broker.processInbound(makeLlmManageBotEnvelope({ requestMessageId: 'req-stale' }));
+
+      expect(result).toEqual({ accepted: false, error: 'stale_session' });
+      expect(redis.lpush).toHaveBeenCalledWith('agent:bot:reply:req-stale', expect.any(String));
+      expect(replyBody(redis)).toEqual(expect.objectContaining({ status: 'rejected', code: 'stale_session' }));
+      expect(invokeAndAwait).not.toHaveBeenCalled();
+    });
+
+    it('replies rejected capability_denied to the bot reply key when manage_bot is disabled', async () => {
+      const { broker, redis, invokeAndAwait } = makeDenialBroker({
+        toolPolicy: { manage_bot: { capability: 'manage_bot', tier: 'brokered', enabled: false, limits: { maxPerMinute: 5, maxConcurrent: 1, timeoutMs: 30_000 } } },
+      });
+
+      const result = await broker.processInbound(makeLlmManageBotEnvelope({ requestMessageId: 'req-off' }));
+
+      expect(result.accepted).toBe(false);
+      expect(result.error).toMatch(/^capability_denied:/);
+      expect(redis.lpush).toHaveBeenCalledWith('agent:bot:reply:req-off', expect.any(String));
+      expect(replyBody(redis)).toEqual(expect.objectContaining({ status: 'rejected', code: result.error }));
+      expect(invokeAndAwait).not.toHaveBeenCalled();
+    });
   });
 });
 

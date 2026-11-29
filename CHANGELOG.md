@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+### Changed
+- `create_bot` and `start_bot` wait for the trading boundary's result (up to 40 seconds) before returning. The agent gets the created `botId`, or the boundary's rejection message, in the same tool result. On timeout the tool reports `bot_reply_timeout` (outcome unknown) and the agent must not retry blindly. `create_bot` still creates and starts the bot; "accepted" means the start is queued, not confirmed running. `stop_bot` and `adjust_bot_config` are still asynchronous. See `docs/bug-reports/2026/11/29/002-create-bot-reports-success-before-validation.md`.
+### Fixed
+- `create_bot` and `adjust_bot_config` accept only the keys the trading boundary accepts in `config.risk`. The tool parameters and the `get_schema` output both derive from the strict `BotRiskSchema`. Before, unknown keys such as `takeProfitPct` passed validation and were advertised as allowed, so every bot creation was rejected by the boundary. Not yet confirmed live.
+- A failed `manage_bot` action (create, start, stop or adjust) now reaches the agent as a `bot_<action>_failed` platform status carrying the trading boundary's message. Before, the agent saw only "submitted" and retried `create_bot` while the boundary rejected every attempt. Not yet confirmed live; see `docs/bug-reports/2026/11/29/002-create-bot-reports-success-before-validation.md` (still OPEN until tested).
+- Tool schemas advertise `additionalProperties: false` for strict objects, so the schema the agent sees matches what validation accepts. Denials before the bot handler runs (invalid payload, stale session, capability disabled or denied) now reply to the waiting `create_bot`, `start_bot` or `stop_bot` call instead of leaving it to time out.
+- The AI config generator no longer suggests `takeProfitPct` under `risk`; it is listed under `strategy.params`. See `docs/bug-reports/2026/11/29/001-ai-config-generator-suggests-takeprofitpct-under-risk.md`.
 
 ## v0.11.6 - 2026-11-27
 

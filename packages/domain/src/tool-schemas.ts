@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  BotRiskSchema,
   StrategySchema,
 } from './config/schema.js';
 
@@ -44,6 +45,9 @@ function zodToJsonSchemaSimple(zodSchema: z.ZodType): Record<string, unknown> {
     };
     if (required.length > 0) {
       result['required'] = required;
+    }
+    if ((zodSchema as unknown as { _def: { unknownKeys?: string } })._def.unknownKeys === 'strict') {
+      result['additionalProperties'] = false;
     }
     return result;
   }
@@ -267,40 +271,24 @@ function buildSchemaRegistry(): Record<string, SchemaEntry> {
   },
 
   'create_bot.config.risk': {
-    schema: zodToJsonSchemaSimple(
-      z.object({
-        maxPositionSizePct: z.number().min(0).max(100).optional(),
-        stopLossPct: z.number().min(0).optional(),
-        takeProfitPct: z.number().min(0).optional(),
-        maxDrawdownPct: z.number().min(0).max(100).optional(),
-        maxLeverage: z.number().min(1).optional(),
-      }).passthrough()
-    ),
+    schema: zodToJsonSchemaSimple(BotRiskSchema),
     example: {
       maxPositionSizePct: 25,
       stopLossPct: 5,
-      takeProfitPct: 15,
       maxDrawdownPct: 20,
+      maxOrderNotional: 500,
     },
     version: '1.0.0',
-    description: 'Risk configuration for bots. Controls position sizing, stop-loss, take-profit, and drawdown limits. The engine applies additional platform-level caps from operator config.',
+    description: 'Risk configuration for bots. Only these keys are accepted (unknown keys are rejected): maxPositionSizePct, maxOpenPositions, stopLossPct, stopLossCooldownMs, dailyMaxLossPct, maxDrawdownPct, maxNewPositionsPerDay, avoidParabolicMovePct, maxOrderNotional. The engine applies additional platform-level caps from operator config.',
   },
 
   'adjust_bot_config.config.risk': {
-    schema: zodToJsonSchemaSimple(
-      z.object({
-        maxPositionSizePct: z.number().min(0).max(100).optional(),
-        stopLossPct: z.number().min(0).optional(),
-        takeProfitPct: z.number().min(0).optional(),
-        maxDrawdownPct: z.number().min(0).max(100).optional(),
-        maxLeverage: z.number().min(1).optional(),
-      }).passthrough()
-    ),
+    schema: zodToJsonSchemaSimple(BotRiskSchema),
     example: {
       stopLossPct: 3,
     },
     version: '1.0.0',
-    description: 'Partial risk configuration update for adjust_bot_config. Only include fields to change. Unspecified fields keep current values.',
+    description: 'Partial risk configuration update for adjust_bot_config. Only include fields to change, using the same accepted keys as create_bot.config.risk. Unspecified fields keep current values.',
   },
 
   'publish_artifact.location': {

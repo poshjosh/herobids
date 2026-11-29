@@ -170,8 +170,8 @@ export async function aiRoutes(
     const systemPrompt = `You are a trading strategy configuration assistant.
 Given a user's description, generate a JSON object representing a trading bot configuration.
 The config must include these sections: strategy, risk, execution.
-- strategy: { preset, params } where preset is one of: momentum, dca, range, swing, scalper, contrarian
-- risk: { maxPositionSizePct, stopLossPct, takeProfitPct }
+- strategy: { preset, params } where preset is one of: momentum, dca, range, swing, scalper, contrarian. Take-profit belongs in params as takeProfitPct.
+- risk: { maxPositionSizePct, stopLossPct, dailyMaxLossPct }
 - execution: { mode } where mode is one of: paper, shadow, live
 
 Respond with ONLY a valid JSON object, no prose.`;

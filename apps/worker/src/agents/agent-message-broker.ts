@@ -206,6 +206,7 @@ export class AgentMessageBroker {
     const payloadResult = payloadSchema.safeParse(envelope.payload);
     if (!payloadResult.success) {
       logger.warn({ type: envelope.type, errors: payloadResult.error.issues }, 'Invalid payload');
+      await this.pushDenialReply(envelope, { status: 'rejected', code: 'invalid_payload', message: 'Invalid payload' });
       return { accepted: false, error: 'invalid_payload' };
     }
 
@@ -229,6 +230,7 @@ export class AgentMessageBroker {
       const runtimeSessionId = envelope.correlationId;
       if (!runtimeSessionId) {
         logger.warn({ agentId: effectiveAgentId, type: envelope.type }, 'Agent message missing correlationId — rejected');
+        await this.pushDenialReply(envelope, { status: 'rejected', code: 'missing_session_id', message: 'Agent message missing session id' });
         return { accepted: false, error: 'missing_session_id' };
       }
       const isActive = await this.agentRepo.isActiveSession(effectiveAgentId, runtimeSessionId);
@@ -237,6 +239,7 @@ export class AgentMessageBroker {
           { agentId: effectiveAgentId, sessionId: runtimeSessionId, type: envelope.type },
           'Stale session message rejected at broker boundary',
         );
+        await this.pushDenialReply(envelope, { status: 'rejected', code: 'stale_session', message: 'Agent session is no longer active' });
         return { accepted: false, error: 'stale_session' };
       }
     }
@@ -269,19 +272,14 @@ export class AgentMessageBroker {
         }, 'Capability policy denied');
 
         // Push a denial reply to the Redis reply key so the tool's blpop doesn't time out.
-        const replyKey = this.extractDenialReplyKey(envelope);
-        if (replyKey) {
-          const replyPayload = JSON.stringify({
-            status: 'rejected',
-            code: `capability_denied:${denied.reason}`,
-            message: denied.message,
-            retryAfterMs: denied.retryAfterMs,
-            limit: denied.limit,
-            used: denied.used,
-          });
-          await this.redis.lpush(replyKey, replyPayload);
-          await this.redis.expire(replyKey, 60);
-        }
+        await this.pushDenialReply(envelope, {
+          status: 'rejected',
+          code: `capability_denied:${denied.reason}`,
+          message: denied.message,
+          retryAfterMs: denied.retryAfterMs,
+          limit: denied.limit,
+          used: denied.used,
+        });
 
         return { accepted: false, error: `capability_denied:${denied.reason}` };
       }
@@ -355,13 +353,19 @@ export class AgentMessageBroker {
           );
           break;
 
-        case AGENT_MESSAGE_TYPES.MANAGE_BOT:
-          await this.handleManageBot(
-            effectiveAgentId,
-            envelope,
-            envelope.payload as unknown as ManageBotPayload,
-          );
+        case AGENT_MESSAGE_TYPES.MANAGE_BOT: {
+          const botPayload = envelope.payload as unknown as ManageBotPayload;
+          try {
+            const outcome = await this.handleManageBot(effectiveAgentId, envelope, botPayload);
+            await this.replyManageBot(envelope, { status: 'accepted', ...(outcome?.botId ? { botId: outcome.botId } : {}) });
+          } catch (err) {
+            const message = (err instanceof Error ? err.message : 'Unknown error').slice(0, 500);
+            await this.replyManageBot(envelope, { status: 'error', code: 'bot_action_failed', message });
+            await this.notifyManageBotFailed(effectiveAgentId, botPayload, err);
+            throw err;
+          }
           break;
+        }
 
         // c4.9i: the BOT_QUERY receive path is dead — nothing publishes
         // `agent.bot.query` (agents read bots/analytics/positions over the
@@ -899,7 +903,7 @@ export class AgentMessageBroker {
     // The inbound messageId: persisted (agent_messages) before routing, and one
     // manage_bot message makes exactly one lifecycle write (D18).
     idempotencyKey: string,
-  ): Promise<ExternalBackendClientResult> {
+  ): Promise<Extract<ExternalBackendClientResult, { kind: 'success' }>> {
     if (!this.sideEffectBoundary) {
       throw new Error('Trading boundary is not configured — bot lifecycle actions are unavailable.');
     }
@@ -926,7 +930,56 @@ export class AgentMessageBroker {
     throw new Error(`Bot ${toolName} outcome unknown — no terminal outcome within the deadline (requestId ${result.requestId}).`);
   }
 
-  private async handleManageBot(agentId: string, envelope: MessageEnvelope, payload: ManageBotPayload): Promise<void> {
+  /**
+   * Tells the agent a manage_bot action failed. The success path already emits
+   * an instance.status (bot_created / bot_started); without this the agent only
+   * sees "submitted" and retries. The reason is shown to the model on its next tick.
+   * Publish errors are logged and swallowed so the original failure still propagates.
+   */
+  private async notifyManageBotFailed(agentId: string, payload: ManageBotPayload, err: unknown): Promise<void> {
+    const message = err instanceof Error ? err.message : 'Unknown error';
+    try {
+      await this.eventPublisher.emitInstanceStatus(agentId, {
+        status: 'running',
+        reason: `bot_${payload.action}_failed: ${message}`.slice(0, 500),
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (publishErr) {
+      logger.error({ agentId, err: publishErr }, 'Failed to notify agent of manage_bot failure');
+    }
+  }
+
+  /**
+   * Replies to a manage_bot request that carries a requestMessageId so the bot tool
+   * can BLPOP the outcome. Best-effort: a publish failure must not change the result
+   * of the action itself.
+   */
+  private async replyManageBot(
+    envelope: MessageEnvelope,
+    reply: Parameters<InstanceEventPublisher['publishManageBotReply']>[1],
+  ): Promise<void> {
+    const requestMessageId = (envelope.payload as { requestMessageId?: string } | null)?.requestMessageId;
+    if (!requestMessageId) return;
+    try {
+      await this.eventPublisher.publishManageBotReply(requestMessageId, reply);
+    } catch (publishErr) {
+      logger.error({ requestMessageId, err: publishErr }, 'Failed to publish manage_bot reply');
+    }
+  }
+
+  /** Pushes a rejection to the envelope's reply key, if its type has one, so the tool's BLPOP returns at once. Best-effort: a failed write must not change the rejection. */
+  private async pushDenialReply(envelope: MessageEnvelope, body: Record<string, unknown>): Promise<void> {
+    const replyKey = this.extractDenialReplyKey(envelope);
+    if (!replyKey) return;
+    try {
+      await this.redis.lpush(replyKey, JSON.stringify(body));
+      await this.redis.expire(replyKey, 60);
+    } catch (err) {
+      logger.error({ replyKey, err }, 'Failed to push denial reply');
+    }
+  }
+
+  private async handleManageBot(agentId: string, envelope: MessageEnvelope, payload: ManageBotPayload): Promise<{ botId?: string } | undefined> {
     const agent = await this.agentRepo.getAgent(agentId);
     if (!agent) throw new Error('Agent not found');
 
@@ -1044,10 +1097,11 @@ export class AgentMessageBroker {
       if (!connection.resolvedVenueAccountId) {
         throw new Error(`Trading connection ${connection.connectionId} has no resolved venue account`);
       }
-      await this.invokeBotLifecycle('create_bot', {
+      const created = await this.invokeBotLifecycle('create_bot', {
         venueAccountId: connection.resolvedVenueAccountId,
         config: rawConfig,
       }, subject, envelope.messageId);
+      const createdBotId = (created.payload as { botId?: unknown } | null | undefined)?.botId;
 
       logger.info({ agentId: agent.id }, 'Agent created bot via manage_bot (boundary)');
 
@@ -1059,7 +1113,7 @@ export class AgentMessageBroker {
         reason: 'bot_created',
         updatedAt: new Date().toISOString(),
       });
-      return;
+      return typeof createdBotId === 'string' ? { botId: createdBotId } : undefined;
     }
 
     if (payload.action === 'start') {
@@ -1076,7 +1130,7 @@ export class AgentMessageBroker {
         reason: 'bot_started',
         updatedAt: new Date().toISOString(),
       });
-      return;
+      return { botId: payload.botId };
     }
 
     if (payload.action === 'stop') {
@@ -1765,12 +1819,16 @@ export class AgentMessageBroker {
    * synchronous replies. Returns undefined for fire-and-forget messages.
    */
   private extractDenialReplyKey(envelope: MessageEnvelope): string | undefined {
-    const payload = envelope.payload as Record<string, unknown>;
+    const payload = (envelope.payload ?? {}) as Record<string, unknown>;
 
     switch (envelope.type) {
       case AGENT_MESSAGE_TYPES.DECISION_SUBMIT: {
         const decisionId = payload.decisionId as string | undefined;
         return decisionId ? `agent:decision:reply:${decisionId}` : undefined;
+      }
+      case AGENT_MESSAGE_TYPES.MANAGE_BOT: {
+        const requestMessageId = payload.requestMessageId as string | undefined;
+        return requestMessageId ? `agent:bot:reply:${requestMessageId}` : undefined;
       }
       case AGENT_MESSAGE_TYPES.MANAGE_AGENT_SKILLS: {
         const requestMessageId = payload.requestMessageId as string | undefined;

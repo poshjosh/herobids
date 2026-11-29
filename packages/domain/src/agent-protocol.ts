@@ -201,6 +201,8 @@ export const ManageBotPayloadSchema = z.object({
   botId: z.string().min(1).optional(),
   /** Human-readable summary of why this action is being taken */
   rationale: z.string().max(500).optional(),
+  /** Set by the tool for create_and_start and start: the broker replies on agent:bot:reply:<id>. */
+  requestMessageId: z.string().min(1).optional(),
 });
 
 export type ManageBotPayload = z.infer<typeof ManageBotPayloadSchema>;

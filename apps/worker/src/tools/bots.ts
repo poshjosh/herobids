@@ -1,11 +1,85 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { AgentTool, ToolResult, ToolContext } from '@herobids/domain';
-import { AGENT_MESSAGE_TYPES } from '@herobids/domain';
+import { AGENT_MESSAGE_TYPES, BotRiskSchema } from '@herobids/domain';
 import { convertZodToJsonSchema } from './registry.js';
 import { mapReadResultToToolResult } from './external-backend-result.js';
+import { parseBrokerDenialReply } from './tool-errors.js';
 import { createLogger } from '../logger.js';
 
 const logger = createLogger('tools:bots');
+
+/** The broker waits up to 30 s for the trading boundary; the extra 10 s covers stream latency. */
+const BOT_REPLY_TIMEOUT_S = 40;
+
+/**
+ * Sends a create_and_start or start request and waits for the broker's answer, so the
+ * tool reports the boundary's outcome rather than just that the request was queued.
+ */
+async function submitManageBot(
+  ctx: ToolContext,
+  action: 'create_and_start' | 'start',
+  fields: { botId?: string; connectionId?: string; config?: Record<string, unknown>; rationale?: string },
+): Promise<ToolResult> {
+  if (!ctx.publishToInbound || typeof ctx.redis.blpop !== 'function') {
+    return { success: false, error: 'Broker communication not available in this context', errorCode: 'bot.broker_unavailable', fault: false };
+  }
+
+  const requestMessageId = randomUUID();
+  try {
+    await ctx.publishToInbound(AGENT_MESSAGE_TYPES.MANAGE_BOT, { action, ...fields, requestMessageId });
+  } catch (err) {
+    logger.error({ err, action }, 'Failed to submit bot action');
+    return { success: false, error: 'failed to submit bot action', errorCode: 'bot.submit_failed', fault: false };
+  }
+
+  let reply: [string, string] | null;
+  try {
+    reply = await ctx.redis.blpop(`agent:bot:reply:${requestMessageId}`, BOT_REPLY_TIMEOUT_S);
+  } catch (err) {
+    // The request was already published, so a failed read leaves the outcome unknown, like a timeout.
+    logger.error({ err, action, requestMessageId }, 'Failed to read bot action reply');
+    reply = null;
+  }
+  if (!reply) {
+    return {
+      success: false,
+      error: 'No answer from the trading boundary before the timeout, so the outcome is unknown. Check list_bots before creating again; do not retry blindly.',
+      errorCode: 'bot_reply_timeout',
+      fault: false,
+    };
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(reply[1]);
+  } catch {
+    raw = undefined;
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { success: false, error: 'Received malformed reply from broker', errorCode: 'broker.malformed_reply', fault: false };
+  }
+  const parsed = raw as Record<string, unknown>;
+
+  if (parsed.status === 'accepted') {
+    const botId = typeof parsed.botId === 'string' ? parsed.botId : fields.botId;
+    const note = action === 'create_and_start'
+      ? 'bot created and start queued — confirm it is running with list_bots'
+      : 'bot start queued — confirm it is running with list_bots';
+    return { success: true, data: { ok: true, ...(botId ? { botId } : {}), note } };
+  }
+
+  // Capability denials share the brokered-tool parser (retryable, retryAfterMs); the bot.* prefix is kept.
+  const denial = parseBrokerDenialReply(parsed);
+  if (denial) return { ...denial, errorCode: `bot.${denial.errorCode ?? 'rejected'}` };
+
+  return {
+    success: false,
+    error: typeof parsed.message === 'string' ? parsed.message : 'Bot action rejected',
+    errorCode: `bot.${typeof parsed.code === 'string' ? parsed.code : 'rejected'}`,
+    fault: false,
+  };
+}
 
 // --- Agent-facing strategy input — discriminated union on strategy type ---
 
@@ -33,7 +107,7 @@ const BotConfigInputSchema = z.object({
     // coerce: LLMs may send numbers as strings
     slippageBps: z.coerce.number().optional(),
   }).optional(),
-  risk: z.record(z.unknown()).optional(),
+  risk: BotRiskSchema.optional(),
   // venue and venueType are omitted — injected from the trading connection by the broker
 });
 
@@ -52,7 +126,7 @@ const createBotTool: AgentTool = {
   parametersSchema: CreateBotParamsSchema,
   parameters: convertZodToJsonSchema(CreateBotParamsSchema),
   category: 'execute-trade',
-  promptGuidance: 'dryRun=true previews the bot config without creating it. Use find_instrument to look up the correct config.symbol (use the symbol field from the result). get_schema("create_bot.config.strategy") and get_schema("create_bot.config.execution") show available strategy and execution options.',
+  promptGuidance: 'dryRun=true previews the bot config without creating it. Use find_instrument to look up the correct config.symbol (use the symbol field from the result). get_schema("create_bot.config.strategy"), get_schema("create_bot.config.execution") and get_schema("create_bot.config.risk") show available strategy, execution and risk options. Use only the risk keys listed by get_schema("create_bot.config.risk"); other keys are rejected.',
   async execute(params: unknown, ctx: ToolContext): Promise<ToolResult> {
     const { connectionId, config, rationale, dryRun } = params as z.infer<typeof CreateBotParamsSchema>;
 
@@ -76,17 +150,7 @@ const createBotTool: AgentTool = {
       };
     }
 
-    await ctx.publishToInbound(AGENT_MESSAGE_TYPES.MANAGE_BOT, {
-      action: 'create_and_start',
-      connectionId,
-      config,
-      rationale,
-    });
-
-    return {
-      success: true,
-      data: { ok: true, note: 'bot creation submitted — you will see it in the bot list on the next tick' },
-    };
+    return submitManageBot(ctx, 'create_and_start', { connectionId, config, rationale });
   },
 };
 
@@ -195,22 +259,7 @@ const startBotTool: AgentTool = {
   async execute(params: unknown, ctx: ToolContext): Promise<ToolResult> {
     const { botId, rationale } = params as z.infer<typeof StartBotParamsSchema>;
 
-    // L3c: publish MANAGE_BOT to the broker's rewired path, which invokes the
-    // boundary. The local botRepo ownership/status pre-check is removed —
-    // herobids owns no bot state; the boundary validates ownership + status from
-    // the injected subject. See 004-l3d-plan.md §C.
-    try {
-      await ctx.publishToInbound(AGENT_MESSAGE_TYPES.MANAGE_BOT, {
-        action: 'start',
-        botId,
-        rationale,
-      });
-    } catch (err) {
-      logger.error({ err, botId }, 'Failed to submit bot start');
-      return { success: false, data: { ok: false, botId, note: 'failed to submit bot start' }, fault: false };
-    }
-
-    return { success: true, data: { ok: true, botId, note: 'bot start submitted' } };
+    return submitManageBot(ctx, 'start', { botId, rationale });
   },
 };
 
@@ -235,7 +284,7 @@ const AdjustBotConfigParamsSchema = z.object({
       // coerce: LLMs may send numbers as strings
       slippageBps: z.coerce.number().optional(),
     }).optional(),
-    risk: z.record(z.unknown()).optional(),
+    risk: BotRiskSchema.optional(),
     symbol: z.string().optional(),
   }).describe('Partial config object to merge with existing bot config'),
 });

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { ToolContext } from '@herobids/domain';
+import { BotRiskSchema } from '@herobids/domain';
 import { schemaTools } from './schema.js';
 
 const getSchema = schemaTools.find((t) => t.name === 'get_schema')!;
@@ -53,6 +54,19 @@ describe('get_schema', () => {
   // -------------------------------------------------------------------------
   // Known schema lookup
   // -------------------------------------------------------------------------
+
+  it('advertises exactly the BotRiskSchema keys for create_bot and adjust_bot_config risk', async () => {
+    const expected = Object.keys(BotRiskSchema.shape).sort();
+
+    for (const name of ['create_bot.config.risk', 'adjust_bot_config.config.risk']) {
+      const result = await getSchema.execute({ name }, makeCtx());
+
+      expect(result.success).toBe(true);
+      const schema = (result.data as Record<string, unknown>).schema as { properties: Record<string, unknown> };
+      expect(Object.keys(schema.properties).sort()).toEqual(expected);
+      expect((schema as { additionalProperties?: boolean }).additionalProperties).toBe(false);
+    }
+  });
 
   it('returns a specific schema with example and version', async () => {
     const ctx = makeCtx();

@@ -1,0 +1,247 @@
+# Implementation Plan: Update Agent to Latest Software Version, Keeping Its Workspace
+
+Status: draft for review. Supersedes the Stop-time download and Start-time restore plan in `docs/features/pending/000-agent-workspace-download/001-plan.md`, which can be deleted once this plan is accepted. Parts of that plan are reused (see section 10).
+
+## 1. Problem and product contract
+
+Agents get new software only by relaunching them on a newer agent image. Every relaunch discards `/workspace`, so an update today means losing the agent's files (`sandbox/`, `web-cache/`, `docs/`, `.agents/skills/`, and any other files the agent wrote). The goal is to let a user move an agent to the latest software version without losing its workspace.
+
+User-visible contract:
+
+- The agent detail page and the agent quick actions show a **Check for updates** action. When a newer version exists, the action becomes **Update**.
+- **Update** starts a new runtime on the latest agent image next to the current one, copies the workspace into it, verifies it, and then switches the agent over. The new runtime does no work until the copy is verified.
+- The update does not change the agent's prompt, settings, model policy, tool policy, skills grants, credentials, memory, trading state, positions, reminders, or conversation history. Those already live in Postgres and Redis and are unaffected by a runtime change.
+- Stop and Start semantics do not change.
+- If the workspace cannot be carried over, the update does not run silently. The user sees a clear reason and chooses whether to continue.
+
+Out of scope: user download and upload of workspaces, user-held backups, and cross-agent cloning.
+
+## 2. Current state (verified in code)
+
+| Area | Docker (local/dev) | Nomad (staging/production) |
+|---|---|---|
+| Runtime identity | Container `herobids-agent-<agentId>` (`apps/worker/src/agents/docker-agent-manager.ts`). Name is unique per host. | Job `agent-<agentId>` (`apps/worker/src/agents/nomad-runtime-adapter.ts`, line ~138). Job ID is unique per namespace. |
+| Workspace storage | Container filesystem. No bind mount or volume for `/workspace`. `/tmp` is tmpfs. | Container filesystem inside the allocation. No volume in `buildNomadJobSpec`. |
+| Stop | Container stopped, not removed (`stop()`, line ~389). | Job purged (`DELETE /v1/job/<id>?purge=true`, line ~491). Workspace discarded. |
+| Start or relaunch | `start()` force-removes any existing container (line ~235), then creates a new one. Workspace discarded. | New job submitted. Restart attempts set to 0 (line ~289). Workspace discarded. |
+| Session identity | Container label `herobids.sessionId` (line ~331). | Job Meta `herobids.sessionId` (line ~243). `stop()` skips purge if the session differs (line ~481). |
+| Image source | `AGENT_IMAGE` env, default `herobids-agent:latest` (`apps/worker/src/index.ts`) | `NOMAD_AGENT_IMAGE`. Default in `config/default.yaml` line ~383 is `ghcr.io/poshjosh/herobids-agent:latest`. Staging and production pin it to `sha-<commit>` through `infra/hetzner/scripts/release-agent-image.sh`. |
+| Version recorded per agent | No. | No. |
+
+Other facts this plan depends on:
+
+- `AGENT_WORKSPACE_ROOT=/workspace` is set at launch (`runtime-lifecycle.ts` line ~152; `docker-agent-manager.ts` line ~277). `getWorkspacePaths` in `apps/worker/src/tools/workspace.ts` treats `sandbox/` as reserved.
+- `apps/worker/src/tools/workspace-quota.ts` already measures workspace usage (`getWorkspaceUsage`, `assertWithinQuota`).
+- Pause is runtime-acknowledged: `apps/worker/src/agents/agent-session-manager.ts` (near line 944). A database status change alone does not prove in-flight writes have finished.
+- The `agents` table (`packages/db/src/schema/agents.ts`) has no image or version field. `agent_runtime_sessions` (`packages/db/src/schema/agent-runtime-sessions.ts`) has no image field either.
+- **Database constraint:** `uq_agent_runtime_sessions_active_agent` is a partial unique index on `agent_id` where `status NOT IN ('stopped', 'crashed')`. Only one non-terminal runtime session per agent can exist. A second runtime session cannot be inserted as active while the old one is running. This shapes section 5.
+- `uq_agent_runtime_sessions_api_key_hash` is unique per key hash. The new runtime needs its own key.
+- `release-agent-image.sh` step 5 can relaunch running agents (`--relaunch`), which discards workspaces today (section 8.5).
+- Trading state, memory, reminders and conversations survive restart through Postgres and Redis (decision record `docs/decisions/records/D-2026-001-residency-vs-hibernation.md`, E14/E15).
+
+Consequence: the workspace has never survived a runtime change on either backend. This plan adds that durability for the update path only. It does not change Stop.
+
+## 3. Definitions
+
+- **Software version** of an agent: the image reference and digest its runtime was launched with. Recorded on each runtime session (section 6.1).
+- **Latest software version**: the image a new launch would use right now.
+  - Nomad: the worker's configured `NOMAD_AGENT_IMAGE` (the operator pin).
+  - Docker: the worker's configured `AGENT_IMAGE`, compared by image ID.
+- **Update available**: the agent's recorded digest differs from the latest resolved digest.
+- **Current runtime**: the one runtime session the database marks non-terminal. Only the current runtime may tick, handle messages, or call tools.
+- **Candidate runtime**: the new runtime started by an update. It exists, holds its own session, and does no work until promotion.
+- **Handover**: copying the workspace from the current runtime to the candidate, verifying it, and promoting the candidate to current.
+
+## 4. Decisions
+
+Each decision has a recommended default. Section 11 lists the ones that still need sign-off.
+
+**D1. Workspace transfer: blue/green handover (replaces the snapshot store).**
+
+The current runtime stays alive but idle during the copy, and the candidate receives the workspace from it directly. Nothing is staged on the control plane disk.
+
+- Docker: the worker streams the archive from the current container (Docker archive API `getArchive`) and writes it into the candidate container (`putArchive`). Both containers are on one host, and nothing is written to disk.
+- Nomad: the source and candidate allocations may land on different nodes, so the copy still crosses machines. The transport is the open gate Q3 (section 8.2).
+
+Recommendation: adopt this for v1. It removes the snapshot store, its retention sweep, and its disk sizing. It keeps the old runtime available until promotion, which makes rollback simple.
+
+**D2. "Latest" version.** Use the image a new launch would use today (section 3). On Nomad this is the operator pin. Do not use a floating `:latest` tag for update decisions. The candidate is launched on the resolved digest so the launch is reproducible.
+
+**D3. Running agents.** Quiesce the current runtime (pause, acknowledged by the runtime, no ticks). Then start the candidate, transfer, verify, promote, and retire the old runtime. After promotion, resume the agent if it was running before the update. A user-paused agent stays paused.
+
+**D4. Stopped agents.**
+- Docker: the stopped container still holds `/workspace`. Start a candidate, copy from the stopped container, promote, and leave the old container stopped for rollback.
+- Nomad: the workspace was discarded at Stop. Show "no workspace to carry over" before confirmation. Do not change Stop in v1.
+
+**D5. Identity and session fencing.** The candidate gets its own runtime session ID and API key, not the old ones. It is inserted with a new status, `standby`. It is not current until promotion. Promotion is one database transaction: mark the old session `stopped` first, then mark the candidate as current. The unique index is checked per statement, so the old session must be updated before the candidate becomes non-terminal. The `standby` status must be excluded from `uq_agent_runtime_sessions_active_agent`, so a standby session does not block the current one. This needs a migration.
+
+Runtime names do not collide because the candidate uses its own name:
+- Docker: `herobids-agent-<agentId>-<updateShortId>` for the candidate. After promotion, the old container is stopped and kept. The candidate is renamed to the canonical name only after the old one is removed, at retirement.
+- Nomad: `agent-<agentId>-<updateShortId>` for the candidate job. The runtime ref (job ID or container name) is stored on the runtime session, because adapters currently derive it from `agentId`. The purge in `stop()` and the session check at line ~481 must use the stored runtime ref.
+
+**D6. Rollback.**
+- Before promotion: stop the candidate, resume the current runtime. Nothing has changed for the agent.
+- After promotion, while the old runtime still exists: run a reverse handover from the candidate to a runtime on the previous digest, then promote that runtime.
+- Retire the old runtime only after the rollback window ends (default 24 hours, configurable). Docker keeps the stopped container. Nomad keeps the old job spec and retires the allocation only, not the record.
+
+**D7. Concurrency.** One active update per agent, enforced in the database (section 6.1). A second request returns the existing update. Start, Stop, Resume, and Delete are refused while an update is active.
+
+## 5. Update flow
+
+Each state transition is recorded on the update record before the next side effect.
+
+1. **requested**: the user confirms. The API checks ownership, that no update is active, and that the latest image differs from the agent's version.
+2. **quiescing**: if running, set pause with reason `software_update`. Wait for the current runtime's acknowledgement. On timeout, abort and resume the current runtime. Nothing is changed yet.
+3. **starting_candidate**: insert the candidate session as `standby`. Start the candidate on the resolved digest with its own session, key, and runtime name. It starts with ticks, message handling, and tool execution disabled (restore gate, section 8.3).
+4. **transferring**: copy `/workspace` from the current runtime to the candidate (D1). The worker checks the workspace size against the quota before starting, and records the file manifest (relative paths, sizes, hashes) on the update record. If the copy fails, abort: stop the candidate and resume the current runtime.
+5. **verifying**: the candidate recomputes the manifest and compares it with the recorded one. The candidate reports healthy on the new digest. On mismatch, abort as in step 4.
+6. **promoting**: one transaction. Mark the current session `stopped`, then mark the candidate as current (status `starting` or `running`, per the existing lifecycle). Record the new digest on the agent's current session.
+7. **retiring**: stop the old runtime. Keep it (Docker: stopped container; Nomad: stopped allocation and its job spec) until the rollback window ends (D6). Rename the candidate container to the canonical name where the adapter needs it.
+8. **resuming**: if the agent was running before the update, clear the update pause. If the user had paused it, leave it paused.
+9. **done**: record the outcome.
+
+Failures before promotion roll back by stopping the candidate and resuming the current runtime. A failure during promotion leaves the database unchanged, because the promotion is one transaction. A failure after promotion goes to the reverse handover in D6. If that also fails, the agent shows `update_failed` with the old runtime still available, and the operator is alerted.
+
+## 6. Backend changes
+
+### 6.1 Data
+
+- `agent_runtime_sessions`:
+  - add `image_ref text`, `image_digest text`, and `runtime_ref text` (Docker container name, or Nomad job ID). Set at launch. Existing rows keep nulls and show "version unknown". Adapters use `runtime_ref` for stop, purge, and lookups.
+  - add the `standby` status, and exclude it from `uq_agent_runtime_sessions_active_agent` (migration).
+- New table `agent_updates`: `id`, `agent_id` (fk, cascade), `state`, `from_image_digest`, `to_image_digest`, `from_session_id`, `candidate_session_id`, `manifest` (jsonb: relative path, size, hash), `error_code`, `error_message`, `requested_by`, `created_at`, `updated_at`, `finished_at`. Partial unique index on `agent_id` where `state` is non-terminal. This is the single-flight lock (D7).
+- No snapshot table and no archive storage.
+
+### 6.2 API
+
+Under the existing agents routes (`apps/api/src/routes/agents.ts`, next to the lifecycle routes):
+
+- `GET` update status: current digest, latest digest, `updateAvailable`, `workspaceCarryOver` (`available`, `none_to_carry` for stopped Nomad agents, or `blocked` with a reason), and the active or last update.
+- `POST` start an update: idempotent. Returns the active update if one exists.
+- `GET` update record by ID, for progress.
+
+Authorization is per owner, as for lifecycle routes. Errors use the existing `agent.*` error-code convention.
+
+Lifecycle service: add `updateAgent` in `apps/api/src/services/agent-lifecycle-service.ts`. It claims the agent in a transaction the same way `startAgent` claims `stopped` to `starting`.
+
+### 6.3 Worker
+
+- Runtime interface: add `startCandidate`, `transferWorkspace(sourceRef, candidateRef)`, `promote`, and `retire` to the seam used by both adapters.
+- Docker adapter: `transferWorkspace` streams `getArchive` from the source container into `putArchive` on the candidate. No disk staging. Use backpressure.
+- Nomad adapter: `transferWorkspace` uses the transport chosen in Q3 (section 8.2).
+- Launch path: `runtime-lifecycle.ts` and `agent-runtime-launcher.ts` accept `mode: 'standby' | 'active'`, `imageDigest`, and `runtimeRef`. A standby runtime starts with the restore gate closed.
+
+### 6.4 Web
+
+- `AgentDetailPage.tsx` and `AgentQuickActions.tsx` in `apps/web/src/features/agents/`: one shared hook and one confirmation dialog. The dialog shows the current and new version, whether the workspace carries over, expected downtime, and what does not change.
+- Progress comes from the update record. Show the short image digest on the agent detail page.
+- Relaunch wording that implies the workspace is kept must change. Only the update path claims that.
+- Update lifecycle help strings.
+
+## 7. Limits and cleanup
+
+- Copy streams with backpressure. No whole-workspace buffering in API, worker, or browser.
+- Operator config in `config/default.yaml` with environment overrides: maximum workspace bytes (default equal to the workspace quota), maximum entry count, per-file limit, quiescence timeout, rollback window (default 24 hours), and concurrent updates per user and globally.
+- Clean up candidates on failure, cancellation, and worker restart. A startup sweep stops candidates that no non-terminal update references.
+- Workspace contents may hold secrets the agent wrote. Do not log contents. Log IDs, counts, and byte sizes only.
+- If the workspace exceeds the limit, refuse before quiescing. Do not trim files to fit.
+- Disk and capacity: during an update the host or Nomad node holds two runtimes. Check spare CPU, memory, and disk before starting the candidate.
+
+## 8. Runtime-specific design
+
+### 8.1 Docker (local/dev)
+
+- Single host. The worker uses the Docker socket. Copy is container-to-container through the worker's archive API.
+- Stopped containers can be read, so D4 applies.
+- Candidate container name: `herobids-agent-<agentId>-<updateShortId>`. Canonical name after retirement.
+- Local `herobids-agent:latest` builds are compared by image ID. Record it on create (label `herobids.imageDigest`).
+- Sandbox rules are unchanged (tmpfs `/tmp`, restart policy `no`).
+
+### 8.2 Nomad (staging and production)
+
+- The candidate may land on a different node from the current allocation. The copy must cross machines. Two options:
+  - T1, agent pull: the candidate pulls the workspace from the current allocation's agent over a platform endpoint, using a one-time transfer token bound to the update ID, the source session, and the candidate session. Pro: no Nomad exec. Con: depends on the source agent being healthy and on sandbox egress rules.
+  - T2, Nomad exec: the worker runs `tar` in the source allocation through the Nomad exec API and streams the output into the candidate. Pro: works if the source agent is unhealthy. Con: more Nomad API surface and websocket handling.
+- Recommendation: T2 as the transport, because the source is idle and its allocation is still running during quiescence. Use T1 only if T2 cannot stream reliably. Decide in Q3.
+- Candidate job: `agent-<agentId>-<updateShortId>` with the resolved digest. `Attempts: 0` is kept. The candidate's Meta carries its own `herobids.sessionId`.
+- Purge: the update's retirement purges the old job only after promotion. `stop()` must use the stored `runtime_ref`, so a stale update cannot purge the current session.
+- Placement: no node pin in v1.
+- Alternative: Nomad's canary deployment would run both allocations for one job. Using it would need the job ID to stay the same, which conflicts with the session identity in D5. Not recommended unless Q3 chooses it.
+
+### 8.3 Restore gate (both backends)
+
+- A standby runtime does not start ticks, message handling, or tool execution until transfer and verification complete. Test this on both backends (section 9).
+- An empty workspace is a valid transfer. A missing source or a mismatched manifest is an error.
+
+### 8.4 Preserving the workspace layout
+
+- Copy everything: `sandbox/`, `web-cache/`, `docs/`, `.agents/skills/`, and all other files. Nothing is excluded automatically.
+- The candidate does not change current authorization. Restored skill files do not re-grant skills or connections.
+
+### 8.5 Existing relaunch path
+
+`release-agent-image.sh` step 5 relaunches agents to the new image and wipes workspaces. Until it uses the update path, the script must warn that relaunch discards workspaces, and `--relaunch` must not be the default. Live-mode agents keep their current skip behaviour.
+
+## 9. Verification and acceptance criteria
+
+Automated:
+
+- Round-trip: a workspace with `sandbox/`, `web-cache/`, `docs/`, `.agents/skills/`, hidden files, binary and empty files, empty directories, and executable bits. Compare relative paths and hashes before and after the update, on Docker and Nomad. Prove no automatic exclusions.
+- Session fencing: at no point do two non-terminal sessions exist for one agent. Promotion is atomic. A standby session cannot tick, handle messages, or call tools. Events from a non-current session are refused.
+- Restore gate: no tick, message, or tool call runs on the candidate before verification completes.
+- Quiescence: a deliberately delayed writer finishes before transfer begins. Timeout aborts without changing the workspace.
+- Failure paths: candidate start failure, transfer failure, manifest mismatch, candidate never healthy, worker restart mid-update, and concurrent Start, Stop, Resume, and Delete. Each completes or rolls back, and the current runtime is intact.
+- Rollback: before promotion, the old runtime resumes. After promotion, the reverse handover restores the previous digest with the same workspace.
+- Authorization: cross-owner access, stale update IDs, and reused or expired transfer tokens (Nomad) are refused.
+- Version recording: each session records its digest. `updateAvailable` is correct for matching and differing digests.
+- Targeted unit tests first, then the required lint and build checks for changed API, worker, web, and DB code.
+
+Manual and end to end (disposable environments only, per the existing rollout gates; this plan authorizes no shared infrastructure change):
+
+- Create files in each folder, update, confirm exact contents and that the agent works on the new version. Repeat on local Docker and on a staging Nomad environment.
+- Update of a stopped agent on Docker keeps the workspace. Update of a stopped agent on Nomad shows "no workspace to carry over" before confirmation.
+- UI: up to date, update available, unknown version, blocked by size, in progress, failed with rollback, succeeded, plus keyboard access and mobile layout.
+
+## 10. What is reused from the old workspace-download plan
+
+Reused:
+
+- Verification philosophy: no silent partial success, explicit errors, no trimming to fit.
+- Authorization per owner and agent, and refusal of cross-owner or stale references.
+- Streaming with backpressure, size and entry limits, and concurrency limits.
+- Cleanup after success, cancellation, failure, and worker restart.
+- Logging IDs and byte counts only, never contents.
+- Restore gate before any tick, message, or tool call.
+- `execute_code` can clear `sandbox/`, so the copy includes it and nothing is excluded.
+- The Nomad transfer transport as the open gate (section 8.2).
+
+Not carried over: the Stop and Start download and upload dialogs, the user-facing archive format, upload and download endpoints, and document conflict handling. These belong to a later backup feature.
+
+## 11. Open decisions
+
+Recommendations are in brackets. Each needs sign-off before implementation.
+
+- Q1. Workspace handling: blue/green handover with direct copy (recommended), or a persistent per-agent volume (pins Nomad placement)?
+- Q2. Session model: a new `standby` status excluded from the active-agent unique index, with a migration (recommended), or a separate candidate table?
+- Q3. Nomad transfer: T2 Nomad exec (recommended), or T1 agent pull, or both?
+- Q4. Stopped Nomad agents: is "no workspace to carry over" acceptable for v1?
+- Q5. Latest version source: operator pin only (recommended), or the registry's current tag?
+- Q6. Rollback window (default 24 hours) and the quiescence timeout. Can a user cancel during transfer?
+- Q7. Should `release-agent-image.sh --relaunch` use the update path in this release, or warn until a follow-up?
+
+## 12. Delivery order
+
+1. Session model: add `image_ref`, `image_digest`, `runtime_ref`, and the `standby` status with the index change (migration). Record digests on new sessions. Expose update status read-only. This alone is useful and low risk.
+2. Docker handover: candidate start in standby, container-to-container copy, promotion, retirement, and rollback. Include restore-gate and round-trip tests.
+3. Update record, lifecycle service, single-flight lock, and reverse handover on Docker.
+4. Nomad: chosen transfer transport (Q3), candidate job naming, `runtime_ref` in stop and purge, and round-trip tests in a disposable staging environment.
+5. Web check-for-updates and Update flow, shared between detail page and quick actions.
+6. Change or warn on `release-agent-image.sh --relaunch`.
+7. Documentation: lifecycle help strings, `CHANGELOG.md` (updates keep the workspace; relaunch still discards it until step 6), and operator notes for the new limits.
+
+## 13. Caveats
+
+- The workspace is copied, not running processes, browser state, or external actions that already happened.
+- A crash before promotion cannot be recovered by the candidate. The current runtime stays the source of truth until promotion.
+- Large workspaces take time to copy. The UI shows expected duration and the size limit before confirmation.
+- Until step 6 of section 12 ships, `release-agent-image.sh --relaunch` still loses workspaces.
