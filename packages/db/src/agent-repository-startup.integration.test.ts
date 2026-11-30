@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { AgentRepository } from './agent-repository.js';
+import { resolveScope } from './agent-evaluation-repository.js';
 import * as schema from './schema/index.js';
 import {
   createScratchDatabase,
@@ -22,13 +23,15 @@ describe.skipIf(!BASE_URL)('AgentRepository startup facts (integration)', () => 
   let scratch: ScratchDatabase;
   let pool: postgres.Sql;
   let repo: AgentRepository;
+  let db: ReturnType<typeof drizzle<typeof schema>>;
   let sessionId: string;
 
   beforeAll(async () => {
     scratch = await createScratchDatabase(BASE_URL!, ALL_MIGRATIONS);
     const { host, port, user, pass, database } = scratch.sql.options;
     pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
-    repo = new AgentRepository(drizzle(pool, { schema }));
+    db = drizzle(pool, { schema });
+    repo = new AgentRepository(db);
   }, 120_000);
 
   afterAll(async () => {
@@ -264,6 +267,166 @@ describe.skipIf(!BASE_URL)('AgentRepository startup facts (integration)', () => 
       expect(session.placementAllocationId).toBe('alloc-candidate');
       expect(await repo.getCurrentSession('agent-1')).toBeFalsy();
       expect(await repo.getActiveSession('agent-1')).toBeFalsy();
+    });
+  });
+
+  describe('promoteStandbySession', () => {
+    async function readRow(id: string) {
+      const [row] = await scratch.sql`SELECT status, image_digest, runtime_ref, stopped_at
+        FROM agent_runtime_sessions WHERE id = ${id}`;
+      return {
+        status: row.status as string,
+        imageDigest: row.image_digest as string | null,
+        runtimeRef: row.runtime_ref as string | null,
+        stoppedAt: row.stopped_at as Date | null,
+      };
+    }
+
+    async function setRowStatus(id: string, status: string) {
+      await scratch.sql`UPDATE agent_runtime_sessions SET status = ${status} WHERE id = ${id}`;
+    }
+
+    it('stops the from-session and starts the candidate in one step', async () => {
+      await setRowStatus(sessionId, 'running');
+      const candidateId = await repo.createSession({ agentId: 'agent-1', status: 'standby' });
+
+      expect(await repo.promoteStandbySession({
+        agentId: 'agent-1',
+        fromSessionId: sessionId,
+        toSessionId: candidateId,
+        imageDigest: 'sha256:new',
+        runtimeRef: 'herobids-agent-agent-1-abc123',
+      })).toEqual({ ok: true });
+
+      const from = await readRow(sessionId);
+      expect(from.status).toBe('stopped');
+      expect(from.stoppedAt).not.toBeNull();
+
+      const candidate = await readRow(candidateId);
+      expect(candidate.status).toBe('starting');
+      expect(candidate.imageDigest).toBe('sha256:new');
+      expect(candidate.runtimeRef).toBe('herobids-agent-agent-1-abc123');
+    });
+
+    it('keeps standby out of getCurrentSession until promotion, then returns it', async () => {
+      await setRowStatus(sessionId, 'running');
+      const candidateId = await repo.createSession({ agentId: 'agent-1', status: 'standby' });
+
+      expect((await repo.getCurrentSession('agent-1'))?.id).toBe(sessionId);
+
+      await repo.promoteStandbySession({
+        agentId: 'agent-1',
+        fromSessionId: sessionId,
+        toSessionId: candidateId,
+        imageDigest: 'sha256:new',
+        runtimeRef: 'ref-new',
+      });
+
+      expect((await repo.getCurrentSession('agent-1'))?.id).toBe(candidateId);
+    });
+
+    it('rejects a stale from-session and leaves both rows unchanged', async () => {
+      await setRowStatus(sessionId, 'stopped');
+      const currentId = await repo.createSession({ agentId: 'agent-1' });
+      await setRowStatus(currentId, 'running');
+      const candidateId = await repo.createSession({ agentId: 'agent-1', status: 'standby' });
+
+      expect(await repo.promoteStandbySession({
+        agentId: 'agent-1',
+        fromSessionId: sessionId,
+        toSessionId: candidateId,
+        imageDigest: 'sha256:new',
+        runtimeRef: 'ref-new',
+      })).toEqual({ ok: false, reason: 'stale_from_session' });
+
+      expect((await readRow(currentId)).status).toBe('running');
+      const candidate = await readRow(candidateId);
+      expect(candidate.status).toBe('standby');
+      expect(candidate.imageDigest).toBeNull();
+      expect(candidate.runtimeRef).toBeNull();
+    });
+
+    it('rolls back the from-session stop when the candidate is not standby', async () => {
+      await setRowStatus(sessionId, 'running');
+      const notStandbyId = await repo.createSession({ agentId: 'agent-1', status: 'standby' });
+      await setRowStatus(notStandbyId, 'stopped');
+
+      expect(await repo.promoteStandbySession({
+        agentId: 'agent-1',
+        fromSessionId: sessionId,
+        toSessionId: notStandbyId,
+        imageDigest: 'sha256:new',
+        runtimeRef: 'ref-new',
+      })).toEqual({ ok: false, reason: 'candidate_not_standby' });
+
+      expect((await readRow(sessionId)).status).toBe('running');
+      expect((await readRow(notStandbyId)).status).toBe('stopped');
+    });
+  });
+
+  describe('aborted candidates', () => {
+    it('keeps an aborted candidate out of latestSession, which still resolves to the source', async () => {
+      await scratch.sql`UPDATE agent_runtime_sessions SET status = 'stopped', stopped_at = ${T0} WHERE id = ${sessionId}`;
+      const candidateId = await repo.createSession({ agentId: 'agent-1', status: 'standby' });
+      // The handover's abort path writes crashed with a stop time later than the source's.
+      await repo.updateSession(candidateId, { status: 'crashed', stoppedAt: T2 });
+
+      expect(await resolveScope(db, 'agent-1', { type: 'latestSession' })).toEqual({
+        type: 'session',
+        sessionId,
+      });
+    });
+  });
+
+  describe('software-update pause and resume', () => {
+    async function readAgent() {
+      const [row] = await scratch.sql`SELECT status, pause_state FROM agents WHERE id = 'agent-1'`;
+      return { status: row.status as string, pauseState: row.pause_state as { reason: string } | null };
+    }
+
+    async function setAgent(status: string, pauseState: { reason: string; requestedBy: string; pausedAt: string } | null) {
+      await scratch.sql`UPDATE agents SET status = ${status}, pause_state = ${pauseState === null ? null : scratch.sql.json(pauseState)} WHERE id = 'agent-1'`;
+    }
+
+    it('pauseAgentForUpdate moves an active agent to paused with the software_update reason', async () => {
+      expect(await repo.pauseAgentForUpdate('agent-1')).toBe(true);
+
+      const agent = await readAgent();
+      expect(agent.status).toBe('paused');
+      expect(agent.pauseState?.reason).toBe('software_update');
+    });
+
+    it('pauseAgentForUpdate leaves stopped and already-paused agents alone', async () => {
+      await setAgent('stopped', null);
+      expect(await repo.pauseAgentForUpdate('agent-1')).toBe(false);
+      expect((await readAgent()).status).toBe('stopped');
+
+      await setAgent('paused', { reason: 'user', requestedBy: 'user-1', pausedAt: T0.toISOString() });
+      expect(await repo.pauseAgentForUpdate('agent-1')).toBe(false);
+      expect((await readAgent()).pauseState?.reason).toBe('user');
+    });
+
+    it('resumeAfterUpdate restores an agent paused for the software update', async () => {
+      await repo.pauseAgentForUpdate('agent-1');
+
+      expect(await repo.resumeAfterUpdate('agent-1')).toBe(true);
+      expect(await readAgent()).toEqual({ status: 'active', pauseState: null });
+    });
+
+    it('resumeAfterUpdate does not resurrect a stopped agent', async () => {
+      await setAgent('stopped', null);
+
+      expect(await repo.resumeAfterUpdate('agent-1')).toBe(false);
+      expect((await readAgent()).status).toBe('stopped');
+    });
+
+    it('resumeAfterUpdate does not overwrite a user pause', async () => {
+      await setAgent('paused', { reason: 'user', requestedBy: 'user-1', pausedAt: T0.toISOString() });
+
+      expect(await repo.resumeAfterUpdate('agent-1')).toBe(false);
+      const agent = await readAgent();
+      expect(agent.status).toBe('paused');
+      expect(agent.pauseState?.reason).toBe('user');
     });
   });
 });

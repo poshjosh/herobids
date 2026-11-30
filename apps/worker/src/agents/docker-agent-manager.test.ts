@@ -1,6 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { DockerAgentManager } from './docker-agent-manager.js';
 
+// Records every log call so the putArchive tests can assert what reaches the log sink.
+const logOutput = vi.hoisted(() => ({ lines: [] as string[] }));
+vi.mock('../logger.js', () => {
+  const write = (...args: unknown[]) => {
+    logOutput.lines.push(JSON.stringify(args));
+  };
+  const logger = { debug: write, info: write, warn: write, error: write, child: () => logger };
+  return { createLogger: () => logger };
+});
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -741,5 +751,180 @@ describe('DockerAgentManager — image digest lookup failure', () => {
     const result = await manager.start(SPEC, { image: 'herobids-agent:1.2.3' });
 
     expect(result.imageRef).toBe('herobids-agent:1.2.3');
+  });
+});
+
+describe('DockerAgentManager — start failure after create', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('removes the created container and rethrows when start fails after create', async () => {
+    const containerId = 'orphan-container-id';
+    const calls: Array<{ method: string; url: string }> = [];
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET';
+      calls.push({ method, url });
+      if (url.includes('/containers/create')) {
+        return new Response(JSON.stringify({ Id: containerId }), { status: 201 });
+      }
+      if (url.includes(`/${containerId}/start`)) {
+        return new Response('no such runtime', { status: 500 });
+      }
+      if (method === 'DELETE') return new Response(null, { status: 204 });
+      return new Response(null, { status: 404 });
+    }));
+
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    await expect(manager.start(SPEC)).rejects.toThrow(/start failed: 500/);
+    expect(calls).toContainEqual({ method: 'DELETE', url: expect.stringContaining(`/containers/${containerId}?force=true`) });
+  });
+});
+
+describe('DockerAgentManager — update candidate', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  const containerId = 'candidate-container-id';
+  const imageId = `sha256:${'d'.repeat(64)}`;
+  const candidateName = 'herobids-agent-agent-001-upd1234';
+
+  function bytesStream(chunks: Uint8Array[], failAfter = false): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        if (failAfter) controller.error(new Error('source archive stream reset'));
+        else controller.close();
+      },
+    });
+  }
+
+  async function drain(body: ReadableStream<Uint8Array>): Promise<number> {
+    const reader = body.getReader();
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return total;
+      total += value.byteLength;
+    }
+  }
+
+  function makeCandidateFetch(opts: { sourceChunks: Uint8Array[]; sourceFails?: boolean; putFails?: boolean }) {
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    const fetchMock = vi.fn().mockImplementation(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET';
+      calls.push({ method, url, body: init.body });
+      if (url.includes('/images/')) {
+        return new Response(JSON.stringify({ Id: imageId }), { status: 200 });
+      }
+      if (url.includes('/containers/create')) {
+        return new Response(JSON.stringify({ Id: containerId }), { status: 201 });
+      }
+      if (url.includes(`/${containerId}/start`)) {
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes('/archive') && method === 'GET') {
+        return new Response(bytesStream(opts.sourceChunks, opts.sourceFails), { status: 200 });
+      }
+      if (url.includes('/archive') && method === 'PUT') {
+        if (opts.putFails) throw new Error('socket closed');
+        const total = await drain(init.body as ReadableStream<Uint8Array>);
+        calls.push({ method: 'PUT_DRAINED', url, body: total });
+        return new Response(null, { status: 200 });
+      }
+      if (method === 'DELETE') return new Response(null, { status: 204 });
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return calls;
+  }
+
+  it('creates the candidate under a non-canonical name in standby with the image digest label', async () => {
+    const calls = makeCandidateFetch({ sourceChunks: [] });
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    const result = await manager.startCandidate(SPEC, 'upd1234');
+
+    expect(result.name).toBe(candidateName);
+    expect(result.name).not.toBe(`herobids-agent-${SPEC.agentId}`);
+    expect(result.imageDigest).toBe(imageId);
+
+    const create = calls.find((c) => c.url.includes('/containers/create'));
+    expect(create?.url).toContain(`name=${candidateName}`);
+    const body = JSON.parse(create?.body as string) as { Labels: Record<string, string>; Env: string[] };
+    expect(body.Labels['herobids.imageDigest']).toBe(imageId);
+    expect(body.Env).toContain('AGENT_RUNTIME_MODE=standby');
+  });
+
+  it('streams the source archive into the candidate and reports the byte count', async () => {
+    const calls = makeCandidateFetch({
+      sourceChunks: [new Uint8Array(4096), new Uint8Array(2048)],
+    });
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    const result = await manager.transferWorkspace('herobids-agent-agent-001', candidateName);
+
+    expect(result).toEqual({ bytes: 6144 });
+    const put = calls.find((c) => c.method === 'PUT_DRAINED');
+    expect(put?.body).toBe(6144);
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+  });
+
+  it('returns an error and force-removes the candidate when the source stream fails mid-copy', async () => {
+    const calls = makeCandidateFetch({
+      sourceChunks: [new Uint8Array(1024)],
+      sourceFails: true,
+    });
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    await expect(manager.transferWorkspace('herobids-agent-agent-001', candidateName))
+      .rejects.toThrow(/Workspace transfer failed/);
+
+    const del = calls.find((c) => c.method === 'DELETE');
+    expect(del?.url).toContain(`/containers/${candidateName}?force=true`);
+  });
+});
+
+describe('DockerAgentManager — putArchive log redaction (M2)', () => {
+  const SECRET_BODY = 'SECRET-WORKSPACE-CONTENT';
+  const PRIVATE_PATH = '/home/agent/private-marker-dir';
+
+  beforeEach(() => {
+    logOutput.lines.length = 0;
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('logs only status, byte count and container name when Docker rejects the archive', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(`${SECRET_BODY} at ${PRIVATE_PATH}`, { status: 500 })));
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    await expect(manager.putArchive(SPEC.agentId, PRIVATE_PATH, Buffer.from('tar-bytes')))
+      .rejects.toThrow('Docker putArchive failed for herobids-agent-agent-001: HTTP 500');
+
+    const logged = logOutput.lines.join('\n');
+    expect(logged).toContain('putArchive failed');
+    expect(logged).toContain('"status":500');
+    expect(logged).toContain('"bytes":9');
+    expect(logged).toContain('herobids-agent-agent-001');
+    expect(logged).not.toContain(SECRET_BODY);
+    expect(logged).not.toContain('private-marker');
+    expect(logged).not.toContain('path=');
+  });
+
+  it('does not log the request URL or its path query when the network call fails', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
+      throw new TypeError(`fetch failed for ${url}`);
+    }));
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    await expect(manager.putArchive(SPEC.agentId, PRIVATE_PATH, Buffer.from('tar-bytes')))
+      .rejects.toThrow('Docker putArchive network error for herobids-agent-agent-001');
+
+    const logged = logOutput.lines.join('\n');
+    expect(logged).toContain('putArchive network error');
+    expect(logged).not.toContain('private-marker');
+    expect(logged).not.toContain('path=');
+    expect(logged).not.toContain('/archive');
   });
 });

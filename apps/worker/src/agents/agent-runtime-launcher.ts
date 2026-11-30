@@ -3,6 +3,7 @@ import type { Redis } from 'ioredis';
 import type { AgentRepository, AgentDocumentsRepository } from '@herobids/db';
 import type {
   RuntimeDescriptor,
+  RuntimeMode,
   RuntimePort,
   RuntimeResourceProfile,
   RuntimeStartupObservation,
@@ -67,6 +68,8 @@ export interface LauncherLaunchConfig {
     maxProcesses?: number;
     tempStorageMb?: number;
   };
+  /** `standby` starts the runtime gated (no ticks, messages or tools) until the handover opens it. */
+  mode?: RuntimeMode;
 }
 
 /**
@@ -412,6 +415,7 @@ export class AgentRuntimeLauncher {
       env,
       labels,
       resources,
+      mode: config.mode,
     });
 
     if (!portResult.ok) {

@@ -1,9 +1,19 @@
 import { createLogger } from '../logger.js';
-import type { RuntimeDescriptor, RuntimeReconcileResult, PermissionLevel } from '@herobids/domain';
+import type { RuntimeDescriptor, RuntimeMode, RuntimeReconcileResult, PermissionLevel } from '@herobids/domain';
 import type { AgentRepository } from '@herobids/db';
 import type { PlatformAlertService } from '../alerting/platform-alert-service.js';
 import { PLATFORM_ALERT_EVENTS } from '../alerting/platform-alert-service.js';
 import { resolveAgentLlmTimeoutMs } from './runtime-lifecycle.js';
+import { computeTarWorkspaceManifest } from './workspace-manifest.js';
+import type { WorkspaceManifestEntry } from '@herobids/domain';
+
+const WORKSPACE_PATH = '/workspace';
+const WORKSPACE_TRANSFER_TIMEOUT_MS = 10 * 60_000;
+
+/** Non-canonical container name for an in-place update candidate (plan 8.1). */
+export function candidateContainerName(agentId: string, updateShortId: string): string {
+  return `herobids-agent-${agentId}-${updateShortId}`;
+}
 
 /** Listener invoked when a container termination is detected. */
 export type DockerTerminationListener = (
@@ -118,6 +128,10 @@ export interface DockerStartOverrides {
   image?: string;
   /** Docker network override. */
   network?: string;
+  /** Container name override. Defaults to the canonical `herobids-agent-{agentId}`. */
+  name?: string;
+  /** `standby` sets AGENT_RUNTIME_MODE=standby so the runtime starts gated, and labels the image digest. */
+  mode?: RuntimeMode;
 }
 
 /**
@@ -229,7 +243,7 @@ export class DockerAgentManager {
     spec: DockerContainerSpec,
     overrides?: DockerStartOverrides,
   ): Promise<{ containerId: string; name: string; imageRef: string; imageDigest: string | null }> {
-    const name = `herobids-agent-${spec.agentId}`;
+    const name = overrides?.name ?? `herobids-agent-${spec.agentId}`;
 
     // Remove any existing container with the same name to allow restart
     await this.removeExistingContainer(name);
@@ -324,6 +338,9 @@ export class DockerAgentManager {
       ];
     })();
 
+    // Standby gates the runtime until the handover opens it (see restore-gate.ts).
+    const finalEnv = overrides?.mode === 'standby' ? [...env, 'AGENT_RUNTIME_MODE=standby'] : env;
+
     // Labels: overrides take full precedence; when absent, build default.
     const labels: Record<string, string> = overrides?.labels ?? {
       'herobids.role': 'agent',
@@ -334,7 +351,7 @@ export class DockerAgentManager {
     const body = {
       Image: effectiveImage,
       name,
-      Env: env,
+      Env: finalEnv,
       HostConfig: {
         NetworkMode: effectiveNetwork,
         Memory: effectiveMemoryMb * 1024 * 1024,
@@ -359,6 +376,10 @@ export class DockerAgentManager {
 
     const startRes = await this.dockerRequest('POST', `/containers/${created.Id}/start`, {});
     if (!startRes.ok) {
+      // A created but never-started container would otherwise hold the name and block the next attempt.
+      await this.dockerRequest('DELETE', `/containers/${created.Id}`, undefined, '?force=true').catch((cause: unknown) => {
+        logger.error({ containerId: created.Id, error: cause instanceof Error ? cause.message : String(cause) }, 'failed to remove container after start failure');
+      });
       const text = await startRes.text().catch(() => '');
       throw new Error(`Docker container start failed: ${startRes.status} ${text.slice(0, 300)}`);
     }
@@ -480,6 +501,27 @@ export class DockerAgentManager {
   }
 
   /**
+   * Freeze a container's processes (cgroup freezer via `POST /containers/{id}/pause`).
+   * A 409 (already paused) is a failure: the caller must not assume it froze the container.
+   */
+  async freezeContainer(containerRef: string): Promise<void> {
+    const res = await this.dockerRequest('POST', `/containers/${encodeURIComponent(containerRef)}/pause`);
+    if (!res.ok) {
+      throw new Error(`Docker container freeze failed for ${containerRef}: HTTP ${res.status}`);
+    }
+    logger.info({ containerRef }, 'Agent container frozen');
+  }
+
+  /** Resume a frozen container. A 409 (not paused) means it is already running, so this is idempotent. */
+  async thawContainer(containerRef: string): Promise<void> {
+    const res = await this.dockerRequest('POST', `/containers/${encodeURIComponent(containerRef)}/unpause`);
+    if (!res.ok && res.status !== 409) {
+      throw new Error(`Docker container thaw failed for ${containerRef}: HTTP ${res.status}`);
+    }
+    logger.info({ containerRef }, 'Agent container thawed');
+  }
+
+  /**
    * Register a termination listener invoked on every container die detection.
    * Used by {@link DockerRuntimeAdapter} to bridge Docker events into the
    * port-level {@link RuntimePort.onTermination} contract.
@@ -512,9 +554,10 @@ export class DockerAgentManager {
         if (c.State === 'running') {
           runningAgentIds.add(agentId);
         } else {
-          // Stopped/exited container for an agent — clean up
+          // Stopped/exited container for an agent — clean up. Non-canonical names are
+          // handover artefacts (candidates, retired rollback containers) and are owned by the handover.
           const firstName = c.Names[0];
-          if (firstName) {
+          if (firstName && firstName.replace(/^\//, '') === `herobids-agent-${agentId}`) {
             const cname = firstName.replace(/^\//, '');
             await this.dockerRequest('DELETE', `/containers/${cname}?force=true`);
           }
@@ -709,6 +752,9 @@ export class DockerAgentManager {
           const agentId = event.Actor?.Attributes?.['herobids.agentId'];
           const sessionId = event.Actor?.Attributes?.['herobids.sessionId'];
           if (agentId) {
+            if (!sessionId) {
+              logger.warn({ agentId }, 'Docker die event has no herobids.sessionId label');
+            }
             void this.onContainerDie(agentId, 'docker_event', sessionId);
           }
         } catch {
@@ -850,16 +896,16 @@ export class DockerAgentManager {
       });
 
       if (!res.ok) {
-        const text = await res.text().catch(() => '');
-        const message = `Docker putArchive failed for ${name}: HTTP ${res.status} ${text.slice(0, 300)}`;
-        logger.error({ agentId, containerPath, status: res.status, body: text.slice(0, 200) }, 'putArchive failed');
-        throw new Error(message);
+        // The response body is not logged or thrown: it can echo workspace content or paths.
+        await res.body?.cancel();
+        logger.error({ containerName: name, status: res.status, bytes: tarBuffer.length }, 'putArchive failed');
+        throw new Error(`Docker putArchive failed for ${name}: HTTP ${res.status}`);
       }
 
       // Consume the response body to release the connection back to the pool
       await res.body?.cancel();
 
-      logger.debug({ agentId, containerPath, tarSize: tarBuffer.length }, 'putArchive succeeded');
+      logger.debug({ containerName: name, status: res.status, bytes: tarBuffer.length }, 'putArchive succeeded');
     } catch (cause) {
       // Re-throw HTTP errors we already threw above
       if (cause instanceof Error && cause.message.startsWith('Docker putArchive failed')) {
@@ -870,14 +916,170 @@ export class DockerAgentManager {
       // also check 'AbortError' for environments where the spec differs.
       if (cause instanceof DOMException && (cause.name === 'AbortError' || cause.name === 'TimeoutError')) {
         const message = `Docker putArchive timed out for ${name} after 30s`;
-        logger.error({ err: cause, agentId, containerPath }, 'putArchive timed out');
+        logger.error({ containerName: name, bytes: tarBuffer.length, errName: cause.name }, 'putArchive timed out');
         throw new DockerPutArchiveTimeoutError(message);
       }
 
-      const message = cause instanceof Error ? cause.message : String(cause);
-      logger.error({ err: cause, agentId, containerPath }, 'putArchive network error');
-      throw new Error(`Docker putArchive network error for ${name}: ${message}`);
+      // Fetch errors can carry the request URL, which holds the path query; log only the error name.
+      const errName = cause instanceof Error ? cause.name : 'unknown';
+      logger.error({ containerName: name, bytes: tarBuffer.length, errName }, 'putArchive network error');
+      throw new Error(`Docker putArchive network error for ${name}`);
     }
+  }
+
+  /**
+   * Create and start a standby candidate container for an in-place agent update.
+   *
+   * The candidate uses the non-canonical name `herobids-agent-{agentId}-{updateShortId}`
+   * so the live container keeps the canonical name until retirement. The runtime
+   * starts with its restore gate closed. The image digest is resolved before create
+   * so it can be recorded as a label; a candidate without a digest is not created.
+   */
+  async startCandidate(
+    spec: DockerContainerSpec,
+    updateShortId: string,
+    overrides?: Omit<DockerStartOverrides, 'name' | 'mode'>,
+  ): Promise<{ containerId: string; name: string; imageRef: string; imageDigest: string }> {
+    const imageRef = overrides?.image ?? this.image;
+    const imageDigest = await this.inspectImageId(imageRef);
+    if (!imageDigest) {
+      throw new Error(`Cannot start update candidate: image digest unavailable for ${imageRef}`);
+    }
+
+    const started = await this.start(spec, {
+      ...overrides,
+      name: candidateContainerName(spec.agentId, updateShortId),
+      mode: 'standby',
+      labels: {
+        'herobids.role': 'agent',
+        'herobids.agentId': spec.agentId,
+        'herobids.sessionId': spec.sessionId,
+        ...overrides?.labels,
+        'herobids.imageDigest': imageDigest,
+      },
+    });
+    return { ...started, imageRef, imageDigest };
+  }
+
+  /**
+   * Stream `/workspace` from the source container into the candidate container.
+   *
+   * The source archive body is piped straight into the candidate's PUT body via a
+   * byte-counting TransformStream, so backpressure propagates and nothing is staged
+   * on disk or buffered whole. Only byte counts are returned or logged. On failure
+   * the candidate is force-removed so a partial copy is not left behind.
+   */
+  async transferWorkspace(sourceName: string, candidateName: string): Promise<{ bytes: number }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WORKSPACE_TRANSFER_TIMEOUT_MS);
+    try {
+      const getRes = await fetch(this.archiveUrl(sourceName, WORKSPACE_PATH).toString(), {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!getRes.ok || !getRes.body) {
+        await getRes.body?.cancel();
+        throw new Error(`workspace read from source failed: HTTP ${getRes.status}`);
+      }
+
+      let bytes = 0;
+      const counter = new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controllerOut) {
+          bytes += chunk.byteLength;
+          controllerOut.enqueue(chunk);
+        },
+      });
+
+      const putRes = await fetch(this.archiveUrl(candidateName, '/').toString(), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/x-tar' },
+        body: getRes.body.pipeThrough(counter),
+        // Required by undici when the request body is a stream.
+        duplex: 'half',
+        signal: controller.signal,
+      } as RequestInit);
+      if (!putRes.ok) {
+        const text = await putRes.text().catch(() => '');
+        throw new Error(`workspace write to candidate failed: HTTP ${putRes.status} ${text.slice(0, 300)}`);
+      }
+      await putRes.body?.cancel();
+
+      logger.info({ sourceName, candidateName, bytes }, 'Workspace transferred to update candidate');
+      return { bytes };
+    } catch (cause) {
+      await this.discardCandidate(candidateName).catch(() => undefined);
+      const message = cause instanceof Error ? cause.message : String(cause);
+      logger.error({ sourceName, candidateName, errorClass: cause instanceof Error ? cause.name : typeof cause }, 'Workspace transfer failed');
+      throw new WorkspaceTransferError(`Workspace transfer failed: ${message}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Compute the sorted regular-file manifest of `/workspace` in a container.
+   *
+   * The workspace is read back through the same archive API used for the copy and
+   * hashed as it streams, so source and candidate use identical code. An empty
+   * workspace yields an empty manifest.
+   */
+  async computeWorkspaceManifest(containerName: string): Promise<WorkspaceManifestEntry[]> {
+    const res = await fetch(this.archiveUrl(containerName, WORKSPACE_PATH).toString(), {
+      method: 'GET',
+      signal: AbortSignal.timeout(WORKSPACE_TRANSFER_TIMEOUT_MS),
+    });
+    if (!res.ok || !res.body) {
+      await res.body?.cancel();
+      throw new WorkspaceManifestError(`workspace manifest read failed for ${containerName}: HTTP ${res.status}`);
+    }
+    try {
+      return await computeTarWorkspaceManifest(res.body as unknown as AsyncIterable<Uint8Array>);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      throw new WorkspaceManifestError(`workspace manifest failed for ${containerName}: ${message}`);
+    }
+  }
+
+  /** Stop a container by reference and rename it so it can be kept for the rollback window. */
+  async retire(containerRef: string, retiredName: string): Promise<void> {
+    await this.stopByContainerId(containerRef);
+    await this.rename(containerRef, retiredName);
+  }
+
+  /**
+   * Rename a container. Docker returns 409 if the target name is taken.
+   * A 404 on the source name when the target already exists means an earlier attempt
+   * already renamed it, so a retry succeeds.
+   */
+  async rename(containerRef: string, newName: string): Promise<void> {
+    const res = await this.dockerRequest('POST', `/containers/${encodeURIComponent(containerRef)}/rename`, undefined, `?name=${encodeURIComponent(newName)}`);
+    if (!res.ok && res.status === 404) {
+      const target = await this.dockerRequest('GET', `/containers/${encodeURIComponent(newName)}/json`);
+      if (target.ok) {
+        logger.info({ containerRef, newName }, 'Agent container already renamed');
+        return;
+      }
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Docker container rename failed: HTTP ${res.status} ${text.slice(0, 300)}`);
+    }
+    logger.info({ containerRef, newName }, 'Agent container renamed');
+  }
+
+  /** Force-remove a candidate container. A missing container is treated as already discarded. */
+  async discardCandidate(containerRef: string): Promise<void> {
+    const res = await this.dockerRequest('DELETE', `/containers/${encodeURIComponent(containerRef)}`, undefined, '?force=true');
+    if (!res.ok && res.status !== 404) {
+      throw new Error(`Docker candidate discard failed: HTTP ${res.status}`);
+    }
+    logger.info({ containerRef }, 'Update candidate discarded');
+  }
+
+  private archiveUrl(containerName: string, containerPath: string): URL {
+    const url = new URL(`/containers/${encodeURIComponent(containerName)}/archive`, this.dockerApiBase);
+    url.searchParams.set('path', containerPath);
+    return url;
   }
 
   private dockerRequest(method: string, path: string, body?: unknown, suffix = ''): Promise<Response> {
@@ -900,5 +1102,21 @@ export class DockerPutArchiveTimeoutError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'DockerPutArchiveTimeoutError';
+  }
+}
+
+/** Workspace copy failed. The candidate has already been discarded when this is thrown. */
+export class WorkspaceTransferError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkspaceTransferError';
+  }
+}
+
+/** Workspace manifest could not be read or parsed. */
+export class WorkspaceManifestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkspaceManifestError';
   }
 }

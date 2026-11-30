@@ -41,6 +41,30 @@ export interface RuntimeLaunchConfig {
   resources: RuntimeResourceProfile;
   /** Network to join (adapter-specific interpretation; Docker network name, Nomad network stanza, etc.). */
   network?: string;
+  /** `standby` starts the runtime with its restore gate closed (no ticks, messages or tools). Default `active`. */
+  mode?: RuntimeMode;
+}
+
+/** Runtime launch mode. A standby runtime stays gated until its restore gate is opened. */
+export type RuntimeMode = 'standby' | 'active';
+
+/** Launch config for a candidate runtime used by an agent update. Always starts in standby. */
+export interface RuntimeCandidateLaunchConfig extends RuntimeLaunchConfig {
+  /** Short update identifier used to derive the candidate's runtime name. */
+  updateShortId: string;
+}
+
+/** Outcome of a workspace copy between two runtimes. */
+export interface WorkspaceTransferResult {
+  /** Bytes streamed from the source archive. */
+  bytes: number;
+}
+
+/** One regular file in a workspace manifest. Paths are relative to /workspace. */
+export interface WorkspaceManifestEntry {
+  path: string;
+  size: number;
+  sha256: string;
 }
 
 // ── Handle & Status ─────────────────────────────────────────────────────────
@@ -126,6 +150,13 @@ export const RUNTIME_ERROR_CODES = {
   NOT_FOUND: 'runtime.not_found',
   ALREADY_EXISTS: 'runtime.already_exists',
   SESSION_MISMATCH: 'runtime.session_mismatch',
+  WORKSPACE_TRANSFER_FAILED: 'runtime.workspace_transfer_failed',
+  WORKSPACE_MANIFEST_FAILED: 'runtime.workspace_manifest_failed',
+  RENAME_FAILED: 'runtime.rename_failed',
+  FREEZE_FAILED: 'runtime.freeze_failed',
+  THAW_FAILED: 'runtime.thaw_failed',
+  /** Operation is part of the update seam but this adapter has not implemented it yet. */
+  NOT_IMPLEMENTED: 'runtime.not_implemented',
 } as const;
 
 /** Helper to construct a {@link RuntimeError} with a known error code. */
@@ -135,6 +166,11 @@ export function runtimeError(
   context?: Record<string, unknown>,
 ): RuntimeError {
   return { code, message, context };
+}
+
+/** Error for an update-seam operation an adapter does not support yet. */
+export function notImplementedRuntimeError(operation: string): RuntimeError {
+  return runtimeError(RUNTIME_ERROR_CODES.NOT_IMPLEMENTED, `${operation} is not implemented by this runtime adapter`, { operation });
 }
 
 // ── Startup Observation ─────────────────────────────────────────────────────
@@ -220,4 +256,41 @@ export interface RuntimePort {
     runtimeId: string,
     sessionId: string,
   ): Promise<Result<RuntimeStartupObservation, RuntimeError>>;
+
+  /**
+   * Start a candidate runtime for an agent update. The runtime starts in standby
+   * with its restore gate closed. `runtimeRef` in the handle is the candidate name.
+   */
+  startCandidate(
+    config: RuntimeCandidateLaunchConfig,
+  ): Promise<Result<RuntimeHandle, RuntimeError>>;
+
+  /**
+   * Freeze a runtime's processes so no write can land while a handover takes its
+   * workspace manifest. Docker-only; other schedulers return NOT_IMPLEMENTED.
+   */
+  freeze(runtimeRef: string): Promise<Result<void, RuntimeError>>;
+
+  /** Resume a runtime frozen by {@link freeze}. Idempotent for a runtime that is not frozen. */
+  thaw(runtimeRef: string): Promise<Result<void, RuntimeError>>;
+
+  /** Copy `/workspace` from a source runtime into a candidate runtime. Streams; never stages on disk. */
+  transferWorkspace(
+    sourceRuntimeRef: string,
+    candidateRuntimeRef: string,
+  ): Promise<Result<WorkspaceTransferResult, RuntimeError>>;
+
+  /** Manifest (relative path, size, sha256) of a runtime's `/workspace` regular files, sorted by path. */
+  computeWorkspaceManifest(
+    runtimeRef: string,
+  ): Promise<Result<WorkspaceManifestEntry[], RuntimeError>>;
+
+  /** Stop a runtime and keep it stopped under `retiredName` (rollback window). Does not delete it. */
+  retire(runtimeRef: string, retiredName: string): Promise<Result<void, RuntimeError>>;
+
+  /** Rename a runtime. Used to give a promoted candidate the canonical name. */
+  rename(runtimeRef: string, newName: string): Promise<Result<void, RuntimeError>>;
+
+  /** Stop and remove a candidate that never got promoted. */
+  discardCandidate(runtimeRef: string): Promise<Result<void, RuntimeError>>;
 }

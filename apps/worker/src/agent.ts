@@ -13,6 +13,7 @@ import Redis from 'ioredis';
 import crypto from 'node:crypto';
 import { createLogger } from './logger.js';
 import { scannerGatedKey } from './redis-keys.js';
+import { shouldHoldForRestoreGate } from './agents/restore-gate.js';
 import { AGENT_MESSAGE_TYPES, AGENT_STYLE_RUNTIME_DEFAULTS, AgentRuntimePolicySchema, BASE_SKILL, FILE_MANAGEMENT_SKILL, PROGRAMMING_SKILL, WEB_ACCESS_SKILL, type ToolContext, AGENT_RUNTIME_ACTIVITY_TYPES, type ReasoningLevel, AGENT_STREAM_MAXLEN, type ScannerWakeContext, type RiskPosture, OpenRouterProviderControlsSchema, inferDependsOn, tokenize, expandToken, SYSTEM_SKILL_SLUGS, ExternalSkillProviderHttp, DEFAULT_PERMISSION_LEVEL, DEFAULT_EXTERNAL_BACKEND_REQUEST_TIMEOUT_MS } from '@herobids/domain';
 import { createDatabase, AgentRepository, ConversationRepository, skills, skillRevisions, agentSkills, agentConnections, connections, AgentDocumentsRepository, OutboundAttachmentAuditRepository } from '@herobids/db';
 import { LocalDocumentStore, OutboundAttachmentResolver, OutboundAttachmentService } from '@herobids/documents';
@@ -119,6 +120,8 @@ const logger = createLogger('agent-runtime');
 
 const AGENT_ID = process.env['AGENT_ID'];
 const SESSION_ID = process.env['SESSION_ID'];
+// 'standby' runtimes hold ticks, wakes and tools until the handover opens the restore gate.
+const RUNTIME_MODE = process.env['AGENT_RUNTIME_MODE'] === 'standby' ? 'standby' : 'active';
 const REDIS_URL = process.env['REDIS_URL'] ?? 'redis://localhost:6379';
 const AGENT_CONFIG_RAW = process.env['AGENT_CONFIG'] ?? '{}';
 // TOOL_POLICY is forwarded into the container and enforced here for direct-tier tools.
@@ -1911,6 +1914,13 @@ async function pollWakeSignals(): Promise<void> {
   if (!running || wakePollInFlight) {
     return;
   }
+  // Checked before XREADGROUP so wake signals are not consumed while the gate is closed.
+  // Re-arm on a timer: a one-shot return here would stop polling for good once the gate opens.
+  if (await shouldHoldForRestoreGate(RUNTIME_MODE, redis, SESSION_ID!)) {
+    clearTimeout(wakeGateTimer);
+    wakeGateTimer = setTimeout(() => void pollWakeSignals(), WAKE_SIGNAL_POLL_MS);
+    return;
+  }
 
   wakePollInFlight = true;
   try {
@@ -2003,14 +2013,19 @@ async function pollWakeSignals(): Promise<void> {
 }
 
 function startWakeSignalPolling(): void {
-  if (wakePollInFlight) {
+  // A second start must not create a second poll chain.
+  if (wakePollStarted) {
     return;
   }
+  wakePollStarted = true;
   void pollWakeSignals();
 }
 
 function stopWakeSignalPolling(): void {
+  wakePollStarted = false;
   wakePollInFlight = false;
+  clearTimeout(wakeGateTimer);
+  wakeGateTimer = undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -2060,6 +2075,9 @@ interface ToolCall {
 }
 
 async function executeTool(call: ToolCall, phase: 'scout' | 'judge' = 'judge'): Promise<string | null> {
+  if (await shouldHoldForRestoreGate(RUNTIME_MODE, redis, SESSION_ID!)) {
+    return 'Tool execution is unavailable until the runtime is restored.';
+  }
   const toolCorrelationId = crypto.randomUUID();
 
   const rejectToolCall = (message: string, options?: { fault?: boolean }): string => {
@@ -2592,6 +2610,8 @@ const WAKE_MIN_INTERVAL_MS = agentRuntimePolicy.wake.minIntervalMs; // sourced f
 let lastWakeTickAt = 0;
 let nextTickDueAt = 0;
 let wakePollInFlight = false;
+let wakePollStarted = false;
+let wakeGateTimer: ReturnType<typeof setTimeout> | undefined;
 // Set by the wake-signal poll loop when it observes a user message on the
 // outbound stream, and drained at the start of the next tick. The wake group
 // stays caught up even when the runtime group's cursor lags behind a backlog,
@@ -2852,6 +2872,7 @@ import { buildAssessmentReviewMessage } from './assessment-review-message.js';
  * tick interval, previousContextHash, or send a 'busy' heartbeat.
  */
 async function runTick(): Promise<TickOutcome> {
+  if (await shouldHoldForRestoreGate(RUNTIME_MODE, redis, SESSION_ID!)) return 'held';
   tickFailedThisTick = false;
   const pauseState = await runPauseGatedTick({
     tracker: pauseTracker,

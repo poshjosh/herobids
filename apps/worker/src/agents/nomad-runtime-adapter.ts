@@ -12,7 +12,7 @@ import type {
   RuntimeStopOptions,
 } from '@herobids/domain';
 import { ok, err } from '@herobids/domain';
-import { RUNTIME_ERROR_CODES } from '@herobids/domain';
+import { RUNTIME_ERROR_CODES, notImplementedRuntimeError } from '@herobids/domain';
 import { NomadClient as NomadClientImpl } from './nomad-client.js';
 import { createLogger } from '../logger.js';
 
@@ -816,6 +816,39 @@ export class NomadRuntimeAdapter implements RuntimePort {
         message: error instanceof Error ? error.message : 'Nomad reconcile failed',
       });
     }
+  }
+
+  /** Update seam is Docker-only until Phase 4 (Nomad). */
+  async startCandidate(): Promise<{ ok: false; error: RuntimeError }> {
+    return err(notImplementedRuntimeError('startCandidate'));
+  }
+
+  async transferWorkspace(): Promise<{ ok: false; error: RuntimeError }> {
+    return err(notImplementedRuntimeError('transferWorkspace'));
+  }
+
+  async computeWorkspaceManifest(): Promise<{ ok: false; error: RuntimeError }> {
+    return err(notImplementedRuntimeError('computeWorkspaceManifest'));
+  }
+
+  async retire(): Promise<{ ok: false; error: RuntimeError }> {
+    return err(notImplementedRuntimeError('retire'));
+  }
+
+  async freeze(): Promise<{ ok: false; error: RuntimeError }> {
+    return err(notImplementedRuntimeError('freeze'));
+  }
+
+  async thaw(): Promise<{ ok: false; error: RuntimeError }> {
+    return err(notImplementedRuntimeError('thaw'));
+  }
+
+  async rename(): Promise<{ ok: false; error: RuntimeError }> {
+    return err(notImplementedRuntimeError('rename'));
+  }
+
+  async discardCandidate(): Promise<{ ok: false; error: RuntimeError }> {
+    return err(notImplementedRuntimeError('discardCandidate'));
   }
 
   onTermination(handler: RuntimeTerminationHandler): () => void {

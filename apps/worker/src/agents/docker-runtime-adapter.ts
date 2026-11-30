@@ -1,12 +1,15 @@
 import type {
   RuntimePort,
   RuntimeLaunchConfig,
+  RuntimeCandidateLaunchConfig,
   RuntimeHandle,
   RuntimeInspectResult,
   RuntimeReconcileResult,
   RuntimeTerminationEvent,
   RuntimeTerminationHandler,
   RuntimeError,
+  WorkspaceTransferResult,
+  WorkspaceManifestEntry,
 } from '@herobids/domain';
 import { ok, err } from '@herobids/domain';
 import { RUNTIME_ERROR_CODES } from '@herobids/domain';
@@ -19,6 +22,38 @@ import type { PlatformAlertService } from '../alerting/platform-alert-service.js
 
 function toDockerEnv(envMap: Record<string, string>): string[] {
   return Object.entries(envMap).map(([k, v]) => `${k}=${v}`);
+}
+
+/**
+ * Build manager overrides from the port config. Fields present in the port config
+ * take precedence over the manager's construction-time defaults; absent fields fall back.
+ */
+function toStartOverrides(config: RuntimeLaunchConfig): DockerStartOverrides {
+  const overrides: DockerStartOverrides = {};
+  if (Object.keys(config.env).length > 0) {
+    overrides.envVars = toDockerEnv(config.env);
+  }
+  if (Object.keys(config.labels).length > 0) {
+    overrides.labels = config.labels;
+  }
+  if (config.resources) {
+    overrides.resources = {
+      memoryLimitMb: config.resources.memoryLimitMb,
+      cpuShares: config.resources.cpuShares,
+      tempStorageMb: config.resources.tempStorageMb,
+      maxProcesses: config.resources.maxProcesses,
+    };
+  }
+  if (config.image) {
+    overrides.image = config.image;
+  }
+  if (config.network) {
+    overrides.network = config.network;
+  }
+  if (config.mode) {
+    overrides.mode = config.mode;
+  }
+  return overrides;
 }
 
 // ── Adapter ─────────────────────────────────────────────────────────────────
@@ -73,30 +108,7 @@ export class DockerRuntimeAdapter implements RuntimePort {
     config: RuntimeLaunchConfig,
   ): Promise<{ ok: true; data: RuntimeHandle } | { ok: false; error: RuntimeError }> {
     try {
-      // Build overrides from the port config. When env/labels/resources/image/network
-      // are present in the port config, they flow through to the manager as overrides.
-      // When absent (legacy path), the manager uses its construction-time defaults.
-      const overrides: DockerStartOverrides = {};
-      if (Object.keys(config.env).length > 0) {
-        overrides.envVars = toDockerEnv(config.env);
-      }
-      if (Object.keys(config.labels).length > 0) {
-        overrides.labels = config.labels;
-      }
-      if (config.resources) {
-        overrides.resources = {
-          memoryLimitMb: config.resources.memoryLimitMb,
-          cpuShares: config.resources.cpuShares,
-          tempStorageMb: config.resources.tempStorageMb,
-          maxProcesses: config.resources.maxProcesses,
-        };
-      }
-      if (config.image) {
-        overrides.image = config.image;
-      }
-      if (config.network) {
-        overrides.network = config.network;
-      }
+      const overrides = toStartOverrides(config);
 
       const result = await this.manager.start(
         {
@@ -122,6 +134,141 @@ export class DockerRuntimeAdapter implements RuntimePort {
         code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
         message: error instanceof Error ? error.message : 'Docker launch failed',
         context: { agentId: config.agentId },
+      });
+    }
+  }
+
+  async startCandidate(
+    config: RuntimeCandidateLaunchConfig,
+  ): Promise<{ ok: true; data: RuntimeHandle } | { ok: false; error: RuntimeError }> {
+    try {
+      const result = await this.manager.startCandidate(
+        { agentId: config.agentId, sessionId: config.sessionId, agentConfig: {}, toolPolicy: {} },
+        config.updateShortId,
+        toStartOverrides(config),
+      );
+
+      return ok({
+        runtimeId: result.containerId,
+        agentId: config.agentId,
+        sessionId: config.sessionId,
+        startedAt: new Date().toISOString(),
+        imageRef: result.imageRef,
+        imageDigest: result.imageDigest,
+        runtimeRef: result.name,
+      });
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
+        message: error instanceof Error ? error.message : 'Docker candidate start failed',
+        context: { agentId: config.agentId },
+      });
+    }
+  }
+
+  async transferWorkspace(
+    sourceRuntimeRef: string,
+    candidateRuntimeRef: string,
+  ): Promise<{ ok: true; data: WorkspaceTransferResult } | { ok: false; error: RuntimeError }> {
+    try {
+      const result = await this.manager.transferWorkspace(sourceRuntimeRef, candidateRuntimeRef);
+      return ok({ bytes: result.bytes });
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED,
+        message: error instanceof Error ? error.message : 'Workspace transfer failed',
+        context: { sourceRuntimeRef, candidateRuntimeRef },
+      });
+    }
+  }
+
+  async computeWorkspaceManifest(
+    runtimeRef: string,
+  ): Promise<{ ok: true; data: WorkspaceManifestEntry[] } | { ok: false; error: RuntimeError }> {
+    try {
+      return ok(await this.manager.computeWorkspaceManifest(runtimeRef));
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.WORKSPACE_MANIFEST_FAILED,
+        message: error instanceof Error ? error.message : 'Workspace manifest failed',
+        context: { runtimeRef },
+      });
+    }
+  }
+
+  async retire(
+    runtimeRef: string,
+    retiredName: string,
+  ): Promise<{ ok: true; data: void } | { ok: false; error: RuntimeError }> {
+    try {
+      await this.manager.retire(runtimeRef, retiredName);
+      return ok(undefined);
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.STOP_FAILED,
+        message: error instanceof Error ? error.message : 'Docker retire failed',
+        context: { runtimeRef, retiredName },
+      });
+    }
+  }
+
+  async rename(
+    runtimeRef: string,
+    newName: string,
+  ): Promise<{ ok: true; data: void } | { ok: false; error: RuntimeError }> {
+    try {
+      await this.manager.rename(runtimeRef, newName);
+      return ok(undefined);
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.RENAME_FAILED,
+        message: error instanceof Error ? error.message : 'Docker rename failed',
+        context: { runtimeRef, newName },
+      });
+    }
+  }
+
+  async discardCandidate(
+    runtimeRef: string,
+  ): Promise<{ ok: true; data: void } | { ok: false; error: RuntimeError }> {
+    try {
+      await this.manager.discardCandidate(runtimeRef);
+      return ok(undefined);
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.STOP_FAILED,
+        message: error instanceof Error ? error.message : 'Docker candidate discard failed',
+        context: { runtimeRef },
+      });
+    }
+  }
+
+  async freeze(
+    runtimeRef: string,
+  ): Promise<{ ok: true; data: void } | { ok: false; error: RuntimeError }> {
+    try {
+      await this.manager.freezeContainer(runtimeRef);
+      return ok(undefined);
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.FREEZE_FAILED,
+        message: error instanceof Error ? error.message : 'Docker freeze failed',
+        context: { runtimeRef },
+      });
+    }
+  }
+
+  async thaw(
+    runtimeRef: string,
+  ): Promise<{ ok: true; data: void } | { ok: false; error: RuntimeError }> {
+    try {
+      await this.manager.thawContainer(runtimeRef);
+      return ok(undefined);
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.THAW_FAILED,
+        message: error instanceof Error ? error.message : 'Docker thaw failed',
+        context: { runtimeRef },
       });
     }
   }

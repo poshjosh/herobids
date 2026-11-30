@@ -151,7 +151,28 @@ export interface UpdateAgent {
 export interface InsertAgentRuntimeSession {
   id?: string;
   agentId: string;
+  /** `standby` creates a candidate that is not the current session until promoted. */
+  status?: 'starting' | 'standby';
   // tradingInstanceId REMOVED — sessions are agent-scoped
+}
+
+export interface PromoteStandbySessionInput {
+  agentId: string;
+  fromSessionId: string;
+  toSessionId: string;
+  imageDigest: string;
+  runtimeRef: string;
+}
+
+export type PromoteStandbySessionResult =
+  | { ok: true }
+  | { ok: false; reason: 'stale_from_session' | 'candidate_not_standby' };
+
+/** Thrown inside the promotion transaction so both writes roll back together. */
+class StandbyPromotionRejectedError extends Error {
+  constructor(readonly reason: 'stale_from_session' | 'candidate_not_standby') {
+    super(reason);
+  }
 }
 
 export interface UpdateAgentRuntimeSession {
@@ -505,6 +526,39 @@ export class AgentRepository {
     return this.getAgentStatus(id);
   }
 
+  /**
+   * Compare-and-set pause for a software update: moves only an `active` row to
+   * `paused`. Returns false when the row is not active (stopped, user-paused, missing),
+   * in which case nothing is changed.
+   */
+  async pauseAgentForUpdate(id: string): Promise<boolean> {
+    const updated = await this.db.update(agents).set({
+      status: 'paused',
+      pauseState: { reason: 'software_update', requestedBy: 'system', pausedAt: new Date().toISOString() },
+      updatedAt: new Date(),
+    }).where(and(eq(agents.id, id), eq(agents.status, 'active')))
+      .returning({ id: agents.id });
+    return updated.length > 0;
+  }
+
+  /**
+   * Compare-and-set resume after a software-update pause: moves a `paused` row to
+   * `active` only when the pause was placed by `pauseAgentForUpdate`. A stopped
+   * agent or a user pause is left untouched. Returns false when nothing changed.
+   */
+  async resumeAfterUpdate(id: string): Promise<boolean> {
+    const updated = await this.db.update(agents).set({
+      status: 'active',
+      pauseState: null,
+      updatedAt: new Date(),
+    }).where(and(
+      eq(agents.id, id),
+      eq(agents.status, 'paused'),
+      sql`${agents.pauseState}->>'reason' = 'software_update'`,
+    )).returning({ id: agents.id });
+    return updated.length > 0;
+  }
+
   async deleteAgent(id: string): Promise<void> {
     await this.db.delete(agents).where(eq(agents.id, id));
   }
@@ -547,7 +601,7 @@ export class AgentRepository {
       id,
       agentId: input.agentId,
       // tradingInstanceId REMOVED
-      status: 'starting',
+      status: input.status ?? 'starting',
     });
     return id;
   }
@@ -695,6 +749,45 @@ export class AgentRepository {
 
   async markSessionStopped(sessionId: string, stoppedAt: Date): Promise<boolean> {
     return this.markSessionEnded(sessionId, 'stopped', stoppedAt);
+  }
+
+  /**
+   * Swap the current session for a standby candidate in one transaction. Compare-and-set on the
+   * from-session: if it is no longer the active session, nothing changes. The unique active-agent
+   * index excludes `stopped` and `standby`, so the from-session is stopped before the candidate
+   * becomes `starting`.
+   */
+  async promoteStandbySession(input: PromoteStandbySessionInput): Promise<PromoteStandbySessionResult> {
+    try {
+      await this.db.transaction(async (tx) => {
+        const retired = await tx.update(agentRuntimeSessions).set({
+          status: 'stopped',
+          stoppedAt: new Date(),
+        }).where(and(
+          eq(agentRuntimeSessions.id, input.fromSessionId),
+          eq(agentRuntimeSessions.agentId, input.agentId),
+          inArray(agentRuntimeSessions.status, ['starting', 'launching', 'running', 'unhealthy']),
+        )).returning({ id: agentRuntimeSessions.id });
+        if (retired.length === 0) throw new StandbyPromotionRejectedError('stale_from_session');
+
+        const promoted = await tx.update(agentRuntimeSessions).set({
+          status: 'starting',
+          imageDigest: input.imageDigest,
+          runtimeRef: input.runtimeRef,
+        }).where(and(
+          eq(agentRuntimeSessions.id, input.toSessionId),
+          eq(agentRuntimeSessions.agentId, input.agentId),
+          eq(agentRuntimeSessions.status, 'standby'),
+        )).returning({ id: agentRuntimeSessions.id });
+        if (promoted.length === 0) throw new StandbyPromotionRejectedError('candidate_not_standby');
+      });
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof StandbyPromotionRejectedError) {
+        return { ok: false, reason: error.reason };
+      }
+      throw error;
+    }
   }
 
   async markSessionStartTimedOut(
