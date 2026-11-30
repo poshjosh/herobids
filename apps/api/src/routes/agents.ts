@@ -636,6 +636,23 @@ async function listSkillIdsByAgentId(db: Database, agentIds: string[]): Promise<
   return skillIdsByAgentId;
 }
 
+/**
+ * True when the running digest differs from the latest digest; null when either side is unknown.
+ * Only valid when both values come from the same backend: Docker stores the local image ID while
+ * Nomad stores a registry digest, so they never match across backends. Phase 1 has no latest value,
+ * so this always returns null from the route. The update flow (Phase 3) must scope the comparison
+ * per backend before latest is populated.
+ * Exported so the cross-backend rule is tested directly; the route cannot reach the cross-backend branch in Phase 1.
+ */
+export type ImageDigestBackend = 'docker' | 'nomad';
+export type ImageDigestSide = { digest: string | null; backend: ImageDigestBackend | null };
+
+export function compareImageDigests(current: ImageDigestSide, latest: ImageDigestSide): boolean | null {
+  if (!current.digest || !latest.digest) return null;
+  if (!current.backend || current.backend !== latest.backend) return null;
+  return current.digest !== latest.digest;
+}
+
 export async function agentRoutes(
   app: FastifyInstance,
   db: Database,
@@ -3125,6 +3142,46 @@ export async function agentRoutes(
       .limit(1);
 
     return reply.send({ ...agent, runtimeStatus: session?.status ?? null });
+  });
+
+  // Read-only image update status. Current image comes from the agent's live runtime session.
+  // Latest is null: the worker resolves the configured image from its own environment
+  // (NOMAD_AGENT_IMAGE / AGENT_IMAGE), which the API process does not read.
+  app.get<{ Params: { id: string } }>('/agents/:id/update', { preHandler: requireUserCaller }, async (request, reply) => {
+    const { id } = request.params;
+    const [agent] = await db.select({ id: agents.id }).from(agents)
+      .where(and(eq(agents.id, id), eq(agents.userId, request.userId)));
+    if (!agent) {
+      return reply.status(404).send({ error: 'not_found' });
+    }
+
+    // Standby sessions are not the current runtime, so they never report a current image.
+    const [session] = await db.select({
+      imageRef: agentRuntimeSessions.imageRef,
+      imageDigest: agentRuntimeSessions.imageDigest,
+    }).from(agentRuntimeSessions)
+      .where(and(
+        eq(agentRuntimeSessions.agentId, id),
+        inArray(agentRuntimeSessions.status, ['starting', 'launching', 'running', 'unhealthy']),
+      ))
+      .orderBy(desc(agentRuntimeSessions.startedAt))
+      .limit(1);
+
+    const currentImageRef = session?.imageRef ?? null;
+    const currentImageDigest = session?.imageDigest ?? null;
+    const latestImageRef = null;
+    const latestImageDigest = null;
+    return reply.send({
+      currentImageRef,
+      currentImageDigest,
+      latestImageRef,
+      latestImageDigest,
+      // Backend is not stored on sessions in Phase 1, so no comparison is made here (always null).
+      updateAvailable: compareImageDigests(
+        { digest: currentImageDigest, backend: null },
+        { digest: latestImageDigest, backend: null },
+      ),
+    });
   });
 
   // The agent's own child allowance. An agent key may read only its own agent (requireSelfAgentOrUser);

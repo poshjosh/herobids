@@ -691,6 +691,80 @@ describe('AgentSessionManager', () => {
     expect(streamSubscribe).not.toHaveBeenCalled();
   });
 
+  it('keeps a launched session running and logs a warning when recording runtime metadata fails', async () => {
+    const streamSubscribe = vi.fn().mockResolvedValue(undefined);
+    const { agentRepo, runtimeLauncher } = buildManager();
+    const manager = new AgentSessionManager(
+      agentRepo as any,
+      {} as any,
+      runtimeLauncher as any,
+      { streamSubscribe, budgets: TEST_RUNTIME_BUDGETS },
+    );
+
+    (agentRepo.getLaunchableStartingSessions as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 'sess-meta', agentId: 'agent-meta', botId: 'inst-meta' },
+    ]);
+    (runtimeLauncher.launch as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      containerId: 'container-meta',
+      agentId: 'agent-meta',
+      sessionId: 'sess-meta',
+      startedAt: new Date().toISOString(),
+      imageRef: 'herobids/agent:latest',
+      imageDigest: 'sha256:abc',
+      runtimeRef: 'container-meta',
+    });
+    (agentRepo.updateSession as ReturnType<typeof vi.fn>).mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+      if ('imageRef' in patch) throw new Error('db unavailable');
+    });
+
+    await manager.reconcileStartingSessions();
+
+    expect(runtimeLauncher.launch).toHaveBeenCalledOnce();
+    expect(runtimeLauncher.stop).not.toHaveBeenCalled();
+    expect(agentRepo.markSessionStopped).not.toHaveBeenCalled();
+    expect(agentRepo.updateAgent).not.toHaveBeenCalledWith('agent-meta', { status: 'stopped' });
+    expect(streamSubscribe).toHaveBeenCalledWith('agent-meta');
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'sess-meta', agentId: 'agent-meta' }),
+      'Failed to record runtime metadata after launch',
+    );
+  });
+
+  it('records image ref, digest, and runtime ref on the session after launch, using null for missing digest', async () => {
+    const { agentRepo, runtimeLauncher } = buildManager();
+    const manager = new AgentSessionManager(
+      agentRepo as any,
+      {} as any,
+      runtimeLauncher as any,
+      { streamSubscribe: vi.fn().mockResolvedValue(undefined), budgets: TEST_RUNTIME_BUDGETS },
+    );
+
+    (agentRepo.getLaunchableStartingSessions as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 'sess-digest', agentId: 'agent-digest', botId: 'inst-digest' },
+    ]);
+    (runtimeLauncher.launch as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      containerId: 'container-digest',
+      agentId: 'agent-digest',
+      sessionId: 'sess-digest',
+      startedAt: new Date().toISOString(),
+      imageRef: 'herobids/agent:1.2.3',
+      runtimeRef: 'runtime-digest',
+    });
+
+    mockLoggerWarn.mockClear();
+    await manager.reconcileStartingSessions();
+
+    expect(agentRepo.updateSession).toHaveBeenCalledWith('sess-digest', {
+      imageRef: 'herobids/agent:1.2.3',
+      imageDigest: null,
+      runtimeRef: 'runtime-digest',
+    });
+    expect(mockLoggerWarn).not.toHaveBeenCalledWith(
+      expect.anything(),
+      'Failed to record runtime metadata after launch',
+    );
+  });
+
   it('does not call streamSubscribe when the session claim fails (regression guard)', async () => {
     const streamSubscribe = vi.fn().mockResolvedValue(undefined);
     const { agentRepo, runtimeLauncher } = buildManager();
@@ -1556,6 +1630,27 @@ describe('AgentSessionManager', () => {
         'agent-race',
         expect.objectContaining({ reason: 'trading_actor_runtime_failed' }),
       );
+    });
+
+    it('ignores an actor failure on a standby session without stopping or crashing anything', async () => {
+      const { manager, agentRepo, runtimeLauncher } = buildManager();
+      const eventPublisher = (manager as unknown as {
+        eventPublisher: {
+          emitGuardrailTriggered: ReturnType<typeof vi.fn>;
+        };
+      }).eventPublisher;
+
+      (agentRepo.getSession as ReturnType<typeof vi.fn>).mockResolvedValue({
+        id: 'sess-standby',
+        agentId: 'agent-standby',
+        status: 'standby',
+      });
+
+      await manager.handleRuntimeFailure('sess-standby', 'agent-standby', 'user-1', new Error('actor init failed'));
+
+      expect(runtimeLauncher.stop).not.toHaveBeenCalled();
+      expect(agentRepo.updateSession).not.toHaveBeenCalled();
+      expect(eventPublisher.emitGuardrailTriggered).not.toHaveBeenCalled();
     });
   });
 

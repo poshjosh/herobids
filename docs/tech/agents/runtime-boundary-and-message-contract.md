@@ -201,7 +201,7 @@ Pause is an agent guardrail, not a container stop. Pause and resume only write `
 An agent container calls the platform API with its own key. Agent-created agents (001-agent-creating-agents) depend on this key to identify the caller.
 
 - When the worker starts a runtime, it generates a random key and injects it into the container. Only its hash is stored, in `agent_runtime_sessions.api_key_hash` (unique). The raw key is never logged or stored.
-- The API hashes the presented key and looks up the runtime session. The request acts as that agent and its owner. It is refused when the runtime session is `stopped` or `crashed`, when the agent is `stopped`, `crashed` or `paused`, and when the owner row is missing. Stopping or crashing the runtime therefore revokes the key.
+- The API hashes the presented key and looks up the runtime session. The request acts as that agent and its owner. It is refused when the runtime session is `stopped`, `crashed` or `standby`, when the agent is `stopped`, `crashed` or `paused`, and when the owner row is missing. Stopping, crashing or standing down the runtime therefore revokes the key.
 - Default-deny: a route refuses agent keys unless it sets `config.agentAccess`. `self` limits a key to its own agent. `child-create` lets a key call `POST /agents`, with lineage taken from the key. `creator` limits a key to direct children. The guards are in `apps/api/src/plugins/auth.ts`.
 - User-owned changes (child allowance, start, resume, edit, delete) use `requireUserCaller` and refuse every agent key.
 - Known gap: the container still has `DATABASE_URL` and `REDIS_URL`, so the key does not yet remove direct database access. A restricted database role is a separate task.

@@ -29,8 +29,8 @@ declare module 'fastify' {
 
 export type AgentAccessLevel = 'self' | 'child-create' | 'creator';
 
-/** Runtime statuses whose API keys are revoked. */
-const INACTIVE_RUNTIME_STATUSES = ['stopped', 'crashed'];
+/** Runtime statuses whose API keys are revoked. Standby is inactive until resumed. */
+const INACTIVE_RUNTIME_STATUSES = ['stopped', 'crashed', 'standby'];
 
 /**
  * Auth plugin — verifies Bearer JWT on every request (except public routes).

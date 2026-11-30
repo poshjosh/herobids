@@ -754,6 +754,7 @@ export class AgentRepository {
     }).where(and(
       eq(agentRuntimeSessions.id, sessionId),
       isNull(agentRuntimeSessions.runtimeRegisteredAt),
+      // Standby is intentionally allowed: the candidate lifecycle writes it. Current-session reads use positive filters that exclude standby.
       notInArray(agentRuntimeSessions.status, ['stopped', 'crashed']),
     )).returning({ id: agentRuntimeSessions.id });
 
@@ -769,6 +770,7 @@ export class AgentRepository {
       placementAllocationId: allocationId,
     }).where(and(
       eq(agentRuntimeSessions.id, sessionId),
+      // Standby is intentionally allowed: the candidate lifecycle writes it. Current-session reads use positive filters that exclude standby.
       notInArray(agentRuntimeSessions.status, ['stopped', 'crashed']),
       or(
         isNull(agentRuntimeSessions.firstPlacedAt),

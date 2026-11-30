@@ -648,3 +648,98 @@ describe('DockerAgentManager — onAgentCrashed callback', () => {
     expect(agentRepo.updateAgent).not.toHaveBeenCalled();
   });
 });
+
+describe('DockerAgentManager — image digest lookup failure', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  const containerId = 'container-abc';
+
+  function makeFetchWithImageInspect(imageInspect: () => Promise<Response>) {
+    return vi.fn().mockImplementation((url: string, _init: RequestInit) => {
+      if (url.includes('/images/')) return imageInspect();
+      if (url.includes('/create')) {
+        return Promise.resolve(new Response(JSON.stringify({ Id: containerId }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      }
+      if (url.includes(`/${containerId}/start`)) {
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    });
+  }
+
+  it('resolves start() with imageDigest null when the image inspect returns 500', async () => {
+    vi.stubGlobal('fetch', makeFetchWithImageInspect(() =>
+      Promise.resolve(new Response('boom', { status: 500 })),
+    ));
+
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+    const result = await manager.start(SPEC);
+
+    expect(result.containerId).toBe(containerId);
+    expect(result.imageDigest).toBeNull();
+  });
+
+  it('resolves start() with imageDigest null when the image inspect throws', async () => {
+    vi.stubGlobal('fetch', makeFetchWithImageInspect(() =>
+      Promise.reject(new Error('socket hang up')),
+    ));
+
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+    const result = await manager.start(SPEC);
+
+    expect(result.containerId).toBe(containerId);
+    expect(result.imageDigest).toBeNull();
+  });
+
+  it('returns the local image ID from the image inspect as imageDigest', async () => {
+    const imageId = `sha256:${'a'.repeat(64)}`;
+    vi.stubGlobal('fetch', makeFetchWithImageInspect(() =>
+      Promise.resolve(new Response(JSON.stringify({ Id: imageId }), { status: 200 })),
+    ));
+
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+    const result = await manager.start(SPEC);
+
+    expect(result.imageDigest).toBe(imageId);
+  });
+
+  it('resolves imageDigest null when the image inspect Id lacks the sha256 prefix', async () => {
+    vi.stubGlobal('fetch', makeFetchWithImageInspect(() =>
+      Promise.resolve(new Response(JSON.stringify({ Id: 'a'.repeat(64) }), { status: 200 })),
+    ));
+
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+    const result = await manager.start(SPEC);
+
+    expect(result.imageDigest).toBeNull();
+  });
+
+  it('returns the created container name and the configured image as imageRef', async () => {
+    vi.stubGlobal('fetch', makeFetchWithImageInspect(() =>
+      Promise.resolve(new Response(JSON.stringify({ Id: `sha256:${'b'.repeat(64)}` }), { status: 200 })),
+    ));
+
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+    const result = await manager.start(SPEC);
+
+    expect(result).toMatchObject({
+      containerId,
+      name: `herobids-agent-${SPEC.agentId}`,
+      imageRef: BASE_CONFIG.agentImage,
+    });
+  });
+
+  it('returns the override image as imageRef when one is supplied', async () => {
+    vi.stubGlobal('fetch', makeFetchWithImageInspect(() =>
+      Promise.resolve(new Response(JSON.stringify({ Id: `sha256:${'c'.repeat(64)}` }), { status: 200 })),
+    ));
+
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+    const result = await manager.start(SPEC, { image: 'herobids-agent:1.2.3' });
+
+    expect(result.imageRef).toBe('herobids-agent:1.2.3');
+  });
+});

@@ -11,8 +11,17 @@ export const agentRuntimeSessions = pgTable('agent_runtime_sessions', {
   id: text('id').primaryKey(),
   agentId: text('agent_id').notNull().references(() => agents.id, { onDelete: 'cascade' }),
   // tradingInstanceId REMOVED — sessions are agent-scoped; one container manages all agent bots
-  /** Runtime status: starting | launching | running | unhealthy | stopped | crashed */
+  /** Runtime status: starting | launching | running | unhealthy | standby | stopped | crashed */
   status: text('status').notNull().default('starting'),
+  /** Image reference the runtime was launched from (configured tag or pin). Null for rows created before this column existed. */
+  imageRef: text('image_ref'),
+  /**
+   * Image identity when known. Docker stores the local image ID (`sha256:` config hash).
+   * Nomad stores the digest from an `@sha256:` pin; tag pins store null.
+   */
+  imageDigest: text('image_digest'),
+  /** Scheduler-side runtime identifier (Docker container name or Nomad job ID). */
+  runtimeRef: text('runtime_ref'),
   /** Last heartbeat timestamp */
   lastHeartbeatAt: timestamp('last_heartbeat_at', { withTimezone: true }),
   /** Resource telemetry */
@@ -44,5 +53,5 @@ export const agentRuntimeSessions = pgTable('agent_runtime_sessions', {
   // Prevents two concurrent active/starting/unhealthy sessions for the same agent.
   uniqueIndex('uq_agent_runtime_sessions_active_agent')
     .on(t.agentId)
-    .where(sql`${t.status} NOT IN ('stopped', 'crashed')`),
+    .where(sql`${t.status} NOT IN ('stopped', 'crashed', 'standby')`),
 ]);

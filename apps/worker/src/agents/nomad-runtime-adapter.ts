@@ -139,6 +139,12 @@ function agentJobId(agentId: string): string {
   return `${AGENT_JOB_PREFIX}${agentId}`;
 }
 
+/** Digest only when the ref is pinned by digest. Operator tag pins (`:sha-<commit>`) yield null. */
+function digestFromImageRef(imageRef: string): string | null {
+  const match = /@(sha256:[0-9a-f]{64})$/.exec(imageRef);
+  return match ? match[1]! : null;
+}
+
 function nanosToDate(nanos: unknown): Date | null {
   if (typeof nanos !== 'number' || !Number.isFinite(nanos) || nanos <= 0) return null;
   const date = new Date(nanos / 1_000_000);
@@ -444,6 +450,9 @@ export class NomadRuntimeAdapter implements RuntimePort {
         agentId: config.agentId,
         sessionId: config.sessionId,
         startedAt: new Date().toISOString(),
+        imageRef: config.image,
+        imageDigest: digestFromImageRef(config.image),
+        runtimeRef: jobId,
       };
 
       logger.info({ jobId, agentId: config.agentId }, 'Nomad job registered');

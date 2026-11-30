@@ -203,6 +203,39 @@ describe('NomadRuntimeAdapter.stop session guard', () => {
   });
 });
 
+describe('NomadRuntimeAdapter.launch imageDigest', () => {
+  const DIGEST = `sha256:${'a'.repeat(64)}`;
+
+  async function launchWithImage(image: string) {
+    const request = vi.fn(async () => jsonResponse({}, 200));
+    const nomadClient = { request } as unknown as NomadClient;
+    const adapter = new NomadRuntimeAdapter({ ...baseAdapter, nomadClient });
+    const result = await adapter.launch({ ...baseLaunch, image });
+    await adapter.shutdown();
+    if (!result.ok) throw new Error(`launch failed: ${result.error.message}`);
+    return result.data;
+  }
+
+  it('returns a null digest for a tag pin', async () => {
+    const handle = await launchWithImage('ghcr.io/poshjosh/herobids-agent:sha-abc1234');
+
+    expect(handle.imageRef).toBe('ghcr.io/poshjosh/herobids-agent:sha-abc1234');
+    expect(handle.imageDigest).toBeNull();
+  });
+
+  it('returns the digest for an @sha256: pin', async () => {
+    const handle = await launchWithImage(`ghcr.io/poshjosh/herobids-agent@${DIGEST}`);
+
+    expect(handle.imageDigest).toBe(DIGEST);
+  });
+
+  it('returns a null digest for a malformed @sha256: pin', async () => {
+    const handle = await launchWithImage('ghcr.io/poshjosh/herobids-agent@sha256:deadbeef');
+
+    expect(handle.imageDigest).toBeNull();
+  });
+});
+
 describe('NomadRuntimeAdapter.observeStartup', () => {
   it('reports queued with the registration time when no allocation exists', async () => {
     const adapter = startupAdapter({ body: jobFixture });

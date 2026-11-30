@@ -599,13 +599,22 @@ export class AgentSessionManager {
         };
         const { rawKey: agentApiKey, keyHash: apiKeyHash } = generateAgentApiKey();
         await this.agentRepo.updateSession(session.id, { apiKeyHash });
-        await this.runtimeLauncher.launch({
+        const runtimeHandle = await this.runtimeLauncher.launch({
           agentId: session.agentId,
           sessionId: session.id,
           agentConfig,
           runtimeDescriptor,
           toolPolicy: (agent.toolPolicy as Record<string, unknown> | null) ?? {},
           agentApiKey,
+        });
+        // The container is already running: a metadata write failure must not abort launch,
+        // otherwise the failure path would stop the session while the runtime keeps running.
+        await this.agentRepo.updateSession(session.id, {
+          imageRef: runtimeHandle.imageRef ?? null,
+          imageDigest: runtimeHandle.imageDigest ?? null,
+          runtimeRef: runtimeHandle.runtimeRef ?? null,
+        }).catch((metaErr: unknown) => {
+          logger.warn({ metaErr, sessionId: session.id, agentId: session.agentId }, 'Failed to record runtime metadata after launch');
         });
         if (this.isCapacityAwareStartEnabled()) {
           const registered = await this.agentRepo.markRuntimeRegistered(session.id, new Date());
@@ -1214,6 +1223,12 @@ export class AgentSessionManager {
 
     if (!session || session.status === 'stopped' || session.status === 'crashed') {
       logger.info({ sessionId, agentId, status: session?.status }, 'Agent trading actor failure ignored — session already terminal');
+      return;
+    }
+    // Deliberate: standby is not a terminal session, so its failures are ignored here and must not
+    // crash the agent or stop the runtime. The candidate lifecycle owns standby (Phase 2).
+    if (session.status === 'standby') {
+      logger.info({ sessionId, agentId }, 'Agent trading actor failure ignored — session is standby and not current');
       return;
     }
 

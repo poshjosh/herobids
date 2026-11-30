@@ -113,6 +113,9 @@ export class DockerRuntimeAdapter implements RuntimePort {
         agentId: config.agentId,
         sessionId: config.sessionId,
         startedAt: new Date().toISOString(),
+        imageRef: result.imageRef,
+        imageDigest: result.imageDigest,
+        runtimeRef: result.name,
       });
     } catch (error) {
       return err({

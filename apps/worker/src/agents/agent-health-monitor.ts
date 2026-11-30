@@ -145,7 +145,7 @@ export class AgentHealthMonitor {
             .from(agentRuntimeSessions)
             .where(and(
               inArray(agentRuntimeSessions.id, handleSessionIds),
-              notInArray(agentRuntimeSessions.status, ['starting', 'launching', 'running', 'unhealthy']),
+              notInArray(agentRuntimeSessions.status, ['starting', 'launching', 'running', 'unhealthy', 'standby']),
             ));
           for (const session of stoppedSessions) {
             logger.info({ sessionId: session.id }, 'Cleaning up runtime handle for stopped session');

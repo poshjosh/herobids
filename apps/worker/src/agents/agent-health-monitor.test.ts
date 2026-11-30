@@ -8,6 +8,50 @@ vi.mock('drizzle-orm', async (importOriginal) => {
   return { ...actual, lt: vi.fn(actual.lt) };
 });
 
+/**
+ * Evaluates the drizzle conditions the monitor passes to where() against seeded rows.
+ * Relies on drizzle's SQL chunk shape (column objects, ' = ' / ' in ' / ' not in ' / ' < ' text chunks).
+ * The stopped-session positive control in the standby test fails if that shape changes.
+ */
+function rowMatches(node: unknown, row: Record<string, unknown>, table: Record<string, unknown>): boolean {
+  const chunks = (node as { queryChunks?: unknown[] } | undefined)?.queryChunks;
+  if (!Array.isArray(chunks)) return true;
+  const column = chunks.find((c) => c && typeof c === 'object' && 'columnType' in c);
+  const operator = chunks
+    .map((c) => (c && typeof c === 'object' && Array.isArray((c as { value?: unknown }).value)
+      ? (c as { value: string[] }).value.join('')
+      : undefined))
+    .find((t) => t !== undefined && [' = ', ' in ', ' not in ', ' < '].includes(t));
+  if (column && operator) {
+    const key = Object.keys(table).find((k) => table[k] === column);
+    const cell = key === undefined ? undefined : row[key];
+    const unwrap = (v: unknown): unknown => (v && typeof v === 'object' && 'encoder' in v ? (v as { value: unknown }).value : v);
+    const list = (chunks.find((c) => Array.isArray(c)) as unknown[] | undefined)?.map(unwrap) ?? [];
+    const param = unwrap(chunks.find((c) => c && typeof c === 'object' && 'encoder' in c));
+    switch (operator) {
+      case ' in ': return list.includes(cell);
+      case ' not in ': return !list.includes(cell);
+      case ' = ': return cell === param;
+      case ' < ': return (cell as Date).getTime() < (param as Date).getTime();
+    }
+  }
+  return chunks
+    .filter((c) => c && typeof c === 'object' && Array.isArray((c as { queryChunks?: unknown }).queryChunks))
+    .every((c) => rowMatches(c, row, table));
+}
+
+function seededDb(rows: Array<Record<string, unknown>>) {
+  return {
+    select: vi.fn().mockImplementation(() => ({
+      from: vi.fn().mockImplementation((table: Record<string, unknown>) => ({
+        where: vi.fn().mockImplementation((cond: unknown) =>
+          Promise.resolve(rows.filter((row) => rowMatches(cond, row, table))),
+        ),
+      })),
+    })),
+  };
+}
+
 describe('AgentHealthMonitor', () => {
   function buildMonitor(queryResults: Array<Array<Record<string, unknown>>>) {
     const sessionManager = {
@@ -231,6 +275,51 @@ describe('AgentHealthMonitor', () => {
       expect(runtimeStop).toHaveBeenCalledWith('sess-fail');
       // Document cleanup should also proceed even though callback threw
       expect(runtimeLauncher.cleanupSessionDocuments).toHaveBeenCalledWith('agent-2', 'sess-fail');
+    });
+
+    it('leaves a standby session handle alone while still cleaning up a stopped one', async () => {
+      const onTerminalSessionCleanup = vi.fn().mockResolvedValue(undefined);
+      const runtimeStop = vi.fn().mockResolvedValue(undefined);
+
+      const runtimeLauncher = {
+        getActiveRuntimes: vi.fn().mockReturnValue([
+          { sessionId: 'sess-standby', agentId: 'agent-3' },
+          { sessionId: 'sess-stopped', agentId: 'agent-3' },
+        ]),
+        stop: runtimeStop,
+        cleanupSessionDocuments: vi.fn().mockResolvedValue(undefined),
+      };
+
+      const sessionManager = {
+        markUnhealthy: vi.fn().mockResolvedValue(undefined),
+        handleStartTimeout: vi.fn().mockResolvedValue(undefined),
+      };
+
+      const longAgo = new Date('2026-01-01T00:00:00.000Z');
+      const seededRows = [
+        { id: 'sess-standby', agentId: 'agent-3', status: 'standby', startedAt: longAgo, lastHeartbeatAt: longAgo },
+        { id: 'sess-stopped', agentId: 'agent-3', status: 'stopped', startedAt: longAgo, lastHeartbeatAt: longAgo },
+      ];
+      const db = seededDb(seededRows);
+
+      const monitor = new AgentHealthMonitor(
+        db as any,
+        sessionManager as any,
+        { checkIntervalMs: 1000, heartbeatTimeoutMs: 30000, onTerminalSessionCleanup },
+        runtimeLauncher as any,
+      );
+
+      await (monitor as any).checkHealth();
+
+      // Positive control: the stopped session goes through the terminal path.
+      expect(onTerminalSessionCleanup).toHaveBeenCalledTimes(1);
+      expect(onTerminalSessionCleanup).toHaveBeenCalledWith('agent-3', 'sess-stopped', 'stopped');
+      expect(runtimeStop).toHaveBeenCalledTimes(1);
+      expect(runtimeStop).toHaveBeenCalledWith('sess-stopped');
+
+      expect(onTerminalSessionCleanup).not.toHaveBeenCalledWith('agent-3', 'sess-standby', expect.anything());
+      expect(runtimeLauncher.cleanupSessionDocuments).not.toHaveBeenCalledWith('agent-3', 'sess-standby');
+      expect(runtimeStop).not.toHaveBeenCalledWith('sess-standby');
     });
   });
 });

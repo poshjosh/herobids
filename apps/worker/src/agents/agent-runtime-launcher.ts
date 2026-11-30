@@ -82,6 +82,9 @@ export interface LauncherRuntimeHandle {
   agentId: string;
   sessionId: string;
   startedAt: string;
+  imageRef?: string;
+  imageDigest?: string | null;
+  runtimeRef?: string;
 }
 
 /**
@@ -423,6 +426,9 @@ export class AgentRuntimeLauncher {
       agentId: config.agentId,
       sessionId: config.sessionId,
       startedAt: portResult.data.startedAt,
+      imageRef: portResult.data.imageRef,
+      imageDigest: portResult.data.imageDigest,
+      runtimeRef: portResult.data.runtimeRef,
     };
     this.runtimes.set(config.sessionId, handle);
 

@@ -52,6 +52,12 @@ export interface RuntimeHandle {
   agentId: string;
   sessionId: string;
   startedAt: string;
+  /** Image reference the runtime was launched from. Optional for adapters that cannot report it. */
+  imageRef?: string;
+  /** Resolved image digest (`sha256:...`), or null when it cannot be determined. */
+  imageDigest?: string | null;
+  /** Scheduler-side name for the runtime (Docker container name or Nomad job ID). */
+  runtimeRef?: string;
 }
 
 /** Observable runtime status. */

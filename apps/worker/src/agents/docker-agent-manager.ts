@@ -228,7 +228,7 @@ export class DockerAgentManager {
   async start(
     spec: DockerContainerSpec,
     overrides?: DockerStartOverrides,
-  ): Promise<{ containerId: string }> {
+  ): Promise<{ containerId: string; name: string; imageRef: string; imageDigest: string | null }> {
     const name = `herobids-agent-${spec.agentId}`;
 
     // Remove any existing container with the same name to allow restart
@@ -364,7 +364,26 @@ export class DockerAgentManager {
     }
 
     logger.info({ containerId: created.Id, agentId: spec.agentId, sessionId: spec.sessionId }, 'Agent container started');
-    return { containerId: created.Id };
+    return {
+      containerId: created.Id,
+      name,
+      imageRef: effectiveImage,
+      imageDigest: await this.inspectImageId(effectiveImage),
+    };
+  }
+
+  /** Resolve the local image ID (`sha256:...`). Null when the daemon cannot report it; never fails the launch. */
+  private async inspectImageId(image: string): Promise<string | null> {
+    try {
+      const res = await this.dockerRequest('GET', `/images/${encodeURIComponent(image)}/json`);
+      if (!res.ok) return null;
+      const body = await res.json() as { Id?: unknown };
+      return typeof body.Id === 'string' && body.Id.startsWith('sha256:') ? body.Id : null;
+    } catch (err) {
+      // Class only: the message and any response body can carry daemon details we do not want in logs.
+      logger.warn({ image, errorClass: err instanceof Error ? err.name : typeof err }, 'Failed to inspect agent image ID — launch continues without it');
+      return null;
+    }
   }
 
   /**

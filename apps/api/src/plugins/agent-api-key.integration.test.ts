@@ -131,7 +131,7 @@ describe.skipIf(SKIP)('agent API key authentication (integration)', () => {
     expect(res.json()).toEqual({ userId, planId: 'free', isAdmin: false, actingAgentId: agentId });
   });
 
-  it.each(['stopped', 'crashed'])('a key whose runtime session is %s is rejected with 401', async (status) => {
+  it.each(['stopped', 'crashed', 'standby'])('a key whose runtime session is %s is rejected with 401', async (status) => {
     const { rawKey, keyHash } = generateAgentApiKey();
     await seedOwnerWithAgent(db, status, keyHash);
 

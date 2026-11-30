@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { eq, and, inArray } from 'drizzle-orm';
 import Fastify from 'fastify';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
@@ -36,6 +37,7 @@ import {
 } from '../agents/trading-profile-reconciliation.js';
 import type { TradingProfilePlannerInput, TradingProfileReconciliationSaga } from '../agents/trading-profile-reconciliation-saga.js';
 import { registerBackendRefFamilies } from './agent-config-helpers.js';
+import { compareImageDigests } from './agents.js';
 import { seedTestPresetCatalog } from '../__tests__/helpers/preset-catalog.js';
 
 // Strategy preset YAML files are resolved relative to HEROBIDS_CONFIG_DIR or cwd.
@@ -104,7 +106,47 @@ function decorateWithAuth(app: ReturnType<typeof Fastify>, userId = TEST_USER_ID
   });
 }
 
+/**
+ * Evaluates the eq / inArray / and conditions built by drizzle against an in-memory row.
+ * Only used when buildDb is called with honourWhere, so tests that need a real filter
+ * (ownership, status) fail if the route drops it.
+ * Depends on drizzle internals (queryChunks, encoder, columnType, the ' = ' / ' in ' text chunks).
+ * The sanity test below fails loudly if a drizzle upgrade changes that shape.
+ */
+function rowMatchesCondition(
+  node: unknown,
+  row: Record<string, unknown>,
+  table: Record<string, unknown>,
+): boolean {
+  if (!node || typeof node !== 'object' || !Array.isArray((node as { queryChunks?: unknown }).queryChunks)) {
+    return true;
+  }
+  const chunks = (node as { queryChunks: unknown[] }).queryChunks;
+  const operator = chunks
+    .filter((c): c is { value: string[] } => !!c && typeof c === 'object' && Array.isArray((c as { value?: unknown }).value))
+    .map((c) => c.value.join(''))
+    .find((t) => t === ' = ' || t === ' in ');
+  const column = chunks.find((c) => c && typeof c === 'object' && 'columnType' in c);
+  const key = column ? Object.keys(table).find((k) => table[k] === column) : undefined;
+  const unwrap = (v: unknown): unknown => (v && typeof v === 'object' && 'encoder' in v ? (v as { value: unknown }).value : v);
+
+  if (operator !== undefined && key !== undefined) {
+    if (operator === ' = ') {
+      const param = chunks.find((c) => c && typeof c === 'object' && 'encoder' in c);
+      return row[key] === unwrap(param);
+    }
+    const list = chunks.find((c) => Array.isArray(c)) as unknown[];
+    return list.map(unwrap).includes(row[key]);
+  }
+  // Any other group is a conjunction of its nested conditions (drizzle's and() wraps them in parentheses).
+  return chunks
+    .filter((c) => c && typeof c === 'object' && Array.isArray((c as { queryChunks?: unknown }).queryChunks))
+    .every((c) => rowMatchesCondition(c, row, table));
+}
+
 function buildDb(options: {
+  /** Evaluate eq/inArray/and conditions in where() so the test fails if the route drops a filter. */
+  honourWhere?: boolean;
   agentRows?: Array<Record<string, unknown>>;
   commitAgentRows?: Array<Record<string, unknown>>;
   activeLinkRows?: Array<Record<string, unknown>>;
@@ -226,24 +268,34 @@ function buildDb(options: {
     return [];
   };
 
-  const makeSelectChain = (rows: Array<Record<string, unknown>>) => {
+  const makeSelectChain = (table: unknown, rows: Array<Record<string, unknown>>) => {
     const chain: Record<string, unknown> = {};
-    chain.where = vi.fn().mockReturnValue(chain);
+    let condition: unknown;
+    const visibleRows = () => (
+      options.honourWhere && condition !== undefined && table && typeof table === 'object'
+        ? rows.filter((row) => rowMatchesCondition(condition, row, table as Record<string, unknown>))
+        : rows
+    );
+    chain.where = vi.fn().mockImplementation((cond: unknown) => {
+      condition = cond;
+      return chain;
+    });
     chain.orderBy = vi.fn().mockReturnValue(chain);
     chain.innerJoin = vi.fn().mockReturnValue(chain);
     chain.groupBy = vi.fn().mockReturnValue(chain);
     chain.having = vi.fn().mockReturnValue(chain);
-    chain.limit = vi.fn().mockImplementation(() => Promise.resolve(rows));
+    chain.limit = vi.fn().mockImplementation(() => Promise.resolve(visibleRows()));
     (chain as { then: unknown }).then = (
       resolve: (v: unknown) => unknown,
       reject?: (v: unknown) => unknown,
-    ) => Promise.resolve(rows).then(resolve, reject);
+    ) => Promise.resolve(visibleRows()).then(resolve, reject);
     return chain;
   };
 
   const db: any = {
     select: vi.fn().mockImplementation((fields?: Record<string, unknown>) => ({
       from: vi.fn().mockImplementation((table: unknown) => makeSelectChain(
+        table,
         // The telegram ownership lookup selects only userId. The fake answers "no other owner"; listing reads keep the seeded rows.
         table === chatAddresses && fields && 'userId' in fields ? [] : rowsForTable(table),
       )),
@@ -4192,6 +4244,129 @@ describe('POST /agents/:id/stop', () => {
   });
 });
 
+describe('GET /agents/:id/update', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('returns the current image of the active session', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      sessionRows: [{
+        id: 'session-1',
+        agentId: 'agent-1',
+        status: 'running',
+        imageRef: 'ghcr.io/poshjosh/herobids-agent:sha-abc',
+        imageDigest: 'sha256:' + 'a'.repeat(64),
+      }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      currentImageRef: 'ghcr.io/poshjosh/herobids-agent:sha-abc',
+      currentImageDigest: 'sha256:' + 'a'.repeat(64),
+      latestImageRef: null,
+      latestImageDigest: null,
+      updateAvailable: null,
+    });
+  });
+
+  it('reports unknown current image fields as null for sessions recorded before this change', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: null, imageDigest: null }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ currentImageRef: null, currentImageDigest: null, updateAvailable: null });
+  });
+
+  it('returns 404 when the agent is not found', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({ agentRows: [] });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error).toBe('not_found');
+  });
+
+  it('returns 404 when the user does not own the agent', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      honourWhere: true,
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app, 'other-user');
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error).toBe('not_found');
+  });
+
+  it('reports null current image when the only session is standby (not the current runtime)', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      honourWhere: true,
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      sessionRows: [{
+        id: 'session-standby',
+        agentId: 'agent-1',
+        status: 'standby',
+        imageRef: 'ghcr.io/poshjosh/herobids-agent:sha-new',
+        imageDigest: 'sha256:' + 'b'.repeat(64),
+      }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ currentImageRef: null, currentImageDigest: null });
+  });
+});
+
+describe('honourWhere condition evaluator', () => {
+  it('matches a known row for eq and inArray, and rejects a different row', () => {
+    const row = { id: 'agent-1', status: 'active' };
+
+    expect(rowMatchesCondition(eq(agents.id, 'agent-1'), row, agents as any)).toBe(true);
+    expect(rowMatchesCondition(eq(agents.id, 'agent-2'), row, agents as any)).toBe(false);
+    expect(rowMatchesCondition(inArray(agents.status, ['active', 'paused']), row, agents as any)).toBe(true);
+    expect(rowMatchesCondition(
+      and(eq(agents.id, 'agent-1'), inArray(agents.status, ['stopped'])),
+      row,
+      agents as any,
+    )).toBe(false);
+  });
+});
+
+
 // ---------------------------------------------------------------------------
 // openPositionEscalationToJudgePolicy — create, update, and response tests
 // ---------------------------------------------------------------------------
@@ -5402,5 +5577,32 @@ describe('agent routes — capabilityMode and hybridMode (004)', () => {
     const uc = (unifiedUpdate as Record<string, unknown>)['unifiedConfig'] as Record<string, unknown>;
     expect(uc['capabilityMode']).toBeUndefined();
     expect(uc['hybridMode']).toBeUndefined();
+  });
+});
+
+describe('compareImageDigests', () => {
+  const sameHex = 'sha256:' + 'd'.repeat(64);
+
+  it('returns null for a Docker local image ID compared with a Nomad registry digest', () => {
+    expect(compareImageDigests(
+      { digest: sameHex, backend: 'docker' },
+      { digest: sameHex, backend: 'nomad' },
+    )).toBeNull();
+  });
+
+  it('returns null when a value is unknown or the backend is unknown', () => {
+    expect(compareImageDigests({ digest: null, backend: 'docker' }, { digest: 'sha256:x', backend: 'docker' })).toBeNull();
+    expect(compareImageDigests({ digest: 'sha256:x', backend: null }, { digest: 'sha256:y', backend: null })).toBeNull();
+  });
+
+  it('reports a difference only within the same backend', () => {
+    expect(compareImageDigests(
+      { digest: 'sha256:old', backend: 'nomad' },
+      { digest: 'sha256:new', backend: 'nomad' },
+    )).toBe(true);
+    expect(compareImageDigests(
+      { digest: sameHex, backend: 'nomad' },
+      { digest: sameHex, backend: 'nomad' },
+    )).toBe(false);
   });
 });

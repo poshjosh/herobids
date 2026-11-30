@@ -215,4 +215,55 @@ describe.skipIf(!BASE_URL)('AgentRepository startup facts (integration)', () => 
       expect(session.firstPlacedAt).toBeNull();
     });
   });
+
+  describe('standby sessions', () => {
+    async function setStatusFor(id: string, status: string) {
+      await scratch.sql`UPDATE agent_runtime_sessions SET status = ${status} WHERE id = ${id}`;
+    }
+
+    it('allows a standby session alongside a running session for the same agent', async () => {
+      await setStatus('standby');
+      const runningId = await repo.createSession({ agentId: 'agent-1' });
+      await setStatusFor(runningId, 'running');
+
+      const [row] = await scratch.sql`SELECT count(*)::int AS n FROM agent_runtime_sessions WHERE agent_id = 'agent-1'`;
+      expect(row.n).toBe(2);
+    });
+
+    it('still rejects a second active session for the same agent', async () => {
+      await setStatus('running');
+
+      await expect(repo.createSession({ agentId: 'agent-1' })).rejects.toThrow();
+    });
+
+    it('never returns a standby session as the current session', async () => {
+      await setStatus('standby');
+      const runningId = await repo.createSession({ agentId: 'agent-1' });
+      await setStatusFor(runningId, 'running');
+
+      const current = await repo.getCurrentSession('agent-1');
+      expect(current?.id).toBe(runningId);
+    });
+
+    it('returns no current session when the only session is standby', async () => {
+      await setStatus('standby');
+
+      expect(await repo.getCurrentSession('agent-1')).toBeFalsy();
+    });
+
+    it('records startup facts on a standby candidate without making it current', async () => {
+      await setStatus('standby');
+
+      expect(await repo.markRuntimeRegistered(sessionId, T1)).toBe(true);
+      expect(await repo.recordFirstPlacement(sessionId, T1, 'alloc-candidate')).toBe(true);
+
+      const session = await readSession();
+      expect(session.status).toBe('standby');
+      expect(session.runtimeRegisteredAt?.toISOString()).toBe(T1.toISOString());
+      expect(session.firstPlacedAt?.toISOString()).toBe(T1.toISOString());
+      expect(session.placementAllocationId).toBe('alloc-candidate');
+      expect(await repo.getCurrentSession('agent-1')).toBeFalsy();
+      expect(await repo.getActiveSession('agent-1')).toBeFalsy();
+    });
+  });
 });
