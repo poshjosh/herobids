@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+### Added
+- Running agents can be updated in place to the latest image while keeping `/workspace` (Docker backend, API and worker only). `GET /agents/:id/update` reports the current and latest image and whether an update is allowed; `POST /agents/:id/update` starts one. Stopped and crashed agents are refused. Nomad and the web UI are not yet available. See `docs/features/2026/11/29/001-agent-update/001-plan.md`.
 ### Changed
 - `create_bot` and `start_bot` wait for the trading boundary's result (up to 40 seconds) before returning. The agent gets the created `botId`, or the boundary's rejection message, in the same tool result. On timeout the tool reports `bot_reply_timeout` (outcome unknown) and the agent must not retry blindly. `create_bot` still creates and starts the bot; "accepted" means the start is queued, not confirmed running. `stop_bot` and `adjust_bot_config` are still asynchronous. See `docs/bug-reports/2026/11/29/002-create-bot-reports-success-before-validation.md`.
 ### Fixed

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Redis } from 'ioredis';
-import { isStoppedSourceUpdateRefused, type AgentRepository, type AgentUpdateRow, type AgentUpdateState } from '@herobids/db';
+import { type AgentRepository, type AgentUpdateRow, type AgentUpdateState } from '@herobids/db';
 import type { Result, RuntimeCandidateLaunchConfig } from '@herobids/domain';
 import { err, ok, runtimeError } from '@herobids/domain';
 import { createLogger } from '../logger.js';
@@ -23,12 +23,11 @@ export type AgentUpdateErrorCode =
   | 'agent.update_in_progress'
   | 'agent.update_not_found'
   | 'agent.update_not_cancellable'
-  | 'agent.update_no_source'
+  | 'agent.update_not_running'
   | 'agent.update_source_unreadable'
   | 'agent.update_workspace_too_large'
   | 'agent.update_quiescence_timeout'
-  | 'agent.update_handover_failed'
-  | 'agent.update_stopped_source_unsupported';
+  | 'agent.update_handover_failed';
 
 export interface AgentUpdateError {
   code: AgentUpdateErrorCode;
@@ -48,7 +47,6 @@ type OrchestratorRepository = HandoverDeps['repository'] & Pick<
   | 'listRequestedAgentUpdates'
   | 'claimRequestedAgentUpdate'
   | 'getCurrentSession'
-  | 'getLatestStoppedSession'
   | 'getSession'
   | 'updateSession'
   | 'withAgentLock'
@@ -58,7 +56,7 @@ export interface AgentUpdateOrchestratorDeps {
   runtime: OrchestratorRuntime;
   repository: OrchestratorRepository;
   redis: Redis;
-  /** Runtime backend of this worker. A stopped Docker source is refused; other backends complete with a warning. */
+  /** Runtime backend of this worker. Used for the audit trail. */
   runtimeBackend: string;
   /** Builds a candidate launch config. `image` overrides the default image (update target or previous digest). */
   buildCandidateConfig: (candidateSessionId: string, updateShortId: string, image?: string) =>
@@ -71,10 +69,6 @@ export interface AgentUpdateOrchestratorDeps {
   workspaceQuotaBytes?: () => number;
 }
 
-interface ResolvedSource {
-  kind: 'active' | 'stopped';
-  session: { id: string; runtimeRef: string | null; imageDigest: string | null };
-}
 
 /** Pre-promotion gate stages mapped to the update transition that must succeed before the stage runs. */
 const STAGE_TRANSITIONS: Partial<Record<HandoverStage, { from: AgentUpdateState; to: AgentUpdateState; refuseIfCancelRequested: boolean }>> = {
@@ -85,15 +79,6 @@ const STAGE_TRANSITIONS: Partial<Record<HandoverStage, { from: AgentUpdateState;
   // Post-promotion stages ignore cancel: the promotion has already committed.
   retire: { from: 'promoting', to: 'retiring', refuseIfCancelRequested: false },
   resume_source: { from: 'retiring', to: 'resuming', refuseIfCancelRequested: false },
-};
-
-/**
- * Refused before any side effect. Docker Start removes the canonical container, so a workspace kept in a
- * stopped container does not survive the user's next Start.
- */
-const STOPPED_SOURCE_UNSUPPORTED: AgentUpdateError = {
-  code: 'agent.update_stopped_source_unsupported',
-  message: "a stopped agent's update is not available yet because Docker Start discards the workspace",
 };
 
 /** Short, collision-resistant suffix for candidate container names. */
@@ -118,20 +103,16 @@ export class AgentUpdateOrchestrator {
     targetImageRef?: string | null;
   }): Promise<Result<AgentUpdateRow, AgentUpdateError>> {
     return this.deps.repository.withAgentLock(input.agentId, async (locked) => {
-      const source = await this.resolveSource(locked, input.agentId);
+      const source = await locked.getCurrentSession(input.agentId);
       if (!source) {
-        return err({ code: 'agent.update_no_source', message: 'agent has no current or stopped runtime' });
+        return err({ code: 'agent.update_not_running', message: 'update is available only while the agent is running' });
       }
-      if (source.kind === 'stopped' && isStoppedSourceUpdateRefused(this.deps.runtimeBackend)) {
-        return err(STOPPED_SOURCE_UNSUPPORTED);
-      }
-      const id = randomUUID();
       const { update, created } = await locked.createAgentUpdate({
-        id,
+        id: randomUUID(),
         agentId: input.agentId,
-        sourceSessionId: source.session.id,
+        sourceSessionId: source.id,
         targetImageRef: input.targetImageRef ?? null,
-        meta: { requestedBy: input.requestedBy, sourceKind: source.kind, runtimeBackend: this.deps.runtimeBackend },
+        meta: { requestedBy: input.requestedBy, sourceKind: 'active', runtimeBackend: this.deps.runtimeBackend },
       });
       if (!created) {
         return err({
@@ -140,10 +121,7 @@ export class AgentUpdateOrchestrator {
           updateId: update.id,
         });
       }
-      if (source.kind === 'active') return ok(update);
-      // A stopped non-Docker source has no workspace to carry over, so there is no runtime work to run.
-      await locked.transitionAgentUpdate(id, 'requested', 'done', { meta: { noWorkspaceToCarryOver: true } });
-      return ok((await locked.getAgentUpdate(id)) ?? update);
+      return ok(update);
     });
   }
 
@@ -229,16 +207,9 @@ export class AgentUpdateOrchestrator {
     const { repository } = this.deps;
     const id = row.id;
 
-    const source = await this.resolveSource(this.deps.repository, row.agentId);
-    if (!source) return this.failBeforePromotion(id, 'agent.update_no_source');
-    if (source.kind === 'stopped') {
-      if (isStoppedSourceUpdateRefused(this.deps.runtimeBackend)) {
-        return this.failBeforePromotion(id, STOPPED_SOURCE_UNSUPPORTED.code);
-      }
-      await repository.transitionAgentUpdate(id, 'requested', 'done', { meta: { noWorkspaceToCarryOver: true } });
-      return repository.getAgentUpdate(id);
-    }
-    const sourceRef = source.session.runtimeRef;
+    const source = await this.deps.repository.getCurrentSession(row.agentId);
+    if (!source) return this.failBeforePromotion(id, 'agent.update_not_running');
+    const sourceRef = source.runtimeRef;
     if (!sourceRef) return this.failBeforePromotion(id, 'agent.update_source_unreadable');
 
     // Size pre-check runs before quiescing, so an oversized workspace is refused without pausing the agent.
@@ -254,7 +225,7 @@ export class AgentUpdateOrchestrator {
 
     const quiescing = await repository.transitionAgentUpdate(
       id, 'requested', 'quiescing',
-      { meta: { sourceKind: source.kind, sourceSessionId: source.session.id }, sourceSessionId: source.session.id },
+      { meta: { sourceKind: 'active', sourceSessionId: source.id }, sourceSessionId: source.id },
       { refuseIfCancelRequested: true },
     );
     if (!quiescing) return this.failBeforePromotion(id, 'agent.update_handover_failed');
@@ -268,7 +239,7 @@ export class AgentUpdateOrchestrator {
       onStage: (stage) => this.onStage(id, stage),
     }, {
       agentId: row.agentId,
-      sourceSessionId: source.session.id,
+      sourceSessionId: source.id,
       sourceRuntimeRef: sourceRef,
       updateShortId: updateShortId(id),
     });
@@ -312,7 +283,7 @@ export class AgentUpdateOrchestrator {
         : 'agent.update_handover_failed';
       return this.failBeforePromotion(id, code);
     }
-    return this.reverseAfterPromotion(row, failure, source.session.id);
+    return this.reverseAfterPromotion(row, failure, source.id);
   }
 
   /**
@@ -496,14 +467,5 @@ export class AgentUpdateOrchestrator {
       })
       .catch((cause: unknown) => logger.error({ runtimeRef, error: errorKind(cause) }, 'late freeze check failed'));
     return err(runtimeError(QUIESCENCE_TIMEOUT_CODE, 'quiescence_timeout'));
-  }
-
-  /** Current session first, then the latest stopped one. Standby sessions are never current. */
-  private async resolveSource(repo: OrchestratorRepository, agentId: string): Promise<ResolvedSource | null> {
-    const current = await repo.getCurrentSession(agentId);
-    if (current) return { kind: 'active', session: current };
-    const stopped = await repo.getLatestStoppedSession(agentId);
-    if (stopped) return { kind: 'stopped', session: stopped };
-    return null;
   }
 }

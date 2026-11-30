@@ -439,7 +439,6 @@ export class AgentSessionManager {
     return createdSessionId;
   }
 
-  /** Launch any starting sessions that have not yet been connected. */
   /** Reads the plan, capability and model defaults that launch inputs depend on. */
   private async readLaunchContext(agent: AgentRecord): Promise<AgentLaunchContext> {
     const userPlanId = this.config.usageBillingRepo
@@ -487,6 +486,7 @@ export class AgentSessionManager {
     });
   }
 
+  /** Launch any starting sessions that have not yet been connected. */
   async reconcileStartingSessions(): Promise<void> {
     if (this.stopping) return;
     const sessions = await this.agentRepo.getLaunchableStartingSessions();

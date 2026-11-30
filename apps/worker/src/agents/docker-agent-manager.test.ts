@@ -24,6 +24,7 @@ function makeAgentRepo() {
     getSessionsByStatuses: vi.fn().mockResolvedValue([]),
     getCurrentSession: vi.fn().mockResolvedValue(null),
     getAgent: vi.fn().mockResolvedValue(null),
+    listNonTerminalAgentUpdates: vi.fn().mockResolvedValue([]),
   };
 }
 
@@ -552,6 +553,66 @@ describe('DockerAgentManager — reconcile orphan detection', () => {
     const manager = new DockerAgentManager(BASE_CONFIG as any, agentRepo as any);
     // Should not throw even if the Docker stop call fails
     await expect(manager.reconcile()).resolves.not.toThrow();
+  });
+});
+
+describe('DockerAgentManager — reconcile stopped containers', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  function makeStateFetch(containers: Array<{ name: string; state: string; agentId: string }>) {
+    return vi.fn().mockImplementation((url: string, _init: RequestInit) => {
+      if (url.includes('/containers/json')) {
+        const body = containers.map((c) => ({
+          Names: [`/${c.name}`],
+          State: c.state,
+          Labels: { 'herobids.role': 'agent', 'herobids.agentId': c.agentId },
+        }));
+        return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      return Promise.resolve(new Response(null, { status: 204 }));
+    });
+  }
+
+  function deleteCalls(fetchMock: ReturnType<typeof vi.fn>): string[] {
+    return fetchMock.mock.calls
+      .filter((c: unknown[]) => (c[1] as RequestInit | undefined)?.method === 'DELETE')
+      .map((c: unknown[]) => c[0] as string);
+  }
+
+  it('deletes an exited canonical container when no update is in flight', async () => {
+    const agentRepo = makeAgentRepo();
+    const fetchMock = makeStateFetch([{ name: 'herobids-agent-a1', state: 'exited', agentId: 'a1' }]);
+    vi.stubGlobal('fetch', fetchMock);
+    await new DockerAgentManager(BASE_CONFIG as any, agentRepo as any).reconcile();
+    expect(deleteCalls(fetchMock)).toEqual([expect.stringContaining('/containers/herobids-agent-a1')]);
+  });
+
+  it('keeps a paused (frozen update source) canonical container', async () => {
+    const agentRepo = makeAgentRepo();
+    const fetchMock = makeStateFetch([{ name: 'herobids-agent-a1', state: 'paused', agentId: 'a1' }]);
+    vi.stubGlobal('fetch', fetchMock);
+    await new DockerAgentManager(BASE_CONFIG as any, agentRepo as any).reconcile();
+    expect(deleteCalls(fetchMock)).toEqual([]);
+  });
+
+  it('keeps an exited canonical container while its agent has an update in flight', async () => {
+    const agentRepo = makeAgentRepo();
+    (agentRepo.listNonTerminalAgentUpdates as ReturnType<typeof vi.fn>).mockResolvedValue([{ agentId: 'a1', state: 'transferring' }]);
+    const fetchMock = makeStateFetch([{ name: 'herobids-agent-a1', state: 'exited', agentId: 'a1' }]);
+    vi.stubGlobal('fetch', fetchMock);
+    await new DockerAgentManager(BASE_CONFIG as any, agentRepo as any).reconcile();
+    expect(deleteCalls(fetchMock)).toEqual([]);
+  });
+
+  it('keeps exited non-canonical (candidate or retired) and created containers', async () => {
+    const agentRepo = makeAgentRepo();
+    const fetchMock = makeStateFetch([
+      { name: 'herobids-agent-a1-cand1', state: 'exited', agentId: 'a1' },
+      { name: 'herobids-agent-a1', state: 'created', agentId: 'a1' },
+    ]);
+    vi.stubGlobal('fetch', fetchMock);
+    await new DockerAgentManager(BASE_CONFIG as any, agentRepo as any).reconcile();
+    expect(deleteCalls(fetchMock)).toEqual([]);
   });
 });
 

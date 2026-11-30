@@ -660,8 +660,7 @@ function sendAgentUpdateError(reply: FastifyReply, error: AgentLifecycleError) {
       return reply.status(404).send({ error: 'not_found' });
     case 'agent.update_in_progress':
       return reply.status(409).send(errorPayload(error.code, error.message, { updateId: error.updateId }));
-    case 'agent.update_stopped_source_unsupported':
-    case 'agent.update_no_source':
+    case 'agent.update_not_running':
     case 'agent.update_no_target':
     case 'agent.update_not_available':
     case 'agent.update_not_cancellable':
@@ -3186,8 +3185,7 @@ export async function agentRoutes(
   });
 
   // Read-only image update status. Current image comes from the agent's live runtime session.
-  // Latest is null: the worker resolves the configured image from its own environment
-  // (NOMAD_AGENT_IMAGE / AGENT_IMAGE), which the API process does not read.
+  // The latest image is the operator pin (see agentUpdateTarget in index.ts).
   app.get<{ Params: { id: string } }>('/agents/:id/update', { preHandler: requireUserCaller }, async (request, reply) => {
     const { id } = request.params;
     const [agent] = await db.select({ id: agents.id }).from(agents)
@@ -3224,12 +3222,16 @@ export async function agentRoutes(
     const updateAvailable = digestComparison ?? (
       currentImageRef && latestImageRef ? currentImageRef !== latestImageRef : null
     );
+    // Only a running agent (a current session) can be updated. The reason matches the POST refusal code.
+    const updateAllowed = Boolean(session);
     return reply.send({
       currentImageRef,
       currentImageDigest,
       latestImageRef,
       latestImageDigest,
       updateAvailable,
+      updateAllowed,
+      updateBlockedReason: updateAllowed ? null : 'agent.update_not_running',
     });
   });
 
@@ -3238,10 +3240,7 @@ export async function agentRoutes(
     const { id } = request.params;
     const result = await requestAgentUpdate(db, id, request.userId, agentUpdateTarget);
     if (!result.ok) return sendAgentUpdateError(reply, result.error);
-    return reply.status(result.data.created ? 201 : 200).send({
-      update: result.data.update,
-      ...(result.data.warning ? { warning: result.data.warning } : {}),
-    });
+    return reply.status(result.data.created ? 201 : 200).send({ update: result.data.update });
   });
 
   app.get<{ Params: { id: string; updateId: string } }>('/agents/:id/update/:updateId', { preHandler: requireUserCaller }, async (request, reply) => {

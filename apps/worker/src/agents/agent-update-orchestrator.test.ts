@@ -59,8 +59,6 @@ function makeRepository() {
     getSession: vi.fn(async (id: string) => sessions.get(id) ?? null),
     getCurrentSession: vi.fn(async (agentId: string) =>
       [...sessions.values()].find((s) => s.agentId === agentId && CURRENT.includes(s.status)) ?? null),
-    getLatestStoppedSession: vi.fn(async (agentId: string) =>
-      [...sessions.values()].filter((s) => s.agentId === agentId && s.status === 'stopped').pop() ?? null),
     pauseAgentForUpdate: vi.fn(async () => {
       if (agent.status !== 'active') return false;
       agent.status = 'paused';
@@ -537,7 +535,7 @@ describe('AgentUpdateOrchestrator', () => {
     expect(final?.sourceSessionId).toBe('sess-new');
   });
 
-  it('refuses a stopped-source update before any side effect, with no repository writes and no runtime calls', async () => {
+  it('refuses an update for a stopped agent with agent.update_not_running and no writes or runtime calls', async () => {
     ctx.repository.sessions.get('sess-old')!.status = 'stopped';
     ctx.repository.agent.status = 'stopped';
 
@@ -545,7 +543,7 @@ describe('AgentUpdateOrchestrator', () => {
 
     expect(result).toEqual({
       ok: false,
-      error: expect.objectContaining({ code: 'agent.update_stopped_source_unsupported' }),
+      error: expect.objectContaining({ code: 'agent.update_not_running' }),
     });
     expect(ctx.repository.updates.size).toBe(0);
     for (const write of [
@@ -558,23 +556,6 @@ describe('AgentUpdateOrchestrator', () => {
       if (vi.isMockFunction(call)) expect(call).not.toHaveBeenCalled();
     }
     expect(ctx.redis.set).not.toHaveBeenCalled();
-  });
-
-  it('accepts a stopped Nomad-source update as done with a no-workspace marker and no runtime work', async () => {
-    ctx = setup({ runtimeBackend: 'nomad' });
-    ctx.repository.sessions.get('sess-old')!.status = 'stopped';
-    ctx.repository.agent.status = 'stopped';
-
-    const result = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.data.state).toBe('done');
-    expect(result.data.meta).toMatchObject({ noWorkspaceToCarryOver: true, sourceKind: 'stopped' });
-    expect(ctx.repository.withAgentLock).toHaveBeenCalledWith(AGENT, expect.any(Function));
-    for (const call of Object.values(ctx.runtime)) {
-      if (vi.isMockFunction(call)) expect(call).not.toHaveBeenCalled();
-    }
   });
 });
 

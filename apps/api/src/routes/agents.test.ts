@@ -4295,6 +4295,29 @@ describe('GET /agents/:id/update', () => {
       latestImageRef: null,
       latestImageDigest: null,
       updateAvailable: null,
+      updateAllowed: true,
+      updateBlockedReason: null,
+    });
+  });
+
+  it('reports updateAllowed false for an agent with no running session', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      sessionRows: [],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      currentImageRef: null,
+      updateAllowed: false,
+      updateBlockedReason: 'agent.update_not_running',
     });
   });
 
@@ -4355,7 +4378,7 @@ describe('GET /agents/:id/update', () => {
     const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update' });
 
     expect(res.statusCode).toBe(409);
-    expect(res.json()).toMatchObject({ error: 'agent.update_stopped_source_unsupported' });
+    expect(res.json()).toMatchObject({ error: 'agent.update_not_running' });
   });
 
   it('reports unknown current image fields as null for sessions recorded before this change', async () => {
@@ -4553,12 +4576,12 @@ describe('agent update guards and update routes', () => {
     expect(insertedValues).toHaveLength(0);
   });
 
-  it('accepts a stopped Nomad agent, completes the update, and returns the no-workspace warning', async () => {
+  it('refuses a stopped Nomad agent with agent.update_not_running and creates no update', async () => {
     const { agentRoutes } = await import('./agents.js');
-    const { NO_WORKSPACE_TO_CARRY_OVER_WARNING } = await import('../services/agent-lifecycle-service.js');
     const { db, updateSets } = buildDb({
       agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'stopped' }],
-      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'stopped', imageRef: 'herobids-agent:old', imageDigest: null }],
+      // The real getCurrentSession query excludes stopped sessions, so a stopped agent yields no rows here.
+      sessionRows: [],
     });
 
     const app = Fastify();
@@ -4570,9 +4593,9 @@ describe('agent update guards and update routes', () => {
 
     const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update' });
 
-    expect(res.statusCode).toBe(201);
-    expect(res.json()).toMatchObject({ warning: NO_WORKSPACE_TO_CARRY_OVER_WARNING });
-    expect(updateSets).toContainEqual(expect.objectContaining({ state: 'done' }));
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.update_not_running' });
+    expect(updateSets).toHaveLength(0);
   });
 });
 

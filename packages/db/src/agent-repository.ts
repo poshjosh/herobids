@@ -436,15 +436,6 @@ export const AGENT_UPDATE_TERMINAL_STATES: AgentUpdateState[] = ['done', 'failed
 /** Cancel is allowed only in these states, which are all before the promotion commits (Q6). */
 export const AGENT_UPDATE_PRE_PROMOTION_STATES: AgentUpdateState[] = ['requested', 'quiescing', 'starting_candidate', 'transferring', 'verifying'];
 
-/**
- * Docker Start discards a stopped container's workspace, so a stopped Docker source is refused (D4). Nomad Stop
- * already discarded it, so a stopped Nomad source is accepted with no workspace to carry over (Q4). The API and the
- * worker orchestrator both use this rule.
- */
-export function isStoppedSourceUpdateRefused(runtimeBackend: string): boolean {
-  return runtimeBackend === 'docker';
-}
-
 export type AgentUpdateRow = typeof agentUpdates.$inferSelect;
 
 export interface InsertAgentUpdate {
@@ -822,18 +813,6 @@ export class AgentRepository {
         eq(agentRuntimeSessions.agentId, agentId),
         inArray(agentRuntimeSessions.status, ['starting', 'launching', 'running', 'unhealthy']),
       ))
-      .limit(1);
-    return rows[0] ?? null;
-  }
-
-  /** Most recently stopped session. Used only by the stopped-source update path; never a current session. */
-  async getLatestStoppedSession(agentId: string) {
-    const rows = await this.db.select().from(agentRuntimeSessions)
-      .where(and(
-        eq(agentRuntimeSessions.agentId, agentId),
-        eq(agentRuntimeSessions.status, 'stopped'),
-      ))
-      .orderBy(desc(agentRuntimeSessions.stoppedAt))
       .limit(1);
     return rows[0] ?? null;
   }

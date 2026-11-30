@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { eq, and, inArray, notInArray } from 'drizzle-orm';
 import type { Database, DatabaseTransaction, AgentUpdateRow } from '@herobids/db';
-import { agents, agentRuntimeSessions, agentUpdates, users, AgentRepository, AGENT_UPDATE_TERMINAL_STATES, isStoppedSourceUpdateRefused } from '@herobids/db';
+import { agents, agentRuntimeSessions, agentUpdates, users, AgentRepository, AGENT_UPDATE_TERMINAL_STATES } from '@herobids/db';
 import { normalizePersistedAiModelConfig, resolveEffectiveLlmSelection, type ModelDefaults } from '@herobids/domain';
 import { ok, err, type Result } from '@herobids/domain';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
@@ -17,8 +17,7 @@ export type AgentLifecycleError =
   | { code: 'agent.model_selection_incomplete'; message: string }
   | { code: 'agent.skill_portability'; message: string }
   | { code: 'agent.update_in_progress'; message: string; updateId: string }
-  | { code: 'agent.update_stopped_source_unsupported'; message: string }
-  | { code: 'agent.update_no_source'; message: string }
+  | { code: 'agent.update_not_running'; message: string }
   | { code: 'agent.update_no_target'; message: string }
   | { code: 'agent.update_not_available'; message: string }
   | { code: 'agent.update_not_cancellable'; message: string }
@@ -433,9 +432,6 @@ export interface AgentUpdateTarget {
   latestImageRef: string | null;
 }
 
-export const NO_WORKSPACE_TO_CARRY_OVER_WARNING =
-  'This agent is stopped, so there is no workspace to carry over. The update applies on the next Start, which begins with a fresh workspace.';
-
 /**
  * Returns the pin unchanged when it names a digest or a non-latest tag. Returns null for an untagged or `latest`
  * ref, so an update has no target rather than a floating one. The tag is read after the last path segment because
@@ -452,16 +448,16 @@ export function validateAgentUpdatePin(ref: string | null | undefined): string |
 }
 
 /**
- * Creates an update for an active agent. Idempotent: when an update is already in flight, returns it with
+ * Creates an update for a running agent. Idempotent: when an update is already in flight, returns it with
  * `created: false`. The agent row lock makes the checks and the insert atomic against Start, Stop, Resume and Delete.
- * A stopped Nomad source has no workspace and no worker run, so its update is completed here with a warning.
+ * A stopped or crashed agent has no current session, so it is refused with `agent.update_not_running`.
  */
 export async function requestAgentUpdate(
   db: Database,
   agentId: string,
   userId: string,
   target: AgentUpdateTarget,
-): Promise<Result<{ update: AgentUpdateRow; created: boolean; warning?: string }, AgentLifecycleError>> {
+): Promise<Result<{ update: AgentUpdateRow; created: boolean }, AgentLifecycleError>> {
   try {
     return await db.transaction(async (tx) => {
       const [agent] = await tx
@@ -479,50 +475,24 @@ export async function requestAgentUpdate(
         return ok({ update: active, created: false });
       }
 
-      const stopped = agent.status === 'stopped' || agent.status === 'crashed';
-      // Refused before any side effect. Docker Start discards the workspace, so a stopped Docker source cannot carry it over.
-      if (stopped && isStoppedSourceUpdateRefused(target.runtimeBackend)) {
-        return err({
-          code: 'agent.update_stopped_source_unsupported',
-          message: 'update not available while stopped',
-        });
-      }
-
-      const source = stopped
-        ? await repo.getLatestStoppedSession(agentId)
-        : await repo.getCurrentSession(agentId);
-      if (!source) {
-        return err({ code: 'agent.update_no_source', message: 'agent has no current runtime' });
+      const current = await repo.getCurrentSession(agentId);
+      if (!current) {
+        return err({ code: 'agent.update_not_running', message: 'update is available only while the agent is running' });
       }
       if (!target.latestImageRef) {
         return err({ code: 'agent.update_no_target', message: 'no operator image pin is configured for this backend' });
       }
-      if (source.imageRef === target.latestImageRef) {
+      if (current.imageRef === target.latestImageRef) {
         return err({ code: 'agent.update_not_available', message: 'agent already runs the latest image' });
       }
 
-      const created = await repo.createAgentUpdate({
+      return ok(await repo.createAgentUpdate({
         id: crypto.randomUUID(),
         agentId,
-        sourceSessionId: source.id,
+        sourceSessionId: current.id,
         targetImageRef: target.latestImageRef,
-        meta: { requestedBy: userId, sourceKind: stopped ? 'stopped' : 'active', runtimeBackend: target.runtimeBackend },
-      });
-      if (!stopped || !created.created) {
-        return ok(created);
-      }
-
-      const completed = await repo.transitionAgentUpdate(created.update.id, 'requested', 'done', {
-        meta: { noWorkspaceToCarryOver: true },
-      });
-      if (!completed) {
-        throw new Error('stopped-source update could not be completed under the agent lock');
-      }
-      return ok({
-        update: (await repo.getAgentUpdate(created.update.id)) ?? created.update,
-        created: true,
-        warning: NO_WORKSPACE_TO_CARRY_OVER_WARNING,
-      });
+        meta: { requestedBy: userId, sourceKind: 'active', runtimeBackend: target.runtimeBackend },
+      }));
     });
   } catch (cause) {
     return err({

@@ -386,9 +386,9 @@ if (agentUpdatePinEnv !== undefined && validateAgentUpdatePin(agentUpdatePinEnv)
 }
 const agentUpdateTarget = {
   runtimeBackend: agentUpdateRuntimeBackend,
-  latestImageRef: agentUpdatePinEnv !== undefined
-    ? validateAgentUpdatePin(agentUpdatePinEnv)
-    : (agentUpdateRuntimeBackend === 'nomad' ? (appConfig.nomad?.agentImage ?? null) : null),
+  latestImageRef: validateAgentUpdatePin(
+    agentUpdatePinEnv ?? (agentUpdateRuntimeBackend === 'nomad' ? appConfig.nomad?.agentImage : undefined),
+  ),
 };
 await agentRoutes(app, db, appConfig.plans, { db, providersYaml, context: makeCatalogContext(appConfig.llm) } satisfies LlmCatalogDeps, appConfig.agentCostEstimates, redisClient, appConfig.agentRuntime.llm.modelDefaults, tradingBackendClient, tradingBackendTimeoutMs, profileReconciliationSaga, appConfig.agentRuntime.nonTradingDefaults.tickIntervalMs, appConfig.agentCreation, appConfig.worker.agents.capacityAwareStart, agentUpdateTarget);
 

@@ -70,8 +70,7 @@ Recommendation: adopt this for v1. It removes the snapshot store, its retention 
 **D3. Running agents.** Quiesce the current runtime (pause, acknowledged by the runtime, no ticks). Then start the candidate, transfer, verify, promote, and retire the old runtime. After promotion, resume the agent if it was running before the update. A user-paused agent stays paused.
 
 **D4. Stopped agents.**
-- Docker: the update is refused before any side effect with error code `agent.update_stopped_source_unsupported`. The UI shows "update not available while stopped". Docker Start is unchanged.
-- Nomad: the workspace was discarded at Stop. Show "no workspace to carry over" before confirmation. Do not change Stop in v1.
+- Both backends: an update is accepted only while the agent is running (or starting, paused, or unhealthy, which have a current session). A stopped or crashed agent is refused before any side effect with `agent.update_not_running`. The UI shows no update action for these agents. There is no no-workspace path and no stopped-source lookup. Stop and Start are unchanged.
 
 **D5. Identity and session fencing.** The candidate gets its own runtime session ID and API key, not the old ones. It is inserted with a new status, `standby`. It is not current until promotion. Promotion is one database transaction: mark the old session `stopped` first, then mark the candidate as current. The unique index is checked per statement, so the old session must be updated before the candidate becomes non-terminal. The `standby` status must be excluded from `uq_agent_runtime_sessions_active_agent`, so a standby session does not block the current one. This needs a migration.
 
@@ -90,7 +89,7 @@ Runtime names do not collide because the candidate uses its own name:
 
 Each state transition is recorded on the update record before the next side effect.
 
-1. **requested**: the user confirms. The API checks ownership, that no update is active, and that the latest image differs from the agent's version. On Docker, a stopped agent is refused here with `agent.update_stopped_source_unsupported`, before any side effect.
+1. **requested**: the user confirms. The API checks ownership, that no update is active, and that the latest image differs from the agent's version. A stopped or crashed agent is refused here with `agent.update_not_running`, before any side effect.
 2. **quiescing**: if running, set pause with reason `software_update`. Wait for the current runtime's acknowledgement. On timeout, abort and resume the current runtime. Nothing is changed yet.
 3. **starting_candidate**: insert the candidate session as `standby`. Start the candidate on the resolved digest with its own session, key, and runtime name. It starts with ticks, message handling, and tool execution disabled (restore gate, section 8.3).
 4. **transferring**: copy `/workspace` from the current runtime to the candidate (D1). The worker checks the workspace size against the quota before starting, and records the file manifest (relative paths, sizes, hashes) on the update record. If the copy fails, abort: stop the candidate and resume the current runtime.
@@ -100,7 +99,7 @@ Each state transition is recorded on the update record before the next side effe
 8. **resuming**: if the agent was running before the update, clear the update pause. If the user had paused it, leave it paused.
 9. **done**: record the outcome.
 
-Failures before promotion roll back by stopping the candidate and resuming the current runtime. A failure during promotion leaves the database unchanged, because the promotion is one transaction. A failure after promotion goes to the reverse handover in D6 (a process crash after promotion is the v1 exception, see 5.1). If that also fails, the agent shows `update_failed` with the old runtime still available, and the operator is alerted. A Docker stopped-source refusal happens at `requested`, before any side effect, so there is nothing to roll back.
+Failures before promotion roll back by stopping the candidate and resuming the current runtime. A failure during promotion leaves the database unchanged, because the promotion is one transaction. A failure after promotion goes to the reverse handover in D6 (a process crash after promotion is the v1 exception, see 5.1). If that also fails, the agent shows `update_failed` with the old runtime still available, and the operator is alerted. A refusal for a stopped or crashed agent (`agent.update_not_running`) happens at `requested`, before any side effect, so there is nothing to roll back.
 
 The sweep never recovers a row that a live in-process execution still owns. An abandoned frozen source is thawed once its rollback window ends. Failure reasons and logs carry codes and stages only, never raw runtime error text.
 
@@ -152,7 +151,7 @@ Never delete `agent_updates` or `agent_runtime_sessions` rows, never delete work
 
 Under the existing agents routes (`apps/api/src/routes/agents.ts`, next to the lifecycle routes):
 
-- `GET` update status: current digest, latest digest, `updateAvailable`, `workspaceCarryOver` (`available`, `none_to_carry` for stopped Nomad agents, or `blocked` with a reason), and the active or last update.
+- `GET` update status: current digest, latest digest, `updateAvailable`, `updateAllowed` (false for stopped or crashed agents, with `updateBlockedReason: 'agent.update_not_running'`), and the active or last update.
 - `POST` start an update: idempotent. Returns the active update if one exists.
 - `GET` update record by ID, for progress.
 
@@ -194,7 +193,7 @@ Lifecycle service: add `updateAgent` in `apps/api/src/services/agent-lifecycle-s
 ### 8.1 Docker (local/dev)
 
 - Single host. The worker uses the Docker socket. Copy is container-to-container through the worker's archive API.
-- Stopped containers are not used as update sources in v1 (D4).
+- Stopped agents are not update sources in v1 (D4).
 - Candidate container name: `herobids-agent-<agentId>-<updateShortId>`. Canonical name after retirement.
 - Local `herobids-agent:latest` builds are compared by image ID. Record it on create (label `herobids.imageDigest`).
 - Sandbox rules are unchanged (tmpfs `/tmp`, restart policy `no`).
@@ -241,7 +240,7 @@ Automated:
 Manual and end to end (disposable environments only, per the existing rollout gates; this plan authorizes no shared infrastructure change):
 
 - Create files in each folder, update, confirm exact contents and that the agent works on the new version. Repeat on local Docker and on a staging Nomad environment.
-- Update of a stopped agent on Docker is refused with `agent.update_stopped_source_unsupported`, and the UI shows "update not available while stopped". Update of a stopped agent on Nomad shows "no workspace to carry over" before confirmation.
+- Update of a stopped or crashed agent is refused on both backends with `agent.update_not_running`. The UI shows no update action for these agents.
 - UI: up to date, update available, unknown version, blocked by size, in progress, failed with rollback, succeeded, plus keyboard access and mobile layout.
 
 ## 10. What is reused from the old workspace-download plan
@@ -266,8 +265,9 @@ Status: all decisions below are recommended defaults, approved for planning. Imp
 - Q1. **Decided: blue/green handover with direct copy.** A persistent per-agent volume would pin the agent to one Nomad node, block rescheduling, and lose the workspace if the node is lost. Revisit durable volumes under a separate backup feature.
 - Q2. **Decided: `standby` status plus an additive migration.** The migration excludes `standby` from `uq_agent_runtime_sessions_active_agent`. Before shipping, audit every "current session" lookup so `standby` is never treated as current.
 - Q3. **Decided (revised): T2, Nomad exec. T1 is not implemented.** Spike result: streaming a `tar` through Nomad exec from a quiesced source truncates silently at about 2.14 GB. Consequences: (a) the workspace is capped below that ceiling, derived from `AGENT_WORKSPACE_QUOTA_MB` (see `getWorkspaceQuotaBytes` in `apps/worker/src/tools/file-limits.ts`); (b) an update over the cap is refused before quiescing, with a clear error code; (c) the manifest check stays, so any truncation fails the update instead of corrupting the workspace.
-- Q4. **Decided: accept "no workspace to carry over" for stopped Nomad agents in v1, with a clear warning.** Nomad Stop still discards the workspace, so this does not fully meet the "never lose the workspace" goal on Nomad. The request completes at once (the worker runs on Docker only, so a Nomad `requested` row would never be claimed), returns `warning` in the POST response, and the next Start uses the worker's configured image. Stopped Docker sources are still refused (D4). Track a follow-up to stop discarding on Nomad.
-- Q5. **Decided: operator pin only.** The pin is what staging and production run, and the release script moves it only after manifest and probe checks.
+- Q4. **Decided (revised): updates are for running agents only, on both backends.** Stopped and crashed agents are refused with `agent.update_not_running`. The no-workspace path is removed. A stopped agent's workspace is not part of the update flow. Nomad Stop still discards the workspace, which is unchanged in v1 (see section 13).
+- Q5. **Decided: keep the image resolution as it is today.** The default in `config/default.yaml` and `NOMAD_AGENT_IMAGE` / `AGENT_IMAGE` resolution are unchanged. The worker remains the only resolver. The update target is the operator pin, and `validateAgentUpdatePin` refuses untagged or `latest` refs. Image comparison uses the image reference on Nomad and the local image ID on Docker. An agent with no recorded `image_ref` (launched before Phase 1) shows "version unknown" and offers the update. Nomad job and infra changes need extra care: no change to `infra/hetzner/deploy.sh` or `release-agent-image.sh` beyond Q7.
+- Q8. **Decided: the candidate launches without the billing gate, for every update.** An update replaces a session that is already running and billed, so it is a continuation, not a start. Billing applies as it does today, at Start and through the existing checks on the running agent after promotion. Stopped agents cannot be updated (Q4), so there is no start case to gate.
 - Q6. **Decided: 24-hour rollback window and about 60-second quiescence timeout, both configurable.** Cancel is allowed until promotion only. After promotion, use the reverse handover.
 - Q7. **Decided, in two steps.** In this release, `release-agent-image.sh --relaunch` refuses by default and requires an explicit `--discard-workspaces` flag. Switching it to the update path is a follow-up once the update path exists.
 
@@ -275,7 +275,7 @@ Status: all decisions below are recommended defaults, approved for planning. Imp
 
 1. **Done (commit 3d2be32b).** Session model: add `image_ref`, `image_digest`, `runtime_ref`, and the `standby` status with the index change (migration). Record digests on new sessions. Expose update status read-only. This alone is useful and low risk.
 2. **Done (commit 89eb1b7a).** Docker handover: candidate start in standby, container-to-container copy, promotion, retirement, and rollback. Include restore-gate and round-trip tests.
-3. **In progress (Phase 3, uncommitted).** Update record, lifecycle service, row-lock guards (`SELECT ... FOR UPDATE` on the agent row, taken by Start, Stop, Resume and update creation), Nomad stopped-source accept (Q4), and reverse handover on Docker. Route tests cover the guards, cancel, GET by ID, POST idempotency and the Nomad accept. Known gap: the Delete guard (section 13).
+3. **Done (commit a4f11f1c, running-only change uncommitted).** Update record, lifecycle service, row-lock guards (`SELECT ... FOR UPDATE` on the agent row, taken by Start, Stop, Resume and update creation), running-only check (Q4), and reverse handover on Docker. Route tests cover the guards, cancel, GET by ID, POST idempotency, the `agent.update_not_running` refusal, and GET `updateAllowed`. Docker reconcile deletes only canonical `exited`/`dead` containers, skips agents with a non-terminal update, and treats `paused` (frozen source) as live. Known gap: the Delete guard (section 13).
 4. Nomad: chosen transfer transport (Q3), candidate job naming, `runtime_ref` in stop and purge, and round-trip tests in a disposable staging environment.
 5. Web check-for-updates and Update flow, shared between detail page and quick actions.
 6. Change or warn on `release-agent-image.sh --relaunch`.
@@ -287,8 +287,7 @@ Status: all decisions below are recommended defaults, approved for planning. Imp
 - A crash before promotion cannot be recovered by the candidate. The current runtime stays the source of truth until promotion.
 - A process crash after promotion commits has no automatic recovery in v1. The update is marked `update_failed` (`crashed_after_promotion` or `promoted_before_crash`), the agent is not auto-resumed, and the operator runbook in section 5.1 applies.
 - Unlabelled containers (no session label) are never reclaimed by the sweep. They have no session to match against an update or rollback window, and no safe discard rule exists for them in v1. Remove them by hand after checking the runtime_ref, as in section 5.1 step (f). This is a documented gap, not a silent leak.
-- Stopped-source updates are refused on Docker. The stopped canonical container is kept only for Docker Start. Nomad accepts them with a no-workspace warning (Q4).
+- Stopped and crashed agents cannot be updated on either backend (Q4). Docker reconcile deletes only the canonical container when it is `exited` or `dead` and no update is in flight for that agent. Paused (frozen source) and candidate or retired containers are never deleted by reconcile. Stopped containers hold the raw API key in env, which is why they are removed.
 - Known gap: the Delete guard in `DELETE /agents/:id` checks for an active update outside a transaction, and the check spans external bot teardown calls. An update created between that check and the platform-row delete is not blocked by the row lock. Start, Stop, Resume and update creation are locked. Closing this needs the teardown to take the same row lock, which is a separate change.
-- Known gap: a crashed Nomad agent is treated as stopped for updates, but the stopped-source lookup matches only `stopped` sessions. It returns `agent.update_no_source` (409) until that lookup also accepts `crashed`.
 - Large workspaces take time to copy. The UI shows expected duration and the size limit before confirmation.
 - Until step 6 of section 12 ships, `release-agent-image.sh --relaunch` still loses workspaces.

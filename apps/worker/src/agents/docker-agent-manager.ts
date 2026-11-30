@@ -547,16 +547,23 @@ export class DockerAgentManager {
 
       const containers = await containersRes.json() as Array<{ Names: string[]; State: string; Labels: Record<string, string> }>;
       const runningAgentIds = new Set<string>();
+      const agentIdsInUpdate = new Set((await this.agentRepo.listNonTerminalAgentUpdates()).map((u) => u.agentId));
 
       for (const c of containers) {
         const agentId = c.Labels['herobids.agentId'];
         if (!agentId) continue;
-        if (c.State === 'running') {
+        // A paused container is a frozen update source, so it is still owned by its agent.
+        if (c.State === 'running' || c.State === 'paused') {
           runningAgentIds.add(agentId);
+        } else if (c.State === 'exited' || c.State === 'dead') {
+          // Stopped container for an agent. Only the canonical name is removed. Candidates and retired
+          // rollback containers use other names and belong to the handover. An agent with an update in
+          // flight keeps its containers.
+          const cname = c.Names[0]?.replace(/^\//, '');
+          if (cname === `herobids-agent-${agentId}` && !agentIdsInUpdate.has(agentId)) {
+            await this.dockerRequest('DELETE', `/containers/${cname}?force=true`);
+          }
         }
-        // Stopped canonical containers are kept so Docker Start can restart the agent. Updates refuse stopped
-        // sources, so the keep is not for updates. Non-canonical names (candidates, retired rollback
-        // containers) are owned by the handover and the startup sweep.
       }
 
       // Find agents that should be running but have no container
