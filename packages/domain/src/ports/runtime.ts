@@ -52,6 +52,9 @@ export type RuntimeMode = 'standby' | 'active';
 export interface RuntimeCandidateLaunchConfig extends RuntimeLaunchConfig {
   /** Short update identifier used to derive the candidate's runtime name. */
   updateShortId: string;
+  /** Agent config and tool policy recorded in the candidate's spec. The env remains the transport the container reads. */
+  agentConfig?: Record<string, unknown>;
+  toolPolicy?: Record<string, unknown>;
 }
 
 /** Outcome of a workspace copy between two runtimes. */

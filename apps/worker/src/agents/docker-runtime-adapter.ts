@@ -143,7 +143,7 @@ export class DockerRuntimeAdapter implements RuntimePort {
   ): Promise<{ ok: true; data: RuntimeHandle } | { ok: false; error: RuntimeError }> {
     try {
       const result = await this.manager.startCandidate(
-        { agentId: config.agentId, sessionId: config.sessionId, agentConfig: {}, toolPolicy: {} },
+        { agentId: config.agentId, sessionId: config.sessionId, agentConfig: config.agentConfig ?? {}, toolPolicy: config.toolPolicy ?? {} },
         config.updateShortId,
         toStartOverrides(config),
       );

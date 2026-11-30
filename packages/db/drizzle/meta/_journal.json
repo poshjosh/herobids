@@ -666,6 +666,13 @@
       "when": 1796040199262,
       "tag": "0094_wet_blockbuster",
       "breakpoints": true
+    },
+    {
+      "idx": 95,
+      "version": "7",
+      "when": 1796045889327,
+      "tag": "0095_next_living_mummy",
+      "breakpoints": true
     }
   ]
 }

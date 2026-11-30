@@ -50,6 +50,8 @@ import { createExternalBackendReadBoundary } from './external-backend/read-adapt
 import { ApprovalService } from './services/approval-service.js';
 import { DockerAgentManager } from './agents/docker-agent-manager.js';
 import { DockerRuntimeDocumentMaterializer } from './agents/docker-document-materializer.js';
+import { recoverInterruptedUpdates, sweepAgentContainers } from './agents/agent-container-sweep.js';
+import { AgentUpdateOrchestrator } from './agents/agent-update-orchestrator.js';
 import { StubRuntimeDocumentMaterializer } from './agents/stub-document-materializer.js';
 import { LocalDocumentStore, OutboundAttachmentResolver, OutboundAttachmentService } from '@herobids/documents';
 import { UserEventPublisher } from './user-event-publisher.js';
@@ -206,6 +208,8 @@ const agentRuntimeConfigJson = JSON.stringify({
   },
 });
 
+// Assigned inside the docker branch below; the poll that drives it starts after sessionManager exists.
+let agentUpdateOrchestrator: AgentUpdateOrchestrator | undefined;
 const agentRuntimeLauncher = await (async () => {
   // ── Service Registry ──────────────────────────────────────────────────
   // Build a NomadClient when running on Nomad — shared by the runtime
@@ -425,6 +429,27 @@ const agentRuntimeLauncher = await (async () => {
     );
     const dockerAdapter = new DockerRuntimeAdapter(dockerManager, agentRepo);
     const dockerDocMaterializer = new DockerRuntimeDocumentMaterializer(dockerManager);
+    // Reclaims crash leftovers, frozen or live replaced sources, and containers past the rollback window.
+    const runContainerSweep = async (): Promise<void> => {
+      try {
+        await recoverInterruptedUpdates(agentRepo);
+        await sweepAgentContainers({ repository: agentRepo, manager: dockerManager });
+      } catch (err) {
+        logger.error({ err }, 'agent container sweep failed');
+      }
+    };
+    void runContainerSweep();
+    setInterval(() => void runContainerSweep(), 60 * 60_000).unref();
+    agentUpdateOrchestrator = new AgentUpdateOrchestrator({
+      runtime: dockerAdapter,
+      repository: agentRepo,
+      redis: redisClient,
+      runtimeBackend,
+      buildCandidateConfig: (candidateSessionId, updateShortId, image) =>
+        sessionManager.buildUpdateCandidateConfig(candidateSessionId, updateShortId, image),
+      quiesceTimeoutMs: appConfig.agentUpdate.quiesceTimeoutMs,
+      rollbackWindowMs: appConfig.agentUpdate.rollbackWindowMs,
+    });
     return new AgentRuntimeLauncher({
       port: dockerAdapter,
       agentRepo,
@@ -804,6 +829,12 @@ const sessionManager = new AgentSessionManager(agentRepo, eventPublisher, agentR
   operatorModelDefaults: appConfig.agentRuntime.llm.modelDefaults,
   nonTradingDefaultTickIntervalMs: appConfig.agentRuntime.nonTradingDefaults.tickIntervalMs,
 }, agentReconnectHandler, platformAlerts, redisClient);
+
+// Runs API-requested agent updates. Each claim is a compare-and-set, so overlapping ticks are safe.
+if (agentUpdateOrchestrator) {
+  const updateOrchestrator = agentUpdateOrchestrator;
+  setInterval(() => void updateOrchestrator.reconcileAgentUpdates(), 10_000).unref();
+}
 
 // Enforce plan-level live execution eligibility when an agent creates a live-mode bot.
 // Mirrors the API-level checkLiveEnabled gate that the agent broker path previously bypassed.

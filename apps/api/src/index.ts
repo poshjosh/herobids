@@ -13,6 +13,7 @@ import { dashboardRoutes } from './routes/dashboard.js';
 import { billingRoutes } from './routes/billing.js';
 import { registerGlobalErrorHandler } from './error-handler.js';
 import { agentRoutes } from './routes/agents.js';
+import { validateAgentUpdatePin } from './services/agent-lifecycle-service.js';
 import { sessionRoutes } from './routes/sessions.js';
 import { blueprintRoutes } from './routes/blueprints.js';
 import { BlueprintExecutionCapabilityAdapter } from './services/blueprint-execution-capability-adapter.js';
@@ -374,7 +375,22 @@ await connectionRoutes(app, db, appConfig.agentRuntime.defaultBudgets, redisClie
 await connectionsOauthRoutes(app, db, appConfig, appConfig.plans, { redis: redisClient, saga: profileReconciliationSaga, budgets: appConfig.agentRuntime.defaultBudgets });
 
 // ── Agent-first platform routes ───────────────────────────────────────────
-await agentRoutes(app, db, appConfig.plans, { db, providersYaml, context: makeCatalogContext(appConfig.llm) } satisfies LlmCatalogDeps, appConfig.agentCostEstimates, redisClient, appConfig.agentRuntime.llm.modelDefaults, tradingBackendClient, tradingBackendTimeoutMs, profileReconciliationSaga, appConfig.agentRuntime.nonTradingDefaults.tickIntervalMs, appConfig.agentCreation, appConfig.worker.agents.capacityAwareStart);
+// Operator image pin for in-place updates (Q5). Docker has no pin unless AGENT_IMAGE is set explicitly,
+// so the unset default never produces a floating "latest" target. A set pin that is untagged or `latest` is
+// dropped and logged, so the update is refused instead of targeting a floating image. Boot is not blocked.
+const agentUpdateRuntimeBackend = process.env['RUNTIME_BACKEND'] ?? appConfig.runtimeBackend;
+const agentUpdatePinVar = agentUpdateRuntimeBackend === 'nomad' ? 'NOMAD_AGENT_IMAGE' : 'AGENT_IMAGE';
+const agentUpdatePinEnv = process.env[agentUpdatePinVar];
+if (agentUpdatePinEnv !== undefined && validateAgentUpdatePin(agentUpdatePinEnv) === null) {
+  createLogger('agent-update-target').error({ alert: 'operator_action_required', pinVar: agentUpdatePinVar }, 'agent update image pin is untagged or latest; updates refused until pinned');
+}
+const agentUpdateTarget = {
+  runtimeBackend: agentUpdateRuntimeBackend,
+  latestImageRef: agentUpdatePinEnv !== undefined
+    ? validateAgentUpdatePin(agentUpdatePinEnv)
+    : (agentUpdateRuntimeBackend === 'nomad' ? (appConfig.nomad?.agentImage ?? null) : null),
+};
+await agentRoutes(app, db, appConfig.plans, { db, providersYaml, context: makeCatalogContext(appConfig.llm) } satisfies LlmCatalogDeps, appConfig.agentCostEstimates, redisClient, appConfig.agentRuntime.llm.modelDefaults, tradingBackendClient, tradingBackendTimeoutMs, profileReconciliationSaga, appConfig.agentRuntime.nonTradingDefaults.tickIntervalMs, appConfig.agentCreation, appConfig.worker.agents.capacityAwareStart, agentUpdateTarget);
 
 // ── Advanced/secondary trading constructs ─────────────────────────────────
 // These are retained as optional advanced paths. Step 21.3 will migrate

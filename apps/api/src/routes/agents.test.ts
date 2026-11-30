@@ -8,6 +8,7 @@ import {
   agentConnections,
   agentRuntimeSessions,
   agentSkills,
+  agentUpdates,
   bots,
   chatAddresses,
   decisions,
@@ -38,6 +39,7 @@ import {
 import type { TradingProfilePlannerInput, TradingProfileReconciliationSaga } from '../agents/trading-profile-reconciliation-saga.js';
 import { registerBackendRefFamilies } from './agent-config-helpers.js';
 import { compareImageDigests } from './agents.js';
+import { validateAgentUpdatePin } from '../services/agent-lifecycle-service.js';
 import { seedTestPresetCatalog } from '../__tests__/helpers/preset-catalog.js';
 
 // Strategy preset YAML files are resolved relative to HEROBIDS_CONFIG_DIR or cwd.
@@ -157,6 +159,9 @@ function buildDb(options: {
   agentSkillRows?: Array<Record<string, unknown>>;
   botRows?: Array<Record<string, unknown>>;
   sessionRows?: Array<Record<string, unknown>>;
+  agentUpdateRows?: Array<Record<string, unknown>>;
+  /** Whether a cancel write matches a pre-promotion row (the SQL state gate is not run by this fake). */
+  cancelAccepted?: boolean;
   connectionRows?: Array<Record<string, unknown>>;
   agentConnectionRows?: Array<Record<string, unknown>>;
   /** @deprecated Use agentConnectionRows. Legacy alias kept for test compatibility. */
@@ -214,6 +219,7 @@ function buildDb(options: {
   );
   const botRows = options.botRows ?? options.activeLinkRows ?? [];
   const sessionRows = options.sessionRows ?? [];
+  const agentUpdateRows = options.agentUpdateRows ?? [];
   const connectionRows = options.connectionRows ?? [];
   const agentConnectionRows = options.agentConnectionRows ?? options.capabilityGrantRows ?? [];
   const venueAccountRows = options.venueAccountRows ?? [];
@@ -250,6 +256,9 @@ function buildDb(options: {
     if (table === agentRuntimeSessions) {
       return sessionRows;
     }
+    if (table === agentUpdates) {
+      return agentUpdateRows;
+    }
     if (table === connections) {
       return connectionRows;
     }
@@ -285,6 +294,8 @@ function buildDb(options: {
     chain.groupBy = vi.fn().mockReturnValue(chain);
     chain.having = vi.fn().mockReturnValue(chain);
     chain.limit = vi.fn().mockImplementation(() => Promise.resolve(visibleRows()));
+    // Row-lock clause on the agent select (SELECT ... FOR UPDATE); the fake has no lock to take.
+    chain.for = vi.fn().mockReturnValue(chain);
     (chain as { then: unknown }).then = (
       resolve: (v: unknown) => unknown,
       reject?: (v: unknown) => unknown,
@@ -306,19 +317,27 @@ function buildDb(options: {
         updateTableCalls.push({ table, values });
         return {
           where: vi.fn().mockReturnValue({
-            returning: vi.fn().mockResolvedValue(values['status'] === 'starting' ? [{ id: 'agent-1' }] : []),
+            returning: vi.fn().mockResolvedValue(
+              values['status'] === 'starting' || values['state'] !== undefined
+                || (values['meta'] !== undefined && options.cancelAccepted)
+                ? [{ id: 'agent-1' }]
+                : [],
+            ),
           }),
         };
       }),
     })),
-    insert: vi.fn().mockReturnValue({
+    insert: vi.fn().mockImplementation((table: unknown) => ({
       values: vi.fn().mockImplementation((values: Record<string, unknown>) => {
         insertedValues.push(values);
         return {
           onConflictDoUpdate: vi.fn().mockResolvedValue(undefined),
+          onConflictDoNothing: vi.fn().mockReturnValue({
+            returning: vi.fn().mockResolvedValue(table === agentUpdates ? [{ ...values }] : []),
+          }),
         };
       }),
-    }),
+    })),
     transaction: vi.fn().mockImplementation(async (callback: (tx: any) => Promise<unknown>) => callback(db)),
     // Advisory lock taken at the start of every creation transaction (lockUserAgentCreation).
     execute: vi.fn().mockResolvedValue([]),
@@ -416,6 +435,7 @@ vi.mock('./agents.js', async (importOriginal) => {
         args[10],
         args[11],
         args[12],
+        args[13],
       );
     },
   };
@@ -4278,6 +4298,66 @@ describe('GET /agents/:id/update', () => {
     });
   });
 
+  it('reports an update when the operator pin carries a different digest on the same backend', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      sessionRows: [{
+        id: 'session-1',
+        agentId: 'agent-1',
+        status: 'running',
+        imageRef: 'herobids-agent:old',
+        imageDigest: 'sha256:' + 'a'.repeat(64),
+      }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, {
+      runtimeBackend: 'docker',
+      latestImageRef: 'herobids-agent:new@sha256:' + 'b'.repeat(64),
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      latestImageRef: 'herobids-agent:new@sha256:' + 'b'.repeat(64),
+      latestImageDigest: 'sha256:' + 'b'.repeat(64),
+      updateAvailable: true,
+    });
+  });
+
+  it('compares the pinned ref with the current ref when the pin carries no digest', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: 'herobids-agent:v1', imageDigest: null }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { runtimeBackend: 'docker', latestImageRef: 'herobids-agent:v2' });
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.json()).toMatchObject({ latestImageRef: 'herobids-agent:v2', latestImageDigest: null, updateAvailable: true });
+  });
+
+  it('refuses to start an update for a stopped agent before any side effect', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({ agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'stopped' }] });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { runtimeBackend: 'docker', latestImageRef: 'herobids-agent:v2' });
+
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.update_stopped_source_unsupported' });
+  });
+
   it('reports unknown current image fields as null for sessions recorded before this change', async () => {
     const { agentRoutes } = await import('./agents.js');
     const { db } = buildDb({
@@ -4348,6 +4428,151 @@ describe('GET /agents/:id/update', () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ currentImageRef: null, currentImageDigest: null });
+  });
+});
+
+describe('agent update guards and update routes', () => {
+  const activeUpdate = { id: 'update-1', agentId: 'agent-1', state: 'requested', meta: null };
+  const updateTarget = { runtimeBackend: 'docker' as const, latestImageRef: 'herobids-agent:new' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    ['start', 'POST', '/agents/agent-1/start', { status: 'stopped' }],
+    ['stop', 'POST', '/agents/agent-1/stop', { status: 'active' }],
+    ['resume', 'POST', '/agents/agent-1/resume', { status: 'paused' }],
+    ['delete', 'DELETE', '/agents/agent-1', { status: 'stopped' }],
+  ])('refuses to %s an agent while an update is active', async (_action, method, url, agent) => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets, deletedTargets } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, ...agent }],
+      agentUpdateRows: [activeUpdate],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: method as 'POST' | 'DELETE', url });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.update_in_progress', params: { updateId: 'update-1' } });
+    expect(updateSets).toEqual([]);
+    expect(deletedTargets).toEqual([]);
+  });
+
+  it('allows cancelling an update before promotion', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'active' }],
+      agentUpdateRows: [activeUpdate],
+      cancelAccepted: true,
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update/update-1/cancel' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json().update).toMatchObject({ id: 'update-1' });
+  });
+
+  it('refuses to cancel an update once it has been promoted', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'active' }],
+      agentUpdateRows: [{ ...activeUpdate, state: 'promoting' }],
+      cancelAccepted: false,
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update/update-1/cancel' });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.update_not_cancellable' });
+  });
+
+  it('returns an update by ID for its agent', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'active' }],
+      agentUpdateRows: [activeUpdate],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update/update-1' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json().update).toMatchObject({ id: 'update-1', agentId: 'agent-1', state: 'requested' });
+  });
+
+  it('creates an update with 201 when none is active', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, insertedValues } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'active' }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: 'herobids-agent:old', imageDigest: null }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, updateTarget);
+
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(201);
+    expect(res.json().update).toMatchObject({ agentId: 'agent-1', state: 'requested', sourceSessionId: 'session-1' });
+    expect(insertedValues).toHaveLength(1);
+  });
+
+  it('returns the active update with 200 and inserts nothing when one already exists', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, insertedValues } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'active' }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: 'herobids-agent:old', imageDigest: null }],
+      agentUpdateRows: [activeUpdate],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, updateTarget);
+
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json().update).toMatchObject({ id: 'update-1' });
+    expect(insertedValues).toHaveLength(0);
+  });
+
+  it('accepts a stopped Nomad agent, completes the update, and returns the no-workspace warning', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { NO_WORKSPACE_TO_CARRY_OVER_WARNING } = await import('../services/agent-lifecycle-service.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'stopped' }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'stopped', imageRef: 'herobids-agent:old', imageDigest: null }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, {
+      runtimeBackend: 'nomad',
+      latestImageRef: 'herobids-agent:new',
+    });
+
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update' });
+
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({ warning: NO_WORKSPACE_TO_CARRY_OVER_WARNING });
+    expect(updateSets).toContainEqual(expect.objectContaining({ state: 'done' }));
   });
 });
 
@@ -5577,6 +5802,24 @@ describe('agent routes — capabilityMode and hybridMode (004)', () => {
     const uc = (unifiedUpdate as Record<string, unknown>)['unifiedConfig'] as Record<string, unknown>;
     expect(uc['capabilityMode']).toBeUndefined();
     expect(uc['hybridMode']).toBeUndefined();
+  });
+});
+
+describe('validateAgentUpdatePin', () => {
+  it('accepts a digest ref and a non-latest tag, including a registry with a port', () => {
+    const digestRef = 'ghcr.io/org/agent@sha256:' + 'a'.repeat(64);
+    expect(validateAgentUpdatePin(digestRef)).toBe(digestRef);
+    expect(validateAgentUpdatePin('ghcr.io/org/agent:1.2.3')).toBe('ghcr.io/org/agent:1.2.3');
+    expect(validateAgentUpdatePin('registry.local:5000/agent:1.2.3')).toBe('registry.local:5000/agent:1.2.3');
+  });
+
+  it('rejects an untagged ref, a latest tag, an empty tag, and an unset value', () => {
+    expect(validateAgentUpdatePin('ghcr.io/org/agent')).toBeNull();
+    expect(validateAgentUpdatePin('registry.local:5000/agent')).toBeNull();
+    expect(validateAgentUpdatePin('ghcr.io/org/agent:latest')).toBeNull();
+    expect(validateAgentUpdatePin('ghcr.io/org/agent:')).toBeNull();
+    expect(validateAgentUpdatePin('')).toBeNull();
+    expect(validateAgentUpdatePin(undefined)).toBeNull();
   });
 });
 

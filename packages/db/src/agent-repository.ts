@@ -2,11 +2,14 @@ import crypto from 'node:crypto';
 import { eq, and, or, desc, inArray, notInArray, asc, ne, isNull, gt, lte, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import type { Database } from './index.js';
+import type { DatabaseTransaction } from './trading-profile-reconciliation-outbox-repository.js';
+import type { AgentUpdateState } from './schema/agent-updates.js';
 import {
   agentArtifacts,
   agentMessages,
   agentRuntimeSessions,
   agentSkills,
+  agentUpdates,
   agents,
   chatAddresses,
   chatSuppressions,
@@ -182,6 +185,9 @@ export interface UpdateAgentRuntimeSession {
   memoryBytes?: number;
   stoppedAt?: Date;
   apiKeyHash?: string;
+  imageRef?: string | null;
+  imageDigest?: string | null;
+  runtimeRef?: string | null;
 }
 
 export interface LaunchableStartingSession {
@@ -425,12 +431,50 @@ export async function revokeChatAddress(
   return address;
 }
 
+export { AGENT_UPDATE_STATES, type AgentUpdateState } from './schema/agent-updates.js';
+export const AGENT_UPDATE_TERMINAL_STATES: AgentUpdateState[] = ['done', 'failed', 'cancelled', 'update_failed'];
+/** Cancel is allowed only in these states, which are all before the promotion commits (Q6). */
+export const AGENT_UPDATE_PRE_PROMOTION_STATES: AgentUpdateState[] = ['requested', 'quiescing', 'starting_candidate', 'transferring', 'verifying'];
+
+/**
+ * Docker Start discards a stopped container's workspace, so a stopped Docker source is refused (D4). Nomad Stop
+ * already discarded it, so a stopped Nomad source is accepted with no workspace to carry over (Q4). The API and the
+ * worker orchestrator both use this rule.
+ */
+export function isStoppedSourceUpdateRefused(runtimeBackend: string): boolean {
+  return runtimeBackend === 'docker';
+}
+
+export type AgentUpdateRow = typeof agentUpdates.$inferSelect;
+
+export interface InsertAgentUpdate {
+  id: string;
+  agentId: string;
+  sourceSessionId?: string | null;
+  targetImageRef?: string | null;
+  meta?: Record<string, unknown> | null;
+}
+
+export interface AgentUpdatePatch {
+  sourceSessionId?: string | null;
+  candidateSessionId?: string | null;
+  promotedSessionId?: string | null;
+  rollbackSessionId?: string | null;
+  targetImageDigest?: string | null;
+  failureReason?: string | null;
+  transferredBytes?: number | null;
+  promotedAt?: Date | null;
+  rollbackUntil?: Date | null;
+  /** Merged into the existing meta jsonb. */
+  meta?: Record<string, unknown>;
+}
+
 /**
  * Repository for agent-related persistence.
  */
 export class AgentRepository {
   constructor(
-    private readonly db: Database,
+    private readonly db: Database | DatabaseTransaction,
     private readonly providersYaml?: ProvidersYaml,
   ) {}
 
@@ -559,6 +603,157 @@ export class AgentRepository {
     return updated.length > 0;
   }
 
+  /**
+   * Runs `fn` in one transaction that holds the agent's row lock (SELECT ... FOR UPDATE). Start, Stop, Resume and
+   * update creation all take this lock, so a guard check and the write it protects cannot interleave.
+   */
+  async withAgentLock<T>(agentId: string, fn: (locked: AgentRepository) => Promise<T>): Promise<T> {
+    return this.db.transaction(async (tx) => {
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for('update');
+      return fn(new AgentRepository(tx, this.providersYaml));
+    });
+  }
+
+  /**
+   * Creates an in-place update record. Idempotent per agent: when a non-terminal update
+   * already exists, returns it with `created: false` instead of inserting a second one
+   * (the partial unique index on agent_id is the single-flight lock).
+   */
+  async createAgentUpdate(input: InsertAgentUpdate): Promise<{ update: AgentUpdateRow; created: boolean }> {
+    const inserted = await this.db.insert(agentUpdates).values({
+      id: input.id,
+      agentId: input.agentId,
+      state: 'requested',
+      sourceSessionId: input.sourceSessionId ?? null,
+      targetImageRef: input.targetImageRef ?? null,
+      meta: input.meta ?? null,
+    }).onConflictDoNothing().returning();
+    if (inserted[0]) return { update: inserted[0], created: true };
+    const active = await this.getActiveAgentUpdate(input.agentId);
+    if (!active) throw new Error('agent update conflict without an active row');
+    return { update: active, created: false };
+  }
+
+  async getAgentUpdate(id: string): Promise<AgentUpdateRow | null> {
+    const rows = await this.db.select().from(agentUpdates).where(eq(agentUpdates.id, id)).limit(1);
+    return rows[0] ?? null;
+  }
+
+  async getActiveAgentUpdate(agentId: string): Promise<AgentUpdateRow | null> {
+    const rows = await this.db.select().from(agentUpdates).where(and(
+      eq(agentUpdates.agentId, agentId),
+      notInArray(agentUpdates.state, AGENT_UPDATE_TERMINAL_STATES),
+    )).limit(1);
+    return rows[0] ?? null;
+  }
+
+  async getLastAgentUpdate(agentId: string): Promise<AgentUpdateRow | null> {
+    const rows = await this.db.select().from(agentUpdates)
+      .where(eq(agentUpdates.agentId, agentId))
+      .orderBy(desc(agentUpdates.createdAt))
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  async listNonTerminalAgentUpdates(): Promise<AgentUpdateRow[]> {
+    return this.db.select().from(agentUpdates)
+      .where(notInArray(agentUpdates.state, AGENT_UPDATE_TERMINAL_STATES));
+  }
+
+  /** Held updates whose promotion outcome could not be read. The startup sweep resolves them. */
+  async listPromoteUnknownAgentUpdates(): Promise<AgentUpdateRow[]> {
+    return this.db.select().from(agentUpdates).where(and(
+      eq(agentUpdates.state, 'update_failed'),
+      eq(agentUpdates.failureReason, 'promote_unknown'),
+    ));
+  }
+
+  /** Requested updates that no poller has claimed yet, oldest first. */
+  async listRequestedAgentUpdates(): Promise<AgentUpdateRow[]> {
+    return this.db.select().from(agentUpdates).where(and(
+      eq(agentUpdates.state, 'requested'),
+      sql`${agentUpdates.meta}->>'claimedAt' IS NULL`,
+    )).orderBy(asc(agentUpdates.createdAt));
+  }
+
+  /** Compare-and-set claim of a requested update. Returns false when another poller already claimed it. */
+  async claimRequestedAgentUpdate(id: string, claimedAt: Date): Promise<boolean> {
+    const updated = await this.db.update(agentUpdates).set({
+      meta: sql`coalesce(${agentUpdates.meta}, '{}'::jsonb) || ${JSON.stringify({ claimedAt: claimedAt.toISOString() })}::jsonb`,
+      updatedAt: new Date(),
+    }).where(and(
+      eq(agentUpdates.id, id),
+      eq(agentUpdates.state, 'requested'),
+      sql`${agentUpdates.meta}->>'claimedAt' IS NULL`,
+    )).returning({ id: agentUpdates.id });
+    return updated.length > 0;
+  }
+
+  /**
+   * True when a session is still needed for an update: as the source or rollback target of an
+   * in-flight update, inside a rollback window, or held after an unresolved `update_failed`.
+   * The startup sweep uses this to avoid removing a container that a rollback may still need.
+   */
+  async isSessionRetainedByUpdate(sessionId: string, now: Date = new Date()): Promise<boolean> {
+    const rows = await this.db.select({ id: agentUpdates.id }).from(agentUpdates).where(and(
+      or(eq(agentUpdates.sourceSessionId, sessionId), eq(agentUpdates.rollbackSessionId, sessionId)),
+      or(
+        notInArray(agentUpdates.state, AGENT_UPDATE_TERMINAL_STATES),
+        eq(agentUpdates.state, 'update_failed'),
+        gt(agentUpdates.rollbackUntil, now),
+      ),
+    )).limit(1);
+    return rows.length > 0;
+  }
+
+  /**
+   * Compare-and-set state transition. Moves the row only when it is still in `from`.
+   * `patch.meta` is merged into the existing jsonb rather than replacing it.
+   * When `refuseIfCancelRequested` is set, the move also requires that no cancel was recorded,
+   * so a cancel cannot slip in between a gate check and the transition.
+   */
+  async transitionAgentUpdate(
+    id: string,
+    from: AgentUpdateState,
+    to: AgentUpdateState,
+    patch: AgentUpdatePatch = {},
+    options: { refuseIfCancelRequested?: boolean } = {},
+  ): Promise<boolean> {
+    const { meta, ...fields } = patch;
+    const conditions = [eq(agentUpdates.id, id), eq(agentUpdates.state, from)];
+    if (options.refuseIfCancelRequested) {
+      conditions.push(sql`${agentUpdates.meta}->>'cancelRequestedAt' IS NULL`);
+    }
+    const updated = await this.db.update(agentUpdates).set({
+      ...fields,
+      state: to,
+      meta: meta
+        ? sql`coalesce(${agentUpdates.meta}, '{}'::jsonb) || ${JSON.stringify(meta)}::jsonb`
+        : undefined,
+      updatedAt: new Date(),
+      ...(AGENT_UPDATE_TERMINAL_STATES.includes(to) ? { completedAt: new Date() } : {}),
+    }).where(and(...conditions)).returning({ id: agentUpdates.id });
+    return updated.length > 0;
+  }
+
+  /**
+   * Records a cancel request. Allowed only before promotion (Q6). Sets a flag that the
+   * orchestrator checks at each stage gate; the promotion gate refuses once it is set.
+   */
+  async requestAgentUpdateCancel(id: string, requestedBy: string): Promise<boolean> {
+    const updated = await this.db.update(agentUpdates).set({
+      meta: sql`coalesce(${agentUpdates.meta}, '{}'::jsonb) || ${JSON.stringify({
+        cancelRequestedAt: new Date().toISOString(),
+        cancelRequestedBy: requestedBy,
+      })}::jsonb`,
+      updatedAt: new Date(),
+    }).where(and(
+      eq(agentUpdates.id, id),
+      inArray(agentUpdates.state, AGENT_UPDATE_PRE_PROMOTION_STATES),
+    )).returning({ id: agentUpdates.id });
+    return updated.length > 0;
+  }
+
   async deleteAgent(id: string): Promise<void> {
     await this.db.delete(agents).where(eq(agents.id, id));
   }
@@ -627,6 +822,18 @@ export class AgentRepository {
         eq(agentRuntimeSessions.agentId, agentId),
         inArray(agentRuntimeSessions.status, ['starting', 'launching', 'running', 'unhealthy']),
       ))
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  /** Most recently stopped session. Used only by the stopped-source update path; never a current session. */
+  async getLatestStoppedSession(agentId: string) {
+    const rows = await this.db.select().from(agentRuntimeSessions)
+      .where(and(
+        eq(agentRuntimeSessions.agentId, agentId),
+        eq(agentRuntimeSessions.status, 'stopped'),
+      ))
+      .orderBy(desc(agentRuntimeSessions.stoppedAt))
       .limit(1);
     return rows[0] ?? null;
   }

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Redis } from 'ioredis';
 import type { AgentRepository, AgentDocumentsRepository } from '@herobids/db';
 import type {
+  RuntimeCandidateLaunchConfig,
   RuntimeDescriptor,
   RuntimeMode,
   RuntimePort,
@@ -76,6 +77,25 @@ export interface LauncherLaunchConfig {
  * @deprecated Use {@link LauncherLaunchConfig} instead. Kept for backward compat.
  */
 export type RuntimeLaunchConfig = LauncherLaunchConfig;
+
+/** Inputs needed to derive launch env, labels and resources. */
+type LauncherArtifactInput = Pick<
+  LauncherLaunchConfig,
+  'agentId' | 'sessionId' | 'agentConfig' | 'runtimeDescriptor' | 'toolPolicy' | 'agentApiKey' | 'planTier' | 'limits'
+>;
+
+export type CandidateLaunchInput = LauncherArtifactInput & {
+  updateShortId: string;
+  image?: string;
+};
+
+interface LaunchArtifacts {
+  env: Record<string, string>;
+  labels: Record<string, string>;
+  resources: RuntimeResourceProfile;
+  agentConfig: Record<string, unknown>;
+  toolPolicy: Record<string, unknown>;
+}
 
 /**
  * Handle returned after a successful launch, tracked in-memory by the launcher.
@@ -354,22 +374,18 @@ export class AgentRuntimeLauncher {
   }
 
   /**
-   * Launch a new isolated agent runtime container.
-   * Returns a handle for tracking and cleanup.
+   * Build the env, labels, resources and spec objects shared by normal launches and update candidates.
    */
-  async launch(config: LauncherLaunchConfig): Promise<LauncherRuntimeHandle> {
-    const existing = this.runtimes.get(config.sessionId);
-    if (existing) {
-      return existing;
-    }
-
+  private buildLaunchArtifacts(config: LauncherArtifactInput): LaunchArtifacts {
     // Build env and labels via shared lifecycle functions when envConfig is available.
     // When absent (legacy path), pass empty objects — the adapter builds its own.
-    const agentConfigJson = JSON.stringify({
+    const agentConfig: Record<string, unknown> = {
       ...config.agentConfig,
       ...(config.runtimeDescriptor ? { runtimeDescriptor: config.runtimeDescriptor } : {}),
-    });
-    const toolPolicyJson = JSON.stringify(config.toolPolicy ?? {});
+    };
+    const toolPolicy: Record<string, unknown> = config.toolPolicy ?? {};
+    const agentConfigJson = JSON.stringify(agentConfig);
+    const toolPolicyJson = JSON.stringify(toolPolicy);
 
     const profile = this.resolveProfile(config.planTier);
 
@@ -407,6 +423,43 @@ export class AgentRuntimeLauncher {
       env['AGENT_WORKSPACE_QUOTA_MB'] = String(resources.workspaceDiskMb);
     }
 
+    return { env, labels, resources, agentConfig, toolPolicy };
+  }
+
+  /**
+   * Build the launch config for an update candidate. It carries the same env contract as a normal
+   * launch and starts in standby, so it stays gated until the handover opens it.
+   */
+  buildCandidateConfig(config: CandidateLaunchInput): RuntimeCandidateLaunchConfig {
+    if (!this.envConfig) {
+      throw new Error('Agent update candidate requires envConfig to build its launch env');
+    }
+    const { env, labels, resources, agentConfig, toolPolicy } = this.buildLaunchArtifacts(config);
+    return {
+      agentId: config.agentId,
+      sessionId: config.sessionId,
+      updateShortId: config.updateShortId,
+      image: config.image ?? this.agentImage ?? 'herobids-agent:latest',
+      env,
+      labels,
+      resources,
+      mode: 'standby',
+      agentConfig,
+      toolPolicy,
+    };
+  }
+
+  /**
+   * Launch a new isolated agent runtime container.
+   * Returns a handle for tracking and cleanup.
+   */
+  async launch(config: LauncherLaunchConfig): Promise<LauncherRuntimeHandle> {
+    const existing = this.runtimes.get(config.sessionId);
+    if (existing) {
+      return existing;
+    }
+
+    const { env, labels, resources } = this.buildLaunchArtifacts(config);
 
     const portResult = await this.port.launch({
       agentId: config.agentId,

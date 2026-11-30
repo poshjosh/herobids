@@ -553,15 +553,10 @@ export class DockerAgentManager {
         if (!agentId) continue;
         if (c.State === 'running') {
           runningAgentIds.add(agentId);
-        } else {
-          // Stopped/exited container for an agent — clean up. Non-canonical names are
-          // handover artefacts (candidates, retired rollback containers) and are owned by the handover.
-          const firstName = c.Names[0];
-          if (firstName && firstName.replace(/^\//, '') === `herobids-agent-${agentId}`) {
-            const cname = firstName.replace(/^\//, '');
-            await this.dockerRequest('DELETE', `/containers/${cname}?force=true`);
-          }
         }
+        // Stopped canonical containers are kept so Docker Start can restart the agent. Updates refuse stopped
+        // sources, so the keep is not for updates. Non-canonical names (candidates, retired rollback
+        // containers) are owned by the handover and the startup sweep.
       }
 
       // Find agents that should be running but have no container
@@ -815,7 +810,9 @@ export class DockerAgentManager {
    */
   async listAgentContainers(): Promise<Array<{
     containerId: string;
+    name: string;
     agentId: string;
+    sessionId: string | null;
     status: 'running' | 'stopped' | 'crashed' | 'unknown';
     exitCode?: number;
     startedAt?: string;
@@ -829,6 +826,7 @@ export class DockerAgentManager {
       if (!res.ok) return [];
       const containers = await res.json() as Array<{
         Id: string;
+        Names?: string[];
         State: string;
         Status: string;
         Labels?: Record<string, string>;
@@ -844,7 +842,9 @@ export class DockerAgentManager {
         }
         return {
           containerId: c.Id,
+          name: (c.Names?.[0] ?? '').replace(/^\//, ''),
           agentId: c.Labels?.['herobids.agentId'] ?? c.Id,
+          sessionId: c.Labels?.['herobids.sessionId'] ?? null,
           status,
         };
       });

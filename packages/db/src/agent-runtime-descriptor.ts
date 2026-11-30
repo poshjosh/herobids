@@ -1,5 +1,6 @@
 import { and, eq, asc } from 'drizzle-orm';
 import type { Database } from './index.js';
+import type { DatabaseTransaction } from './trading-profile-reconciliation-outbox-repository.js';
 import { agentSkills, agentConnections, connections, skillRevisions, skills } from './schema/index.js';
 import {
   BASE_SKILL,
@@ -181,7 +182,7 @@ export interface RuntimeCapabilityDescriptor {
 }
 
 export async function resolveRuntimeCapabilityDescriptor(
-  db: Database,
+  db: Database | DatabaseTransaction,
   agentId: string,
 ): Promise<RuntimeCapabilityDescriptor> {
   const assignedSkillRows = await db

@@ -37,6 +37,10 @@ export interface HandoverError {
    */
   promoted: boolean;
   message: string;
+  /** Runtime error code when the failure came from a runtime call, so callers can match it without parsing text. */
+  code?: string;
+  /** Set once a candidate was promoted, so a caller can run a reverse handover from it. */
+  candidateSessionId?: string;
 }
 
 export interface HandoverInput {
@@ -77,7 +81,12 @@ export interface HandoverDeps {
   buildCandidateConfig: (
     candidateSessionId: string,
     updateShortId: string,
-  ) => RuntimeCandidateLaunchConfig;
+  ) => RuntimeCandidateLaunchConfig | Promise<RuntimeCandidateLaunchConfig>;
+  /**
+   * Called before each side effect with the stage about to run. Returning false before
+   * promotion aborts the handover. Return values are ignored after promotion.
+   */
+  onStage?: (stage: HandoverStage) => Promise<boolean>;
 }
 
 const POST_PROMOTION_ATTEMPTS = 3;
@@ -89,6 +98,11 @@ function describeError(cause: unknown): string {
     return String((cause as { message: unknown }).message);
   }
   return String(cause);
+}
+
+/** Logged in place of raw error text, which can carry runtime or database detail. */
+export function errorKind(cause: unknown): string {
+  return cause instanceof Error ? cause.name : typeof cause;
 }
 
 function expectOk<T, E extends { message: string }>(res: Result<T, E>): void {
@@ -124,6 +138,15 @@ export async function handoverAgentRuntime(
 ): Promise<Result<HandoverResult, HandoverError>> {
   const { runtime, repository, redis } = deps;
   const { agentId, sourceSessionId, sourceRuntimeRef, updateShortId } = input;
+  const gate = async (stage: HandoverStage): Promise<boolean> => {
+    if (!deps.onStage) return true;
+    try {
+      return await deps.onStage(stage);
+    } catch (cause) {
+      logger.error({ agentId, stage, error: errorKind(cause) }, 'stage gate failed');
+      return false;
+    }
+  };
   const canonicalName = `herobids-agent-${agentId}`;
   // Generated once per handover call and reused by every retry of the retire step,
   // so a retried retire renames to the same name and stays idempotent.
@@ -147,8 +170,9 @@ export async function handoverAgentRuntime(
   const abortBeforePromotion = async (
     stage: HandoverStage,
     message: string,
+    code?: string,
   ): Promise<Result<never, HandoverError>> => {
-    logger.warn({ agentId, sourceSessionId, candidateSessionId, stage, message }, 'handover aborted before promotion');
+    logger.warn({ agentId, sourceSessionId, candidateSessionId, stage, code: code ?? null }, 'handover aborted before promotion');
     // Cleanup is owned by the handover: abort discards the candidate, success retires the source.
     // There is no separate reconcile sweep in Phase 2.
     if (sourceFrozen) {
@@ -156,13 +180,13 @@ export async function handoverAgentRuntime(
       if (thawed.ok) {
         sourceFrozen = false;
       } else {
-        logger.error({ agentId, sourceSessionId, sourceRuntimeRef, message: thawed.error.message }, 'failed to thaw source after abort');
+        logger.error({ agentId, sourceSessionId, sourceRuntimeRef, code: thawed.error.code }, 'failed to thaw source after abort');
       }
     }
     if (candidateRef) {
       const discarded = await runtime.discardCandidate(candidateRef);
       if (!discarded.ok) {
-        logger.error({ candidateRef, message: discarded.error.message }, 'failed to discard candidate');
+        logger.error({ candidateRef, code: discarded.error.code }, 'failed to discard candidate');
       }
     }
     if (candidateSessionId) {
@@ -170,29 +194,19 @@ export async function handoverAgentRuntime(
       try {
         await repository.updateSession(candidateSessionId, { status: 'crashed', stoppedAt: new Date() });
       } catch (cause) {
-        logger.error({ candidateSessionId, error: describeError(cause) }, 'failed to mark candidate session crashed');
+        logger.error({ candidateSessionId, error: errorKind(cause) }, 'failed to mark candidate session crashed');
       }
     }
     try {
       await resumeSource();
     } catch (cause) {
-      logger.error({ sourceSessionId, error: describeError(cause) }, 'failed to resume source');
+      logger.error({ sourceSessionId, error: errorKind(cause) }, 'failed to resume source');
     }
-    return err({ stage, promoted: false, message });
+    return err({ stage, promoted: false, message, code });
   };
 
-  try {
-    candidateSessionId = await repository.createSession({ agentId, status: 'standby' });
-  } catch (cause) {
-    return abortBeforePromotion('create_session', describeError(cause));
-  }
-
-  const started = await runtime.startCandidate(deps.buildCandidateConfig(candidateSessionId, updateShortId));
-  if (!started.ok) return abortBeforePromotion('start_candidate', started.error.message);
-  candidateRef = started.data.runtimeRef;
-  if (!candidateRef) return abortBeforePromotion('start_candidate', 'candidate has no runtime ref');
-  const imageDigest = started.data.imageDigest;
-
+  // Quiesce first: the source is paused and frozen before any candidate exists, so a timeout or refusal
+  // here starts nothing and only needs the source resumed.
   // Fail closed: a source that is not active (stopped, user-paused, crashed) is never handed over.
   let paused: boolean;
   try {
@@ -205,16 +219,39 @@ export async function handoverAgentRuntime(
 
   // The DB pause alone does not stop in-flight writes. Freezing the container closes the window between
   // the source manifest and verify, so no write can land after the manifest is taken.
-  const frozen = await runtime.freeze(sourceRuntimeRef);
-  if (!frozen.ok) return abortBeforePromotion('freeze_source', frozen.error.message);
+  // Marked before the call: a freeze that fails partway may still have paused the container, so abort thaws it.
   sourceFrozen = true;
+  const frozen = await runtime.freeze(sourceRuntimeRef);
+  if (!frozen.ok) return abortBeforePromotion('freeze_source', frozen.error.message, frozen.error.code);
+
+  try {
+    candidateSessionId = await repository.createSession({ agentId, status: 'standby' });
+  } catch (cause) {
+    return abortBeforePromotion('create_session', describeError(cause));
+  }
+
+  // The candidate starts in standby with its restore gate closed, so it does not run until promotion.
+  if (!(await gate('start_candidate'))) return abortBeforePromotion('start_candidate', 'update stage refused');
+  let candidateConfig: RuntimeCandidateLaunchConfig;
+  try {
+    candidateConfig = await deps.buildCandidateConfig(candidateSessionId, updateShortId);
+  } catch (error) {
+    return abortBeforePromotion('start_candidate', error instanceof Error ? error.message : String(error));
+  }
+  const started = await runtime.startCandidate(candidateConfig);
+  if (!started.ok) return abortBeforePromotion('start_candidate', started.error.message);
+  candidateRef = started.data.runtimeRef;
+  if (!candidateRef) return abortBeforePromotion('start_candidate', 'candidate has no runtime ref');
+  const imageDigest = started.data.imageDigest;
 
   const sourceManifest = await runtime.computeWorkspaceManifest(sourceRuntimeRef);
   if (!sourceManifest.ok) return abortBeforePromotion('source_manifest', sourceManifest.error.message);
 
+  if (!(await gate('transfer'))) return abortBeforePromotion('transfer', 'update stage refused');
   const transfer = await runtime.transferWorkspace(sourceRuntimeRef, candidateRef);
   if (!transfer.ok) return abortBeforePromotion('transfer', transfer.error.message);
 
+  if (!(await gate('candidate_manifest'))) return abortBeforePromotion('candidate_manifest', 'update stage refused');
   const candidateManifest = await runtime.computeWorkspaceManifest(candidateRef);
   if (!candidateManifest.ok) return abortBeforePromotion('candidate_manifest', candidateManifest.error.message);
 
@@ -230,6 +267,8 @@ export async function handoverAgentRuntime(
 
   const stagedSessionId: string = candidateSessionId;
   const stagedRef: string = candidateRef;
+
+  if (!(await gate('promote'))) return abortBeforePromotion('promote', 'update cancelled before promotion');
 
   try {
     const promotion = await repository.promoteStandbySession({
@@ -263,40 +302,34 @@ export async function handoverAgentRuntime(
       { agentId, sourceSessionId, candidateSessionId: stagedSessionId, status: outcome.row?.status ?? null },
       'promotion committed although the call threw; stopping handover',
     );
-    return err({ stage: 'promote', promoted: true, message: describeError(cause) });
+    return err({ stage: 'promote', promoted: true, message: describeError(cause), candidateSessionId: stagedSessionId });
   }
 
   // Past this point the candidate is the agent's current session. Failures are reported with promoted: true.
   const failAfterPromotion = (stage: HandoverStage, message: string): Result<never, HandoverError> => {
-    logger.error({ agentId, sourceSessionId, candidateSessionId: stagedSessionId, stage, message }, 'handover failed after promotion');
-    return err({ stage, promoted: true, message });
+    logger.error({ agentId, sourceSessionId, candidateSessionId: stagedSessionId, stage }, 'handover failed after promotion');
+    return err({ stage, promoted: true, message, candidateSessionId: stagedSessionId });
   };
 
-  // A frozen container may not stop cleanly, so it is thawed before retire.
-  if (sourceFrozen) {
-    const thawed = await runtime.thaw(sourceRuntimeRef);
-    if (thawed.ok) {
-      sourceFrozen = false;
-    } else {
-      logger.error({ agentId, sourceSessionId, sourceRuntimeRef, message: thawed.error.message }, 'failed to thaw source after promotion');
-    }
-  }
-
+  // The source stays frozen through retire. Thawing it first would let writes land after the candidate
+  // became current, and those writes would be lost. A stopped container needs no thaw. If the stop
+  // fails, the source is left frozen and the container sweep thaws and stops it.
   let sourceRetired = false;
   let sourceStillRunning = false;
+  await gate('retire');
   const retireError = await attemptWithRetries(async () => {
     expectOk(await runtime.retire(sourceRuntimeRef, retiredName));
   });
   if (retireError === null) {
     sourceRetired = true;
   } else {
-    logger.error({ agentId, sourceSessionId, sourceRuntimeRef, message: retireError }, 'source retire failed after promotion');
+    logger.error({ agentId, sourceSessionId, sourceRuntimeRef }, 'source retire failed after promotion');
     const stopError = await attemptWithRetries(async () => {
       expectOk(await runtime.stop(sourceRuntimeRef));
     });
     if (stopError !== null) {
       sourceStillRunning = true;
-      logger.error({ agentId, sourceSessionId, sourceRuntimeRef, message: stopError }, 'source still running after stop retries; reconcile required');
+      logger.error({ agentId, sourceSessionId, sourceRuntimeRef }, 'source still running after stop retries; reconcile required');
     }
   }
 
@@ -318,7 +351,7 @@ export async function handoverAgentRuntime(
       const rollback = await runtime.rename(canonicalName, stagedRef);
       if (!rollback.ok) {
         logger.error(
-          { agentId, candidateSessionId: stagedSessionId, message: rollback.error.message },
+          { agentId, candidateSessionId: stagedSessionId, code: rollback.error.code },
           'rollback rename failed; row and container disagree',
         );
       }
@@ -331,6 +364,7 @@ export async function handoverAgentRuntime(
   const gateError = await attemptWithRetries(() => openRestoreGate(redis, stagedSessionId));
   if (gateError !== null) return failAfterPromotion('open_gate', gateError);
 
+  await gate('resume_source');
   const resumeError = await attemptWithRetries(resumeSource);
   if (resumeError !== null) return failAfterPromotion('resume_source', resumeError);
 

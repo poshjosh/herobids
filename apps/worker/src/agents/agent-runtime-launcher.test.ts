@@ -298,6 +298,18 @@ describe('AgentRuntimeLauncher — agent key redaction', () => {
   });
 });
 
+describe('AgentRuntimeLauncher — image selection', () => {
+  it('launches the configured agent image pin when the launch config names no image', async () => {
+    const port = new StubRuntimeAdapter();
+    const launchSpy = vi.spyOn(port, 'launch');
+    const launcher = new AgentRuntimeLauncher({ port, agentImage: 'registry.example/herobids-agent:1.2.3' });
+
+    await launcher.launch(BASE_LAUNCH);
+
+    expect(launchSpy.mock.calls[0]![0].image).toBe('registry.example/herobids-agent:1.2.3');
+  });
+});
+
 describe('AgentRuntimeLauncher — workspace quota env', () => {
   const profile = (workspaceDiskMb?: number) => ({
     memoryLimitMb: 512,
@@ -349,5 +361,29 @@ describe('AgentRuntimeLauncher — workspace quota env', () => {
   it('leaves the env empty on the legacy path so the adapter builds its own', async () => {
     const config = await launchWith({ profiles: {}, defaults: profile(80), withEnvConfig: false });
     expect(config.env).toEqual({});
+  });
+});
+
+describe('AgentRuntimeLauncher — update candidate config', () => {
+  it('carries the real agent config and tool policy into the candidate env and spec', () => {
+    const launcher = new AgentRuntimeLauncher({
+      port: new StubRuntimeAdapter(),
+      envConfig: { redisUrl: 'redis://localhost:6379', databaseUrl: 'postgres://localhost/test', agentRuntimeConfigJson: '{}' },
+    });
+    const toolPolicy = { allow: ['list_bots'] };
+
+    const candidate = launcher.buildCandidateConfig({
+      agentId: 'agent-1',
+      sessionId: 'cand-1',
+      updateShortId: 'upd1',
+      agentConfig: { model: 'model-x' },
+      toolPolicy,
+      agentApiKey: 'key-1',
+    } as any);
+
+    expect(JSON.parse(candidate.env['AGENT_CONFIG']!)).toMatchObject({ model: 'model-x' });
+    expect(JSON.parse(candidate.env['TOOL_POLICY']!)).toEqual(toolPolicy);
+    expect(candidate.agentConfig).toMatchObject({ model: 'model-x' });
+    expect(candidate.toolPolicy).toEqual(toolPolicy);
   });
 });

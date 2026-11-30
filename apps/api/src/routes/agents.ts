@@ -87,7 +87,7 @@ import { deriveTradingProfileFields } from '../agents/trading-profile-fields.js'
 import type { UnifiedAgentConfig } from '@herobids/domain';
 import { AgentStyleSchema, deriveStyleMaxHoldDurationMs, resolveTradingTickIntervalMs, userAgentConversationId } from '@herobids/domain';
 import { errorPayload } from '../error-payload.js';
-import { startAgent, pauseAgent, resumeAgent, stopAgent } from '../services/agent-lifecycle-service.js';
+import { startAgent, pauseAgent, resumeAgent, stopAgent, requestAgentUpdate, getAgentUpdateForUser, cancelAgentUpdate, findActiveUpdateId, type AgentLifecycleError, type AgentUpdateTarget } from '../services/agent-lifecycle-service.js';
 import { startCreatedChild } from '../agents/child-start.js';
 import { CONVERSATION_TURN_EVENT_WINDOW, deriveSubjectTurnState, TURN_EVENT_TYPES } from '../services/agent-conversation-turn.js';
 import { projectAgentToBlueprintPayload } from '../services/blueprint-projection.js';
@@ -653,6 +653,24 @@ export function compareImageDigests(current: ImageDigestSide, latest: ImageDiges
   return current.digest !== latest.digest;
 }
 
+function sendAgentUpdateError(reply: FastifyReply, error: AgentLifecycleError) {
+  switch (error.code) {
+    case 'agent.not_found':
+    case 'agent.update_not_found':
+      return reply.status(404).send({ error: 'not_found' });
+    case 'agent.update_in_progress':
+      return reply.status(409).send(errorPayload(error.code, error.message, { updateId: error.updateId }));
+    case 'agent.update_stopped_source_unsupported':
+    case 'agent.update_no_source':
+    case 'agent.update_no_target':
+    case 'agent.update_not_available':
+    case 'agent.update_not_cancellable':
+      return reply.status(409).send(errorPayload(error.code, error.message));
+    default:
+      return reply.status(500).send({ error: error.code, message: error.message });
+  }
+}
+
 export async function agentRoutes(
   app: FastifyInstance,
   db: Database,
@@ -671,6 +689,8 @@ export async function agentRoutes(
   // Agent-created agents (001-agent-creating-agents §3): rate, depth and the child-create ceiling.
   agentCreation: AgentCreationConfig = AgentCreationConfigSchema.parse({}),
   startupProgressGate: StartupProgressGate | null = null,
+  // Operator image pin for the update flow (Q5). Compared only against the current runtime of the same backend.
+  agentUpdateTarget: AgentUpdateTarget = { runtimeBackend: 'docker', latestImageRef: null },
 ): Promise<void> {
   const approvalRepo = new DecisionApprovalRepository(db);
   const tickDefaults = { nonTradingDefaultTickIntervalMs };
@@ -2541,6 +2561,18 @@ export async function agentRoutes(
       ));
     }
 
+    // An in-flight update holds the agent's runtime. Deleting under it would race the worker's candidate.
+    for (const member of members) {
+      const updateId = await findActiveUpdateId(db, member.id);
+      if (updateId) {
+        return reply.status(409).send(errorPayload(
+          'agent.update_in_progress',
+          'An update is in progress for an agent in this subtree',
+          { updateId },
+        ));
+      }
+    }
+
     // 1. Bots over the boundary, per agent, deepest first. Any failure returns 503 with the
     //    step reached and removes no platform rows. A retry re-lists bots and resumes.
     const memberIds = members.map((member) => member.id);
@@ -2865,6 +2897,9 @@ export async function agentRoutes(
       if (result.error.code === 'agent.invalid_status') {
         return reply.status(409).send(errorPayload('not_paused', 'Agent is not paused', { status: result.error.currentStatus }));
       }
+      if (result.error.code === 'agent.update_in_progress') {
+        return reply.status(409).send(errorPayload('agent.update_in_progress', result.error.message, { updateId: result.error.updateId }));
+      }
       return reply.status(500).send({ error: result.error.code, message: result.error.message });
     }
 
@@ -2882,6 +2917,9 @@ export async function agentRoutes(
       }
       if (result.error.code === 'agent.invalid_status') {
         return reply.status(409).send(errorPayload('not_stopped', 'Agent is not stopped', { status: result.error.currentStatus }));
+      }
+      if (result.error.code === 'agent.update_in_progress') {
+        return reply.status(409).send(errorPayload('agent.update_in_progress', result.error.message, { updateId: result.error.updateId }));
       }
       if (result.error.code === 'agent.model_selection_incomplete') {
         return reply.status(422).send(errorPayload(
@@ -3093,6 +3131,9 @@ export async function agentRoutes(
       if (result.error.code === 'agent.not_found') {
         return reply.status(404).send({ error: 'not_found' });
       }
+      if (result.error.code === 'agent.update_in_progress') {
+        return reply.status(409).send(errorPayload('agent.update_in_progress', result.error.message, { updateId: result.error.updateId }));
+      }
       return reply.status(500).send({ error: result.error.code, message: result.error.message });
     }
 
@@ -3169,19 +3210,52 @@ export async function agentRoutes(
 
     const currentImageRef = session?.imageRef ?? null;
     const currentImageDigest = session?.imageDigest ?? null;
-    const latestImageRef = null;
-    const latestImageDigest = null;
+    const latestImageRef = agentUpdateTarget.latestImageRef;
+    // A pinned ref may carry its digest as `@sha256:...`; an unpinned tag has none to compare.
+    const latestImageDigest = latestImageRef?.split('@')[1] ?? null;
+    const backend = agentUpdateTarget.runtimeBackend === 'docker' || agentUpdateTarget.runtimeBackend === 'nomad'
+      ? agentUpdateTarget.runtimeBackend
+      : null;
+    // Both sides come from this API's own backend, so the comparison never crosses backends.
+    const digestComparison = compareImageDigests(
+      { digest: currentImageDigest, backend },
+      { digest: latestImageDigest, backend },
+    );
+    const updateAvailable = digestComparison ?? (
+      currentImageRef && latestImageRef ? currentImageRef !== latestImageRef : null
+    );
     return reply.send({
       currentImageRef,
       currentImageDigest,
       latestImageRef,
       latestImageDigest,
-      // Backend is not stored on sessions in Phase 1, so no comparison is made here (always null).
-      updateAvailable: compareImageDigests(
-        { digest: currentImageDigest, backend: null },
-        { digest: latestImageDigest, backend: null },
-      ),
+      updateAvailable,
     });
+  });
+
+  // Start an in-place update. Idempotent: a request while an update is in flight returns that update.
+  app.post<{ Params: { id: string } }>('/agents/:id/update', { preHandler: requireUserCaller }, async (request, reply) => {
+    const { id } = request.params;
+    const result = await requestAgentUpdate(db, id, request.userId, agentUpdateTarget);
+    if (!result.ok) return sendAgentUpdateError(reply, result.error);
+    return reply.status(result.data.created ? 201 : 200).send({
+      update: result.data.update,
+      ...(result.data.warning ? { warning: result.data.warning } : {}),
+    });
+  });
+
+  app.get<{ Params: { id: string; updateId: string } }>('/agents/:id/update/:updateId', { preHandler: requireUserCaller }, async (request, reply) => {
+    const { id, updateId } = request.params;
+    const result = await getAgentUpdateForUser(db, id, request.userId, updateId);
+    if (!result.ok) return sendAgentUpdateError(reply, result.error);
+    return reply.send({ update: result.data.update });
+  });
+
+  app.post<{ Params: { id: string; updateId: string } }>('/agents/:id/update/:updateId/cancel', { preHandler: requireUserCaller }, async (request, reply) => {
+    const { id, updateId } = request.params;
+    const result = await cancelAgentUpdate(db, id, request.userId, updateId);
+    if (!result.ok) return sendAgentUpdateError(reply, result.error);
+    return reply.send({ update: result.data.update });
   });
 
   // The agent's own child allowance. An agent key may read only its own agent (requireSelfAgentOrUser);

@@ -31,6 +31,7 @@ export { skillUsageEvents } from './skill-usage-events.js';
 export { skillEntitlements } from './skill-entitlements.js';
 // agentInstanceLinks REMOVED — replaced by bots.creatorType/creatorId
 export { agentRuntimeSessions } from './agent-runtime-sessions.js';
+export { agentUpdates } from './agent-updates.js';
 export { agentMessages } from './agent-messages.js';
 export { agentArtifacts } from './agent-artifacts.js';
 export { conversations } from './conversations.js';

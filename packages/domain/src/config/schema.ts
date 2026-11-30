@@ -752,6 +752,13 @@ export const AgentApprovalsConfigSchema = z.object({
   resolveRateLimitPerMinute: z.number().int().min(1).default(20),
 }).default({});
 
+export const AgentUpdateConfigSchema = z.object({
+  /** Max wait for a source runtime to acknowledge quiescence before aborting the update (ms). */
+  quiesceTimeoutMs: z.number().int().min(1_000).default(60_000),
+  /** How long a retired pre-update runtime is kept stopped for rollback before removal (ms). */
+  rollbackWindowMs: z.number().int().min(60_000).default(86_400_000),
+}).default({});
+
 /** Operator limits for agent-created agents (001-agent-creating-agents §3). */
 export const AgentCreationConfigSchema = z.object({
   /** Token bucket capacity and refill per minute for create_child_agent attempts, per user across the whole tree. */
@@ -2032,6 +2039,7 @@ export const AppConfigSchema = z.object({
   }),
   agentDecisionHandler: AgentDecisionHandlerConfigSchema,
   agentApprovals: AgentApprovalsConfigSchema,
+  agentUpdate: AgentUpdateConfigSchema,
   agentCreation: AgentCreationConfigSchema,
   agentCostEstimates: AgentCostEstimatesSchema,
   evaluation: EvaluationConfigSchema.default({}),

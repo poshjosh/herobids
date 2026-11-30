@@ -7,7 +7,7 @@ import type {
   RuntimeTerminationHandler,
   RuntimeError,
 } from '@herobids/domain';
-import { ok, err } from '@herobids/domain';
+import { ok, err, type Result } from '@herobids/domain';
 import { RUNTIME_ERROR_CODES, notImplementedRuntimeError } from '@herobids/domain';
 
 /**
@@ -86,35 +86,35 @@ export class StubRuntimeAdapter implements RuntimePort {
     };
   }
 
-  async startCandidate(): Promise<{ ok: false; error: RuntimeError }> {
+  async startCandidate(): Promise<Result<never, RuntimeError>> {
     return err(notImplementedRuntimeError('startCandidate'));
   }
 
-  async transferWorkspace(): Promise<{ ok: false; error: RuntimeError }> {
+  async transferWorkspace(): Promise<Result<never, RuntimeError>> {
     return err(notImplementedRuntimeError('transferWorkspace'));
   }
 
-  async computeWorkspaceManifest(): Promise<{ ok: false; error: RuntimeError }> {
+  async computeWorkspaceManifest(): Promise<Result<never, RuntimeError>> {
     return err(notImplementedRuntimeError('computeWorkspaceManifest'));
   }
 
-  async retire(): Promise<{ ok: false; error: RuntimeError }> {
+  async retire(): Promise<Result<never, RuntimeError>> {
     return err(notImplementedRuntimeError('retire'));
   }
 
-  async freeze(): Promise<{ ok: false; error: RuntimeError }> {
+  async freeze(): Promise<Result<never, RuntimeError>> {
     return err(notImplementedRuntimeError('freeze'));
   }
 
-  async thaw(): Promise<{ ok: false; error: RuntimeError }> {
+  async thaw(): Promise<Result<never, RuntimeError>> {
     return err(notImplementedRuntimeError('thaw'));
   }
 
-  async rename(): Promise<{ ok: false; error: RuntimeError }> {
+  async rename(): Promise<Result<never, RuntimeError>> {
     return err(notImplementedRuntimeError('rename'));
   }
 
-  async discardCandidate(): Promise<{ ok: false; error: RuntimeError }> {
+  async discardCandidate(): Promise<Result<never, RuntimeError>> {
     return err(notImplementedRuntimeError('discardCandidate'));
   }
 }

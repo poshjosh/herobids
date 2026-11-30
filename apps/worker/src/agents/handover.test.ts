@@ -96,7 +96,7 @@ describe('handoverAgentRuntime', () => {
     log = [];
   });
 
-  it('pauses the source, runs start, transfer, verify, promote, retire, rename and opens the gate in that order on success', async () => {
+  it('pauses and freezes the source before creating and starting the candidate, then runs transfer, verify, promote, retire, rename and opens the gate in that order on success', async () => {
     const { deps, runtime, repository, redis } = makeDeps(log);
 
     const result = await handoverAgentRuntime(deps, INPUT);
@@ -106,21 +106,22 @@ describe('handoverAgentRuntime', () => {
       data: { candidateSessionId: CANDIDATE_SESSION, runtimeRef: CANONICAL, imageDigest: DIGEST, sourceRetired: true, sourceStillRunning: false },
     });
     expect(log).toEqual([
-      'create-session',
-      'start',
       'pause-source',
       'freeze',
+      'create-session',
+      'start',
       'manifest:source',
       'transfer',
       'manifest:candidate',
       'promote',
-      'thaw',
       'retire',
       'rename',
       'update-runtime-ref',
       'open-gate',
       'resume-source',
     ]);
+    // The source stays frozen through retire and is never thawed after promotion (a stopped container needs no thaw).
+    expect(runtime.thaw).not.toHaveBeenCalled();
     expect(repository.promoteStandbySession).toHaveBeenCalledWith({
       agentId: INPUT.agentId,
       fromSessionId: INPUT.sourceSessionId,
@@ -157,7 +158,10 @@ describe('handoverAgentRuntime', () => {
     expect(runtime.transferWorkspace).not.toHaveBeenCalled();
     expect(repository.promoteStandbySession).not.toHaveBeenCalled();
     expect(repository.resumeAfterUpdate).not.toHaveBeenCalled();
-    expect(runtime.discardCandidate).toHaveBeenCalledWith(CANDIDATE_REF);
+    // Pausing now happens before the candidate exists, so there is nothing to create or discard.
+    expect(repository.createSession).not.toHaveBeenCalled();
+    expect(runtime.startCandidate).not.toHaveBeenCalled();
+    expect(runtime.discardCandidate).not.toHaveBeenCalled();
     expect(redis.set).not.toHaveBeenCalled();
   });
 
@@ -178,8 +182,9 @@ describe('handoverAgentRuntime', () => {
 
     const result = await handoverAgentRuntime(deps, INPUT);
 
-    expect(result).toEqual({ ok: false, error: { stage: 'freeze_source', promoted: false, message: 'pause refused' } });
-    expect(runtime.thaw).not.toHaveBeenCalled();
+    expect(result).toEqual({ ok: false, error: { stage: 'freeze_source', promoted: false, message: 'pause refused', code: 'runtime.freeze_failed' } });
+    // A failed freeze can leave the container partly paused, so abort makes a best-effort thaw.
+    expect(runtime.thaw).toHaveBeenCalledWith(INPUT.sourceRuntimeRef);
     expect(runtime.computeWorkspaceManifest).not.toHaveBeenCalled();
     expect(repository.resumeAfterUpdate).toHaveBeenCalledWith(INPUT.agentId);
   });
@@ -258,7 +263,10 @@ describe('handoverAgentRuntime', () => {
 
       const result = await handoverAgentRuntime(deps, INPUT);
 
-      expect(result).toEqual({ ok: false, error: { stage: 'promote', promoted: true, message: 'connection reset after commit' } });
+      expect(result).toEqual({
+        ok: false,
+        error: { stage: 'promote', promoted: true, message: 'connection reset after commit', candidateSessionId: CANDIDATE_SESSION },
+      });
       expect(runtime.discardCandidate).not.toHaveBeenCalled();
       expect(repository.resumeAfterUpdate).not.toHaveBeenCalled();
       expect(repository.updateSession).not.toHaveBeenCalledWith(CANDIDATE_SESSION, expect.objectContaining({ status: 'crashed' }));
@@ -319,7 +327,7 @@ describe('handoverAgentRuntime', () => {
 
     const result = await handoverAgentRuntime(deps, INPUT);
 
-    expect(result).toEqual({ ok: false, error: { stage: 'rename', promoted: true, message: 'daemon down' } });
+    expect(result).toEqual({ ok: false, error: { stage: 'rename', promoted: true, message: 'daemon down', candidateSessionId: 'sess-new' } });
     expect(runtime.rename).toHaveBeenCalledTimes(3);
     expect(runtime.discardCandidate).not.toHaveBeenCalled();
     expect(repository.updateSession).not.toHaveBeenCalledWith(CANDIDATE_SESSION, { runtimeRef: CANONICAL });
@@ -352,6 +360,8 @@ describe('handoverAgentRuntime', () => {
 
     expect(runtime.stop).toHaveBeenCalledTimes(3);
     expect(result).toMatchObject({ ok: true, data: { sourceRetired: false, sourceStillRunning: true } });
+    // The source could not be stopped, so it stays frozen for the container sweep. Thawing it here would let it write.
+    expect(runtime.thaw).not.toHaveBeenCalled();
   });
 
   it('rolls the container back to the staged name when the row update keeps failing after the rename', async () => {
@@ -362,7 +372,7 @@ describe('handoverAgentRuntime', () => {
 
     const result = await handoverAgentRuntime(deps, INPUT);
 
-    expect(result).toEqual({ ok: false, error: { stage: 'rename', promoted: true, message: 'row write failed' } });
+    expect(result).toEqual({ ok: false, error: { stage: 'rename', promoted: true, message: 'row write failed', candidateSessionId: 'sess-new' } });
     expect(runtime.rename).toHaveBeenNthCalledWith(1, CANDIDATE_REF, CANONICAL);
     expect(runtime.rename).toHaveBeenLastCalledWith(CANONICAL, CANDIDATE_REF);
     expect(repository.updateSession).toHaveBeenCalledTimes(3);

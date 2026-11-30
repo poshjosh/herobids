@@ -2,6 +2,7 @@ import type {
   MessageEnvelope,
   HeartbeatPayload,
   PauseRequestPayload,
+  RuntimeCandidateLaunchConfig,
   StopRequestPayload,
   RuntimeBudgetPolicy,
   PlansConfig,
@@ -99,6 +100,151 @@ export interface AgentSessionManagerConfig {
   operatorModelDefaults?: OperatorModelDefaults;
   /** Operator agentRuntime.nonTradingDefaults.tickIntervalMs — tick for non-trading agents with no explicit interval. */
   nonTradingDefaultTickIntervalMs?: number;
+}
+
+type AgentRecord = NonNullable<Awaited<ReturnType<AgentRepository['getAgent']>>>;
+type UserModelDefaults = Awaited<ReturnType<AgentRepository['getUserAiModelConfig']>>;
+type CapabilityDescriptor = Awaited<ReturnType<AgentRepository['getRuntimeCapabilityDescriptor']>>;
+type PlanUsage = NonNullable<PlansConfig['plans'][string]['usage']>;
+
+/** Reads needed to build launch inputs; shared by the start loop and the update candidate builder. */
+export interface AgentLaunchContext {
+  resolvedPlanId: string;
+  planUsage: PlanUsage | undefined;
+  capabilityDescriptor: CapabilityDescriptor;
+  userModelDefaults: UserModelDefaults;
+}
+
+export type AgentLaunchConfigInput = Pick<
+  AgentSessionManagerConfig,
+  'budgets' | 'usageBillingConfig' | 'providersYaml' | 'generatedWalletProviders' | 'operatorModelDefaults' | 'nonTradingDefaultTickIntervalMs'
+>;
+
+export interface AgentLaunchInputs {
+  agentConfig: Record<string, unknown>;
+  toolPolicy: Record<string, unknown>;
+  runtimeDescriptor: ReturnType<typeof buildRuntimeDescriptor>;
+  hasTradingCapability: boolean;
+  tick: ReturnType<typeof resolveEffectiveTickIntervalMs>;
+}
+
+export type AgentLaunchInputsResult =
+  | { ok: true; data: AgentLaunchInputs }
+  | { ok: false; code: string; message: string; details: Record<string, unknown> };
+
+/**
+ * Pure: derives the container launch inputs for an agent from already-read context.
+ * Side-effecting gates (billing, refusal persistence) stay with the caller.
+ */
+export function buildAgentLaunchInputs(
+  agent: AgentRecord,
+  context: AgentLaunchContext,
+  config: AgentLaunchConfigInput,
+): AgentLaunchInputsResult {
+  const { resolvedPlanId, planUsage, capabilityDescriptor, userModelDefaults } = context;
+  const runtimeDescriptor = buildRuntimeDescriptor({
+    agentId: agent.id,
+    name: agent.name,
+    skillPresetId: readSkillPresetId(agent.unifiedConfig),
+    goal: agent.prompt,
+    toolPolicy: (agent.toolPolicy as Record<string, unknown> | null) ?? {},
+    maxBots: agent.maxBots,
+    budgets: config.budgets,
+    capabilityDescriptor,
+  });
+  const toolPolicy = (agent.toolPolicy as Record<string, unknown> | null) ?? {};
+  const modelPolicy = (agent.modelPolicy as Record<string, unknown> | null | undefined) ?? null;
+  const provider = typeof modelPolicy?.['provider'] === 'string' ? modelPolicy['provider'] : undefined;
+  const lightModel = typeof modelPolicy?.['lightModel'] === 'string' ? modelPolicy['lightModel'] : undefined;
+  const heavyModel = typeof modelPolicy?.['heavyModel'] === 'string' ? modelPolicy['heavyModel'] : undefined;
+
+  // Validate model selection before launch — fail loudly rather than letting the container crash silently.
+  const effectiveSelection = resolveEffectiveLlmSelection({
+    agentConfig: { provider, lightModel, heavyModel, userModelDefaults: userModelDefaults ?? null, operatorModelDefaults: config.operatorModelDefaults ?? null },
+  });
+  if (!effectiveSelection.provider || !effectiveSelection.lightModel || !effectiveSelection.heavyModel) {
+    return {
+      ok: false,
+      code: 'config.model_selection_incomplete',
+      message: 'Agent cannot start — provider, lightModel, and heavyModel must be set in agent config or user AI settings',
+      details: { ...effectiveSelection },
+    };
+  }
+
+  // Explicit stored tick wins; non-trading unset gets the operator default;
+  // trading unset stays omitted so cost-profile/style cadence applies.
+  const hasTradingCapability = deriveHasTradingCapability(runtimeDescriptor.resolvedSkills);
+  const tick = resolveEffectiveTickIntervalMs({
+    storedTickIntervalMs: agent.tickIntervalMs ?? null,
+    hasTradingCapability,
+    nonTradingDefaultTickIntervalMs: config.nonTradingDefaultTickIntervalMs ?? NON_TRADING_DEFAULT_TICK_INTERVAL_MS,
+  });
+
+  const agentConfig: Record<string, unknown> = {
+    name: agent.name,
+    userId: agent.userId,
+    usageBillingPlanId: resolvedPlanId,
+    usageBillingIncludedCreditMicrousd: (planUsage?.includedCreditCents ?? 0) * 10_000,
+    usageBillingSoftCapMicrousd: planUsage?.softCapCents != null ? planUsage.softCapCents * 10_000 : null,
+    usageBillingHardCapMicrousd: planUsage?.hardCapCents != null ? planUsage.hardCapCents * 10_000 : null,
+    ...(config.usageBillingConfig?.defaultRateCardItems
+      ? { usageBillingRateCardItems: config.usageBillingConfig.defaultRateCardItems }
+      : {}),
+    ...(config.usageBillingConfig?.fallbackCacheReadPct !== undefined
+      ? { usageBillingFallbackCacheReadPct: config.usageBillingConfig.fallbackCacheReadPct }
+      : {}),
+    ...(config.usageBillingConfig?.failedRequestOutputPct !== undefined
+      ? { usageBillingFailedRequestOutputPct: config.usageBillingConfig.failedRequestOutputPct }
+      : {}),
+    ...(config.providersYaml
+      ? { providersYaml: config.providersYaml }
+      : {}),
+    generatedWalletProviders: config.generatedWalletProviders ?? [],
+    ...(provider ? { provider } : {}),
+    ...(lightModel ? { lightModel } : {}),
+    ...(heavyModel ? { heavyModel } : {}),
+    ...(userModelDefaults ? { userModelDefaults } : {}),
+    ...(config.operatorModelDefaults ? { operatorModelDefaults: config.operatorModelDefaults } : {}),
+    ...(typeof modelPolicy?.['costPreset'] === 'string'
+      ? { costPreset: modelPolicy['costPreset'] }
+      : {}),
+    ...(typeof modelPolicy?.['dailySpendBudgetUsd'] === 'number'
+      ? { dailySpendBudgetUsd: modelPolicy['dailySpendBudgetUsd'] }
+      : {}),
+    ...(Array.isArray(modelPolicy?.['dexWatchlistSymbols'])
+      ? {
+        dexWatchlistSymbols: (modelPolicy['dexWatchlistSymbols'] as unknown[])
+          .filter((value): value is string => typeof value === 'string')
+      }
+      : {}),
+    prompt: agent.prompt,
+    ...(agent.maxBots != null && { maxBots: agent.maxBots }),
+    ...(tick.tickIntervalMs !== null && { tickIntervalMs: tick.tickIntervalMs }),
+    runtimeDescriptor,
+    // 004: Explicit capability / hybrid mode from UnifiedAgentConfig
+    capabilityMode: agent.unifiedConfig?.capabilityMode ?? 'intelligence',
+    hybridMode: agent.unifiedConfig?.hybridMode
+      ?? (agent.unifiedConfig?.capabilityMode === 'hybrid' ? 'mixed' : undefined),
+    permissionLevel: agent.permissionLevel ?? 'standard',
+    openPositionEscalationToJudgePolicy: agent.openPositionEscalationToJudgePolicy,
+    // Per-agent runtime policy — resolved from style + overrides, sent as env var to container
+    resolvedRuntimePolicy: resolveAgentRuntimePolicy(
+      agent.style ?? null,
+      agent.runtimePolicyOverrides ?? null,
+      {
+        // D6: style-default active hours apply only to trading agents.
+        hasTradingCapability,
+        onOutputBudgetRaised: (adjustment) => {
+          logger.warn(
+            { agentId: agent.id, ...adjustment },
+            'Raised output-token limit so it leaves the output reserve after thinking',
+          );
+        },
+      },
+    ),
+  };
+
+  return { ok: true, data: { agentConfig, toolPolicy, runtimeDescriptor, hasTradingCapability, tick } };
 }
 
 /**
@@ -294,6 +440,53 @@ export class AgentSessionManager {
   }
 
   /** Launch any starting sessions that have not yet been connected. */
+  /** Reads the plan, capability and model defaults that launch inputs depend on. */
+  private async readLaunchContext(agent: AgentRecord): Promise<AgentLaunchContext> {
+    const userPlanId = this.config.usageBillingRepo
+      ? await this.config.usageBillingRepo.getUserPlanId(agent.userId)
+      : null;
+    const resolvedPlanId = userPlanId ?? this.config.plansConfig?.defaultPlanId ?? 'free';
+    const planUsage = this.config.plansConfig?.plans[resolvedPlanId]?.usage;
+    const capabilityDescriptor = await this.agentRepo.getRuntimeCapabilityDescriptor(agent.id);
+    const userModelDefaults = await this.agentRepo.getUserAiModelConfig(agent.userId);
+    return { resolvedPlanId, planUsage, capabilityDescriptor, userModelDefaults };
+  }
+
+  /**
+   * Builds the launch config for an update candidate session. Skips the billing gate because the
+   * agent is already running, and persists the candidate's API key hash as the launch path does.
+   */
+  async buildUpdateCandidateConfig(
+    candidateSessionId: string,
+    updateShortId: string,
+    image?: string,
+  ): Promise<RuntimeCandidateLaunchConfig> {
+    const session = await this.agentRepo.getSession(candidateSessionId);
+    if (!session) {
+      throw new Error(`Update candidate session ${candidateSessionId} not found`);
+    }
+    const agent = await this.agentRepo.getAgent(session.agentId);
+    if (!agent) {
+      throw new Error(`Agent ${session.agentId} not found for update candidate`);
+    }
+    const launch = buildAgentLaunchInputs(agent, await this.readLaunchContext(agent), this.config);
+    if (!launch.ok) {
+      throw new Error(`${launch.code}: ${launch.message}`);
+    }
+    const { rawKey: agentApiKey, keyHash: apiKeyHash } = generateAgentApiKey();
+    await this.agentRepo.updateSession(candidateSessionId, { apiKeyHash });
+    return this.runtimeLauncher.buildCandidateConfig({
+      agentId: session.agentId,
+      sessionId: candidateSessionId,
+      updateShortId,
+      image,
+      agentConfig: launch.data.agentConfig,
+      runtimeDescriptor: launch.data.runtimeDescriptor,
+      toolPolicy: launch.data.toolPolicy,
+      agentApiKey,
+    });
+  }
+
   async reconcileStartingSessions(): Promise<void> {
     if (this.stopping) return;
     const sessions = await this.agentRepo.getLaunchableStartingSessions();
@@ -342,28 +535,8 @@ export class AgentSessionManager {
           logger.error({ sessionId: session.id, agentId: session.agentId }, 'Agent not found during session launch — skipping');
           continue;
         }
-        const userPlanIdForEnforcement = this.config.usageBillingRepo
-          ? await this.config.usageBillingRepo.getUserPlanId(agent.userId)
-          : null;
-        const resolvedPlanIdForEnforcement = userPlanIdForEnforcement ?? this.config.plansConfig?.defaultPlanId ?? 'free';
-        const planUsageForEnforcement = this.config.plansConfig?.plans[resolvedPlanIdForEnforcement]?.usage;
-
-        const capabilityDescriptor = await this.agentRepo.getRuntimeCapabilityDescriptor(agent.id);
-        const runtimeDescriptor = buildRuntimeDescriptor({
-          agentId: agent.id,
-          name: agent.name,
-          skillPresetId: readSkillPresetId(agent.unifiedConfig),
-          goal: agent.prompt,
-          toolPolicy: (agent.toolPolicy as Record<string, unknown> | null) ?? {},
-          maxBots: agent.maxBots,
-          budgets: this.config.budgets,
-          capabilityDescriptor,
-        });
-        const modelPolicy = (agent.modelPolicy as Record<string, unknown> | null | undefined) ?? null;
-        const userModelDefaults = await this.agentRepo.getUserAiModelConfig(agent.userId);
-        const userPlanId = userPlanIdForEnforcement;
-        const resolvedPlanId = userPlanId ?? this.config.plansConfig?.defaultPlanId ?? 'free';
-        const planUsage = this.config.plansConfig?.plans[resolvedPlanId]?.usage;
+        const launchContext = await this.readLaunchContext(agent);
+        const { resolvedPlanId, planUsage } = launchContext;
 
         // Reconcile billing account and period FIRST — the period reconciliation
         // may increase included credit and recompute spend state (e.g. after a
@@ -414,7 +587,7 @@ export class AgentSessionManager {
             canSpendResult = { canSpend: true, availableMicrousd: 0, hardCapMicrousd: null, status: 'active', reason: 'ok' };
           }
           if (!canSpendResult.canSpend) {
-            const topUpsEnabled = Boolean(this.config.usageBillingConfig?.creditTopUpsEnabled) && (planUsageForEnforcement?.topUpPackIds?.length ?? 0) > 0;
+            const topUpsEnabled = Boolean(this.config.usageBillingConfig?.creditTopUpsEnabled) && (planUsage?.topUpPackIds?.length ?? 0) > 0;
             const code = canSpendResult.reason === 'suspended'
               ? 'billing.account_suspended'
               : canSpendResult.reason === 'no_available_credit'
@@ -468,46 +641,29 @@ export class AgentSessionManager {
           }
         }
 
-        const provider = typeof modelPolicy?.['provider'] === 'string' ? modelPolicy['provider'] : undefined;
-        const lightModel = typeof modelPolicy?.['lightModel'] === 'string' ? modelPolicy['lightModel'] : undefined;
-        const heavyModel = typeof modelPolicy?.['heavyModel'] === 'string' ? modelPolicy['heavyModel'] : undefined;
-
-        // Validate model selection before launch — fail loudly rather than letting the container crash silently.
-        const effectiveSelection = resolveEffectiveLlmSelection({
-          agentConfig: { provider, lightModel, heavyModel, userModelDefaults: userModelDefaults ?? null, operatorModelDefaults: this.config.operatorModelDefaults ?? null },
-        });
-        if (!effectiveSelection.provider || !effectiveSelection.lightModel || !effectiveSelection.heavyModel) {
-          const code = 'config.model_selection_incomplete';
-          const message = 'Agent cannot start — provider, lightModel, and heavyModel must be set in agent config or user AI settings';
+        const launch = buildAgentLaunchInputs(agent, launchContext, this.config);
+        if (!launch.ok) {
           logger.warn(
-            { agentId: agent.id, userId: agent.userId, ...effectiveSelection },
-            message,
+            { agentId: agent.id, userId: agent.userId, ...launch.details },
+            launch.message,
           );
           await this.agentRepo.updateAgent(agent.id, { status: 'stopped' });
           await this.agentRepo.markSessionStopped(session.id, new Date());
           await this.eventPublisher.emitGuardrailTriggered(agent.id, {
             scope: 'agent_guardrail',
-            code,
-            message,
+            code: launch.code,
+            message: launch.message,
             details: { sessionId: session.id },
           });
           await this.eventPublisher.emitInstanceStatus(agent.id, {
             status: 'stopped',
-            reason: code,
+            reason: launch.code,
             updatedAt: new Date().toISOString(),
           });
           continue;
         }
-
-        // Explicit stored tick wins; non-trading unset gets the operator default;
-        // trading unset stays omitted so cost-profile/style cadence applies.
-        const hasTradingCapability = deriveHasTradingCapability(runtimeDescriptor.resolvedSkills);
-        const { tickIntervalMs: effectiveTickIntervalMs, source: tickSource } = resolveEffectiveTickIntervalMs({
-          storedTickIntervalMs: agent.tickIntervalMs ?? null,
-          hasTradingCapability,
-          nonTradingDefaultTickIntervalMs:
-            this.config.nonTradingDefaultTickIntervalMs ?? NON_TRADING_DEFAULT_TICK_INTERVAL_MS,
-        });
+        const { agentConfig, toolPolicy, runtimeDescriptor, hasTradingCapability, tick } = launch.data;
+        const { tickIntervalMs: effectiveTickIntervalMs, source: tickSource } = tick;
         logger.info(
           { agentId: agent.id, hasTradingCapability, tickSource, resolvedTickIntervalMs: effectiveTickIntervalMs },
           'Resolved agent tick interval at launch',
@@ -534,69 +690,6 @@ export class AgentSessionManager {
           }
         }
 
-        const agentConfig: Record<string, unknown> = {
-          name: agent.name,
-          userId: agent.userId,
-          usageBillingPlanId: resolvedPlanId,
-          usageBillingIncludedCreditMicrousd: (planUsage?.includedCreditCents ?? 0) * 10_000,
-          usageBillingSoftCapMicrousd: planUsage?.softCapCents != null ? planUsage.softCapCents * 10_000 : null,
-          usageBillingHardCapMicrousd: planUsage?.hardCapCents != null ? planUsage.hardCapCents * 10_000 : null,
-          ...(this.config.usageBillingConfig?.defaultRateCardItems
-            ? { usageBillingRateCardItems: this.config.usageBillingConfig.defaultRateCardItems }
-            : {}),
-          ...(this.config.usageBillingConfig?.fallbackCacheReadPct !== undefined
-            ? { usageBillingFallbackCacheReadPct: this.config.usageBillingConfig.fallbackCacheReadPct }
-            : {}),
-          ...(this.config.usageBillingConfig?.failedRequestOutputPct !== undefined
-            ? { usageBillingFailedRequestOutputPct: this.config.usageBillingConfig.failedRequestOutputPct }
-            : {}),
-          ...(this.config.providersYaml
-            ? { providersYaml: this.config.providersYaml }
-            : {}),
-          generatedWalletProviders: this.config.generatedWalletProviders ?? [],
-          ...(provider ? { provider } : {}),
-          ...(lightModel ? { lightModel } : {}),
-          ...(heavyModel ? { heavyModel } : {}),
-          ...(userModelDefaults ? { userModelDefaults } : {}),
-          ...(this.config.operatorModelDefaults ? { operatorModelDefaults: this.config.operatorModelDefaults } : {}),
-          ...(typeof modelPolicy?.['costPreset'] === 'string'
-            ? { costPreset: modelPolicy['costPreset'] }
-            : {}),
-          ...(typeof modelPolicy?.['dailySpendBudgetUsd'] === 'number'
-            ? { dailySpendBudgetUsd: modelPolicy['dailySpendBudgetUsd'] }
-            : {}),
-          ...(Array.isArray(modelPolicy?.['dexWatchlistSymbols'])
-            ? {
-              dexWatchlistSymbols: (modelPolicy['dexWatchlistSymbols'] as unknown[])
-                .filter((value): value is string => typeof value === 'string')
-            }
-            : {}),
-          prompt: agent.prompt,
-          ...(agent.maxBots != null && { maxBots: agent.maxBots }),
-          ...(effectiveTickIntervalMs !== null && { tickIntervalMs: effectiveTickIntervalMs }),
-          runtimeDescriptor,
-          // 004: Explicit capability / hybrid mode from UnifiedAgentConfig
-          capabilityMode: agent.unifiedConfig?.capabilityMode ?? 'intelligence',
-          hybridMode: agent.unifiedConfig?.hybridMode
-            ?? (agent.unifiedConfig?.capabilityMode === 'hybrid' ? 'mixed' : undefined),
-          permissionLevel: agent.permissionLevel ?? 'standard',
-          openPositionEscalationToJudgePolicy: agent.openPositionEscalationToJudgePolicy,
-          // Per-agent runtime policy — resolved from style + overrides, sent as env var to container
-          resolvedRuntimePolicy: resolveAgentRuntimePolicy(
-            agent.style ?? null,
-            agent.runtimePolicyOverrides ?? null,
-            {
-              // D6: style-default active hours apply only to trading agents.
-              hasTradingCapability,
-              onOutputBudgetRaised: (adjustment) => {
-                logger.warn(
-                  { agentId: session.agentId, ...adjustment },
-                  'Raised output-token limit so it leaves the output reserve after thinking',
-                );
-              },
-            },
-          ),
-        };
         const { rawKey: agentApiKey, keyHash: apiKeyHash } = generateAgentApiKey();
         await this.agentRepo.updateSession(session.id, { apiKeyHash });
         const runtimeHandle = await this.runtimeLauncher.launch({
@@ -604,7 +697,7 @@ export class AgentSessionManager {
           sessionId: session.id,
           agentConfig,
           runtimeDescriptor,
-          toolPolicy: (agent.toolPolicy as Record<string, unknown> | null) ?? {},
+          toolPolicy,
           agentApiKey,
         });
         // The container is already running: a metadata write failure must not abort launch,
