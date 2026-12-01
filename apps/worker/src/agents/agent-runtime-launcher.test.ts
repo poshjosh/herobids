@@ -447,6 +447,20 @@ describe('AgentRuntimeLauncher — stopByAgentId (agent deletion cleanup)', () =
 
     await expect(launcher.stopByAgentId('agent-1')).resolves.toBeUndefined();
   });
+  it('logs a failed removal at error level, with the agent ID and the failed runtime IDs', async () => {
+    loggerError.mockClear();
+    const port = new StubRuntimeAdapter();
+    vi.spyOn(port, 'removeAgentRuntimes').mockResolvedValue({
+      ok: false,
+      error: { code: RUNTIME_ERROR_CODES.STOP_FAILED, message: 'one job failed', context: { failedRuntimeIds: ['x'] } },
+    });
+    const launcher = new AgentRuntimeLauncher({ port });
+    await launcher.stopByAgentId('agent-1');
+    expect(loggerError).toHaveBeenCalledWith(
+      expect.objectContaining({ agentId: 'agent-1', error: expect.objectContaining({ context: { failedRuntimeIds: ['x'] } }) }),
+      expect.any(String),
+    );
+  });
 });
 
 const BASE_LAUNCH_CONFIG = {

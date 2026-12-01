@@ -818,6 +818,12 @@ export class AgentRepository {
       .where(inArray(agentRuntimeSessions.status, statuses));
   }
 
+  /** Sessions that record this scheduler ref (a Nomad job ID or container name), whatever their status. */
+  async getSessionsByRuntimeRef(runtimeRef: string) {
+    return this.db.select().from(agentRuntimeSessions)
+      .where(eq(agentRuntimeSessions.runtimeRef, runtimeRef));
+  }
+
   /** Atomically claim a 'starting' session for launch by transitioning it to 'launching'.
    * Returns true if the claim succeeded (this worker owns the launch); false if another worker
    * already claimed it. Prevents duplicate runtime launches in multi-worker deployments. */
@@ -859,6 +865,22 @@ export class AgentRepository {
     }).where(and(
       eq(agentRuntimeSessions.id, sessionId),
       inArray(agentRuntimeSessions.status, ['starting', 'launching', 'running', 'unhealthy']),
+    )).returning({ id: agentRuntimeSessions.id });
+
+    return updated.length > 0;
+  }
+
+  /**
+   * Ends a candidate session that never promoted as `crashed`, the same terminal status a handover abort writes.
+   * Compare-and-set on `standby`, so a session that was promoted (any other status) is never touched.
+   */
+  async markStandbySessionCrashed(sessionId: string, stoppedAt: Date): Promise<boolean> {
+    const updated = await this.db.update(agentRuntimeSessions).set({
+      status: 'crashed',
+      stoppedAt,
+    }).where(and(
+      eq(agentRuntimeSessions.id, sessionId),
+      eq(agentRuntimeSessions.status, 'standby'),
     )).returning({ id: agentRuntimeSessions.id });
 
     return updated.length > 0;

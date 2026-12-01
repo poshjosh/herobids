@@ -34,7 +34,7 @@ function fakeNomadClient(calls: Call[]): NomadClient {
       return json(isPromoted ? [{ ID: 'alloc-1', ClientStatus: 'running' }] : []);
     }
     if (options.method === 'GET') {
-      return isPromoted ? json({ ID: PROMOTED_JOB, Meta: { 'herobids.sessionId': SESSION_ID } }) : json({}, 404);
+      return isPromoted ? json({ ID: PROMOTED_JOB, Meta: { 'herobids.agentId': AGENT_ID, 'herobids.sessionId': SESSION_ID } }) : json({}, 404);
     }
     return json({});
   });

@@ -149,8 +149,10 @@ interface LocalExecOptions {
 function spawnLocalExec(options: NomadExecOptions, root: string, local: LocalExecOptions): NomadExecSession {
   const command = options.command.map((arg, index) => {
     if (index > 0 && options.command[index - 1] === '-C' && arg === '/') return root;
-    // The transfer's target runs `cd /workspace` inside a shell script.
-    if (options.command[0] === 'sh' && index === 2) return arg.replaceAll('/workspace', `${root}/workspace`);
+    // The transfer's target runs `cd /workspace` inside a shell script, and the source read wraps tar in one.
+    if (options.command[0] === 'sh' && index === 2) {
+      return arg.replaceAll('/workspace', `${root}/workspace`).replaceAll('-C / ', `-C ${root} `);
+    }
     return arg;
   });
   // macOS tar adds AppleDouble ._ files unless told not to. The Linux allocation tar does not.
@@ -340,6 +342,88 @@ describe('NomadRuntimeAdapter workspace transfer (T2)', () => {
     const result = await adapter.computeWorkspaceManifest(sourceRef);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_MANIFEST_FAILED);
+  });
+});
+
+describe('NomadRuntimeAdapter source tar "file changed" mapping', () => {
+  /** Exec session whose process wrote `output` to stdout and then exited with `exitCode`. */
+  function sessionWith(exitCode: number, output: Uint8Array = new Uint8Array()): NomadExecSession {
+    return {
+      stdout: (async function* (): AsyncGenerator<Uint8Array> {
+        if (output.length > 0) yield output;
+      })(),
+      exitCode: Promise.resolve(exitCode),
+      write: async () => undefined,
+      closeStdin: async () => undefined,
+      discardStdout: () => undefined,
+      close: () => undefined,
+    };
+  }
+
+  /** Source allocation exits with `sourceExit`. The candidate extract accepts everything and exits 0. */
+  function execWithSourceExit(sourceExit: number, sourceOutput?: Uint8Array): ReturnType<typeof vi.fn> {
+    return vi.fn(async (options: NomadExecOptions) =>
+      options.allocId === SOURCE_ALLOC ? sessionWith(sourceExit, sourceOutput) : sessionWith(0),
+    );
+  }
+
+  it('reports WORKSPACE_CHANGED when the source tar exits with the changed-file status during the transfer', async () => {
+    const adapter = buildAdapter(fakeNomad(runningAllocations()), execWithSourceExit(75, new Uint8Array(1024)));
+
+    const result = await adapter.transferWorkspace(sourceRef, candidateRef);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_CHANGED);
+  });
+
+  it('keeps an ordinary source tar failure a transfer error', async () => {
+    const adapter = buildAdapter(fakeNomad(runningAllocations()), execWithSourceExit(1));
+
+    const result = await adapter.transferWorkspace(sourceRef, candidateRef);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED);
+  });
+
+  it('reports WORKSPACE_CHANGED when the changed-file status ends a manifest read cleanly', async () => {
+    const adapter = buildAdapter(fakeNomad(runningAllocations()), execWithSourceExit(75, new Uint8Array(1024)));
+
+    const result = await adapter.computeWorkspaceManifest(sourceRef);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_CHANGED);
+  });
+
+  it('reports WORKSPACE_CHANGED when tar aborts mid-archive, so the archive is cut short before the exit code', async () => {
+    // busybox tar dies on a shrunk file after writing only part of the entry. 512 bytes of non-zero data is a bad header.
+    const cutShort = new Uint8Array(700).fill(7);
+    const adapter = buildAdapter(fakeNomad(runningAllocations()), execWithSourceExit(75, cutShort));
+
+    const result = await adapter.computeWorkspaceManifest(sourceRef);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_CHANGED);
+  });
+
+  it('keeps a cut-short archive with any other exit code a manifest failure', async () => {
+    const adapter = buildAdapter(fakeNomad(runningAllocations()), execWithSourceExit(1, new Uint8Array(700).fill(7)));
+
+    const result = await adapter.computeWorkspaceManifest(sourceRef);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_MANIFEST_FAILED);
+  });
+
+  it('reads the source through the changed-file wrapper, with plain tar semantics for a quiet workspace', async () => {
+    const nomad = fakeNomad(runningAllocations());
+    const exec = localExecSeam({ [SOURCE_ALLOC]: sourceRoot, [CANDIDATE_ALLOC]: candidateRoot });
+    const adapter = buildAdapter(nomad, exec);
+
+    const manifest = await adapter.computeWorkspaceManifest(sourceRef);
+
+    expect(manifest.ok).toBe(true);
+    const sourceCall = exec.mock.calls.map((call) => call[0] as NomadExecOptions).find((o) => o.allocId === SOURCE_ALLOC);
+    expect(sourceCall?.command.slice(0, 2)).toEqual(['sh', '-c']);
   });
 });
 
@@ -571,5 +655,185 @@ describe('NomadRuntimeAdapter candidate readiness', () => {
 
     expect(nomad.calls.filter((call) => call.method === 'PUT')).toHaveLength(2);
     expect(nomad.allocationPolls()).toBe(4);
+  });
+});
+
+describe('NomadRuntimeAdapter candidate readiness failures', () => {
+  const TIMEOUT_MS = adapterBase.candidateReadyTimeoutMs;
+  const POLL_MS = adapterBase.candidateReadyPollIntervalMs;
+  const REQUEST_TIMEOUT_MS = 30_000;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Fake Nomad with a fixed allocation list for the candidate. A failing purge returns 500 for the first `failPurges` DELETEs. */
+  function nomadWith(allocations: Array<{ ID: string; ClientStatus: string }>, failPurges = 0) {
+    const calls: FakeNomad['calls'] = [];
+    let purgesSeen = 0;
+    const request = vi.fn(async (path: string, options: { method: string; body?: string }) => {
+      calls.push({ path, method: options.method, body: options.body });
+      if (options.method === 'GET' && path.includes('/allocations')) return jsonResponse(allocations, 200);
+      if (options.method === 'DELETE') {
+        purgesSeen += 1;
+        if (purgesSeen <= failPurges) return jsonResponse({}, 500);
+      }
+      return jsonResponse({}, 200);
+    });
+    return { request, calls, purgeCalls: () => calls.filter((call) => call.method === 'DELETE').length };
+  }
+
+  function buildWithRequestTimeout(
+    nomad: { request: FakeNomad['request'] },
+    exec: NonNullable<NomadRuntimeAdapterConfig['execInAllocation']>,
+  ): NomadRuntimeAdapter {
+    return new NomadRuntimeAdapter({
+      ...adapterBase,
+      requestTimeoutMs: REQUEST_TIMEOUT_MS,
+      nomadClient: { request: nomad.request } as unknown as NomadClient,
+      execInAllocation: exec,
+    });
+  }
+
+  it('retries the purge once after a readiness timeout and succeeds without a leftover ref', async () => {
+    const nomad = nomadWith([{ ID: CANDIDATE_ALLOC, ClientStatus: 'pending' }], 1);
+    const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+
+    const started = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS + POLL_MS);
+    const result = await started;
+
+    expect(nomad.purgeCalls()).toBe(2);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.context).not.toHaveProperty('runtimeRef');
+  });
+
+  it('returns the job as runtimeRef in the error context when the purge fails twice', async () => {
+    const nomad = nomadWith([{ ID: CANDIDATE_ALLOC, ClientStatus: 'pending' }], 5);
+    const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+
+    const started = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS + POLL_MS);
+    const result = await started;
+
+    expect(nomad.purgeCalls()).toBe(2);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe(RUNTIME_ERROR_CODES.LAUNCH_FAILED);
+      expect(result.error.context).toMatchObject({ runtimeRef: CANDIDATE_JOB });
+    }
+  });
+
+  it.each(['failed', 'complete', 'lost'])('fails at once, without waiting out the timeout, when the allocation is %s', async (status) => {
+    const nomad = nomadWith([{ ID: CANDIDATE_ALLOC, ClientStatus: status }]);
+    const exec = execProbeSeam();
+    const adapter = buildAdapter(nomad as unknown as FakeNomad, exec);
+
+    // No timer advance: the call settles on the first poll, because nothing waits.
+    const result = await adapter.startCandidate(candidateConfig(TAG_IMAGE));
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe(RUNTIME_ERROR_CODES.LAUNCH_FAILED);
+      expect(result.error.message).toContain(status);
+    }
+    expect(exec).not.toHaveBeenCalled();
+    expect(nomad.purgeCalls()).toBe(1);
+  });
+
+  it('waits one poll interval before retrying a failed purge, not retrying at once', async () => {
+    const nomad = nomadWith([{ ID: CANDIDATE_ALLOC, ClientStatus: 'failed' }], 1);
+    const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+
+    const started = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(nomad.purgeCalls()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(POLL_MS - 1);
+    expect(nomad.purgeCalls()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(nomad.purgeCalls()).toBe(2);
+    const result = await started;
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.context).not.toHaveProperty('runtimeRef');
+  });
+
+  it('does not wait after the last purge attempt fails', async () => {
+    const nomad = nomadWith([{ ID: CANDIDATE_ALLOC, ClientStatus: 'failed' }], 5);
+    const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+
+    const started = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    const result = await started;
+
+    expect(nomad.purgeCalls()).toBe(2);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.context).toMatchObject({ runtimeRef: CANDIDATE_JOB });
+  });
+
+  it('keeps waiting while a failed allocation has a pending replacement', async () => {
+    const nomad = nomadWith([
+      { ID: 'alloc-old', ClientStatus: 'failed' },
+      { ID: CANDIDATE_ALLOC, ClientStatus: 'pending' },
+    ]);
+    const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+
+    const started = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    let settled = false;
+    void started.then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2);
+
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
+    expect((await started).ok).toBe(false);
+  });
+
+  it('caps the first exec probe at the readiness deadline when the request timeout is longer', async () => {
+    const nomad = nomadWith([{ ID: CANDIDATE_ALLOC, ClientStatus: 'running' }]);
+    const exec = vi.fn(async () => exitingSession(0));
+    const adapter = buildWithRequestTimeout(nomad, exec);
+
+    const result = await adapter.startCandidate(candidateConfig(TAG_IMAGE));
+
+    expect(result.ok).toBe(true);
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect((exec.mock.calls[0] as unknown as [NomadExecOptions])[0].timeoutMs).toBe(TIMEOUT_MS);
+  });
+
+  it('shrinks each later exec probe to the time left before the deadline', async () => {
+    const nomad = nomadWith([{ ID: CANDIDATE_ALLOC, ClientStatus: 'running' }]);
+    const exec = vi.fn()
+      .mockRejectedValueOnce(new Error('exec refused'))
+      .mockRejectedValueOnce(new Error('exec refused'))
+      .mockImplementation(async () => exitingSession(0));
+    const adapter = buildWithRequestTimeout(nomad, exec);
+
+    const started = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2);
+    const result = await started;
+
+    expect(result.ok).toBe(true);
+    const timeouts = exec.mock.calls.map((call) => (call[0] as NomadExecOptions).timeoutMs);
+    expect(timeouts).toEqual([TIMEOUT_MS, TIMEOUT_MS - POLL_MS, TIMEOUT_MS - 2 * POLL_MS]);
+  });
+
+  it('uses the request timeout when it is shorter than the time left', async () => {
+    const nomad = nomadWith([{ ID: CANDIDATE_ALLOC, ClientStatus: 'running' }]);
+    const exec = vi.fn(async () => exitingSession(0));
+    const adapter = new NomadRuntimeAdapter({
+      ...adapterBase,
+      requestTimeoutMs: 2_000,
+      nomadClient: { request: nomad.request } as unknown as NomadClient,
+      execInAllocation: exec,
+    });
+
+    await adapter.startCandidate(candidateConfig(TAG_IMAGE));
+
+    expect((exec.mock.calls[0] as unknown as [NomadExecOptions])[0].timeoutMs).toBe(2_000);
   });
 });

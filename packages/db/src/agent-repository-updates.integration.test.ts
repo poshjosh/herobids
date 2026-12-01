@@ -85,3 +85,92 @@ describe.skipIf(!BASE_URL)('AgentRepository.isSessionRetainedByUpdate (integrati
     expect(await repo.isSessionRetainedByUpdate('sess-unrelated')).toBe(false);
   });
 });
+
+describe.skipIf(!BASE_URL)('AgentRepository.getSessionsByRuntimeRef (integration)', () => {
+  let scratch: ScratchDatabase;
+  let pool: postgres.Sql;
+  let repo: AgentRepository;
+
+  beforeAll(async () => {
+    scratch = await createScratchDatabase(BASE_URL!, ALL_MIGRATIONS);
+    const { host, port, user, pass, database } = scratch.sql.options;
+    pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
+    repo = new AgentRepository(drizzle(pool, { schema }));
+    await scratch.sql`INSERT INTO users (id, username, display_name, email) VALUES
+      ('user-1', 'owner', 'Owner', 'owner@example.test')`;
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status) VALUES ('agent-a', 'user-1', 'a', 'p', 'active')`;
+    await scratch.sql`INSERT INTO agent_runtime_sessions (id, agent_id, status, runtime_ref) VALUES
+      ('sess-live', 'agent-a', 'running', 'agent-a-abcdef12'),
+      ('sess-ended', 'agent-a', 'stopped', 'agent-a-abcdef12'),
+      ('sess-other', 'agent-a', 'standby', 'agent-a-0badc0de'),
+      ('sess-no-ref', 'agent-a', 'stopped', NULL)`;
+  }, 120_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await scratch?.drop();
+  });
+
+  it('returns every session that records the ref, whatever its status, and no other session', async () => {
+    const rows = await repo.getSessionsByRuntimeRef('agent-a-abcdef12');
+    expect(rows.map((row) => row.id).sort()).toEqual(['sess-ended', 'sess-live']);
+  });
+
+  it('returns nothing for a ref no session records', async () => {
+    expect(await repo.getSessionsByRuntimeRef('agent-a-ffffffff')).toEqual([]);
+  });
+});
+
+describe.skipIf(!BASE_URL)('AgentRepository.markStandbySessionCrashed (integration)', () => {
+  let scratch: ScratchDatabase;
+  let pool: postgres.Sql;
+  let repo: AgentRepository;
+  const STOPPED_AT = new Date('2026-12-02T12:00:00.000Z');
+
+  beforeAll(async () => {
+    scratch = await createScratchDatabase(BASE_URL!, ALL_MIGRATIONS);
+    const { host, port, user, pass, database } = scratch.sql.options;
+    pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
+    repo = new AgentRepository(drizzle(pool, { schema }));
+    await scratch.sql`INSERT INTO users (id, username, display_name, email) VALUES
+      ('user-1', 'owner', 'Owner', 'owner@example.test')`;
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status) VALUES ('agent-a', 'user-1', 'a', 'p', 'active')`;
+  }, 120_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await scratch?.drop();
+  });
+
+  async function readSession(id: string) {
+    const [row] = await scratch.sql`SELECT status, stopped_at FROM agent_runtime_sessions WHERE id = ${id}`;
+    return row as { status: string; stopped_at: Date | null };
+  }
+
+  it('ends a standby session as crashed with its stop time', async () => {
+    await scratch.sql`INSERT INTO agent_runtime_sessions (id, agent_id, status) VALUES ('sess-standby', 'agent-a', 'standby')`;
+
+    expect(await repo.markStandbySessionCrashed('sess-standby', STOPPED_AT)).toBe(true);
+
+    const row = await readSession('sess-standby');
+    expect(row.status).toBe('crashed');
+    expect(row.stopped_at?.toISOString()).toBe(STOPPED_AT.toISOString());
+  });
+
+  it.each(['starting', 'running', 'stopped', 'crashed'])('leaves a %s session untouched, so a promoted session is never ended', async (status) => {
+    const id = `sess-${status}`;
+    // Only one active session per agent, so each row goes under its own agent.
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status) VALUES (${`agent-${status}`}, 'user-1', ${status}, 'p', 'active')`;
+    await scratch.sql`INSERT INTO agent_runtime_sessions (id, agent_id, status) VALUES (${id}, ${`agent-${status}`}, ${status})`;
+
+    expect(await repo.markStandbySessionCrashed(id, STOPPED_AT)).toBe(false);
+
+    const row = await readSession(id);
+    expect(row.status).toBe(status);
+    expect(row.stopped_at).toBeNull();
+  });
+
+  it('does nothing for an unknown session', async () => {
+    expect(await repo.markStandbySessionCrashed('sess-missing', STOPPED_AT)).toBe(false);
+  });
+});

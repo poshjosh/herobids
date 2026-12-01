@@ -388,6 +388,13 @@ nomad:
   requestTimeoutMs: 10000                # Nomad HTTP API request timeout (ms)
   candidateReadyTimeoutMs: 180000        # how long an agent update waits for its candidate allocation to run and accept exec (ms)
   candidateReadyPollIntervalMs: 2000     # how often an agent update checks the candidate allocation (ms)
+  candidateSweep:                        # recovery sweep of update candidate jobs (agent-<id>-<8 hex>) that nothing references; YAML only
+    # Also purge a candidate job whose agent row is missing from THIS worker's database. Risky: a worker whose DB
+    # is not the authority for the namespace (fresh local DB on a shared cluster, restored or empty DB) sees every
+    # job as an orphan and would purge live promoted agents. Enable only where this worker's DB is the sole
+    # authority for nomad.namespace. When false, such a job is logged at warn and left alone.
+    purgeOrphans: false
+    maxOrphanPurgesPerRun: 5             # most orphan purges per run; beyond it the rest are skipped and an operator_action_required error is logged (only with purgeOrphans: true)
   maxAgentNodes: 3                       # scale-out ceiling shown on the admin dashboard; mirror infra max_agent_nodes; override: NOMAD_MAX_AGENT_NODES
   agentMemoryReservationMb: 256          # memory per agent slot for dashboard free-slot math; mirror infra agent_memory_reservation_mb; override: NOMAD_AGENT_MEMORY_RESERVATION_MB
   agentCpuReservationMhz: 256            # CPU (MHz) per agent slot for dashboard free-slot math; mirror infra agent_cpu_reservation_mhz; override: NOMAD_AGENT_CPU_RESERVATION_MHZ

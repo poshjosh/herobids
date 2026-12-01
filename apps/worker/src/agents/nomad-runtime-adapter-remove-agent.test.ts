@@ -13,6 +13,7 @@ vi.mock('../logger.js', () => ({
 
 const AGENT_ID = '11111111-2222-3333-4444-555555555555';
 const OTHER_AGENT_ID = '99999999-2222-3333-4444-555555555555';
+const OWN_META = { 'herobids.agentId': AGENT_ID };
 
 interface Call { method: string; path: string }
 
@@ -63,8 +64,8 @@ describe('NomadRuntimeAdapter.removeAgentRuntimes', () => {
   it('purges the canonical job and every candidate job of the agent', async () => {
     const nomad = fakeNomad([
       { ID: `agent-${AGENT_ID}` },
-      { ID: `agent-${AGENT_ID}-abcdef12` },
-      { ID: `agent-${AGENT_ID}-0A1B2C3D` },
+      { ID: `agent-${AGENT_ID}-abcdef12`, Meta: OWN_META },
+      { ID: `agent-${AGENT_ID}-0A1B2C3D`, Meta: OWN_META },
     ]);
 
     const result = await buildAdapter(nomad.client).removeAgentRuntimes(AGENT_ID);
@@ -79,7 +80,7 @@ describe('NomadRuntimeAdapter.removeAgentRuntimes', () => {
 
   it('never purges another agent’s jobs', async () => {
     const nomad = fakeNomad([
-      { ID: `agent-${AGENT_ID}-abcdef12` },
+      { ID: `agent-${AGENT_ID}-abcdef12`, Meta: OWN_META },
       { ID: `agent-${OTHER_AGENT_ID}` },
       { ID: `agent-${OTHER_AGENT_ID}-abcdef12` },
     ]);
@@ -92,9 +93,9 @@ describe('NomadRuntimeAdapter.removeAgentRuntimes', () => {
   it('does not let agent abc match the jobs of agent abcd', async () => {
     const nomad = fakeNomad([
       { ID: 'agent-abc' },
-      { ID: 'agent-abc-abcdef12' },
+      { ID: 'agent-abc-abcdef12', Meta: { 'herobids.agentId': 'abc' } },
       { ID: 'agent-abcd' },
-      { ID: 'agent-abcd-abcdef12' },
+      { ID: 'agent-abcd-abcdef12', Meta: { 'herobids.agentId': 'abcd' } },
     ]);
 
     const result = await buildAdapter(nomad.client).removeAgentRuntimes('abc');
@@ -131,6 +132,18 @@ describe('NomadRuntimeAdapter.removeAgentRuntimes', () => {
     expect(nomad.purged()).toEqual([`agent-${AGENT_ID}`]);
   });
 
+  it('leaves a suffixed job that has no Meta, but purges the exact agent-<id> job without Meta', async () => {
+    const nomad = fakeNomad([
+      { ID: `agent-${AGENT_ID}-abcdef12` },
+      { ID: `agent-${AGENT_ID}` },
+    ]);
+
+    const result = await buildAdapter(nomad.client).removeAgentRuntimes(AGENT_ID);
+
+    expect(result).toEqual({ ok: true, data: { removed: 1 } });
+    expect(nomad.purged()).toEqual([`agent-${AGENT_ID}`]);
+  });
+
   it('purges a job whatever session its Meta carries', async () => {
     const nomad = fakeNomad([
       { ID: `agent-${AGENT_ID}-abcdef12`, Meta: { 'herobids.agentId': AGENT_ID, 'herobids.sessionId': 'gone-session' } },
@@ -145,7 +158,7 @@ describe('NomadRuntimeAdapter.removeAgentRuntimes', () => {
   it('keeps purging the other jobs when one purge fails, and reports the failure', async () => {
     const failing = `agent-${AGENT_ID}`;
     const nomad = fakeNomad(
-      [{ ID: failing }, { ID: `agent-${AGENT_ID}-abcdef12` }],
+      [{ ID: failing }, { ID: `agent-${AGENT_ID}-abcdef12`, Meta: OWN_META }],
       { failPurge: [failing] },
     );
 
@@ -178,7 +191,7 @@ describe('NomadRuntimeAdapter.removeAgentRuntimes', () => {
 
   it('stops tracking a purged promoted candidate', async () => {
     const candidate = `agent-${AGENT_ID}-abcdef12`;
-    const nomad = fakeNomad([{ ID: candidate }]);
+    const nomad = fakeNomad([{ ID: candidate, Meta: OWN_META }]);
     const adapter = buildAdapter(nomad.client);
     await adapter.rename(candidate); // promotion tracks the candidate as the live job
 

@@ -224,6 +224,10 @@ export class AgentUpdateOrchestrator {
       if (manifest.error.code === RUNTIME_ERROR_CODES.WORKSPACE_TOO_LARGE) {
         return this.failBeforePromotion(id, 'agent.update_workspace_too_large', { code: manifest.error.code });
       }
+      // The agent wrote while its workspace was read: the same outcome as a busy agent at the M1 versus M2 check.
+      if (manifest.error.code === RUNTIME_ERROR_CODES.WORKSPACE_CHANGED) {
+        return this.failBeforePromotion(id, 'agent.update_agent_busy', { code: manifest.error.code });
+      }
       return this.failBeforePromotion(id, 'agent.update_source_unreadable', { code: manifest.error.code });
     }
     const totalBytes = manifest.data.reduce((sum, entry) => sum + entry.size, 0);
@@ -238,7 +242,7 @@ export class AgentUpdateOrchestrator {
       redis: this.deps.redis,
       buildCandidateConfig: (candidateSessionId, shortId) =>
         this.deps.buildCandidateConfig(candidateSessionId, shortId, row.targetImageRef ?? undefined),
-      onStage: (stage) => this.onStage(id, stage, source.id),
+      onStage: (stage, context) => this.onStage(id, stage, source.id, context),
     }, {
       agentId: row.agentId,
       sourceSessionId: source.id,
@@ -381,12 +385,23 @@ export class AgentUpdateOrchestrator {
 
   /**
    * Stage gate. Pre-promotion refusals abort the handover; post-promotion results are ignored by it.
-   * The first gate also records the source resolved at execute time, which recovery compares against later.
+   * The first gate also records the source resolved at execute time, which recovery compares against later,
+   * and the candidate session, so recovery can end it if the update is interrupted before promotion.
    */
-  private async onStage(updateId: string, stage: HandoverStage, resolvedSourceSessionId: string): Promise<boolean> {
+  private async onStage(
+    updateId: string,
+    stage: HandoverStage,
+    resolvedSourceSessionId: string,
+    context: { candidateSessionId?: string },
+  ): Promise<boolean> {
     const transition = STAGE_TRANSITIONS[stage];
     if (!transition) return true;
-    const patch = stage === 'start_candidate' ? { sourceSessionId: resolvedSourceSessionId } : {};
+    const patch = stage === 'start_candidate'
+      ? {
+        sourceSessionId: resolvedSourceSessionId,
+        ...(context.candidateSessionId ? { candidateSessionId: context.candidateSessionId } : {}),
+      }
+      : {};
     const moved = await this.deps.repository.transitionAgentUpdate(
       updateId,
       transition.from,

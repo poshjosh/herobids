@@ -144,6 +144,18 @@ describe('handoverAgentRuntime', () => {
     expect(runtime.rename).toHaveBeenCalledWith(CANDIDATE_REF, CANONICAL);
     expect(log.indexOf('retire')).toBeLessThan(log.indexOf('rename'));
   });
+  it('hands the stage gate the candidate session at every stage, since the session exists before the first gate', async () => {
+    const { deps } = makeDeps(log);
+    const onStage = vi.fn(async () => true);
+
+    await handoverAgentRuntime({ ...deps, onStage }, INPUT);
+
+    expect(onStage.mock.calls.map(([stage]) => stage)).toEqual(expect.arrayContaining(['start_candidate', 'transfer', 'verify', 'promote']));
+    for (const [, context] of onStage.mock.calls as unknown as Array<[string, { candidateSessionId?: string }]>) {
+      expect(context).toEqual({ candidateSessionId: CANDIDATE_SESSION });
+    }
+  });
+
   it('fails with the busy code and does not retry when the source manifest changes during the copy', async () => {
     const { deps, runtime, repository, redis } = makeDeps(log);
     runtime.computeWorkspaceManifest
@@ -166,6 +178,82 @@ describe('handoverAgentRuntime', () => {
     expect(redis.set).not.toHaveBeenCalled();
   });
 
+  it('fails with the busy code, without a retry, when the source tar reports a changed file during the copy', async () => {
+    const { deps, runtime } = makeDeps(log);
+    runtime.transferWorkspace.mockResolvedValueOnce({
+      ok: false as const,
+      error: { code: RUNTIME_ERROR_CODES.WORKSPACE_CHANGED, message: 'workspace changed while it was read' },
+    } as never);
+    const result = await handoverAgentRuntime(deps, INPUT);
+    expect(result).toEqual({
+      ok: false,
+      error: { stage: 'transfer', promoted: false, message: 'agent wrote to its workspace during the copy', code: UPDATE_AGENT_BUSY_CODE },
+    });
+    expect(runtime.transferWorkspace).toHaveBeenCalledTimes(1);
+    expect(runtime.startCandidate).toHaveBeenCalledTimes(1);
+    expect(runtime.discardCandidate).toHaveBeenCalledWith(CANDIDATE_REF);
+  });
+  it.each([
+    ['before the copy', 0],
+    ['after the copy', 1],
+  ])('fails with the busy code when the source manifest read reports a changed file %s', async (_when, callIndex) => {
+    const { deps, runtime } = makeDeps(log);
+    for (let call = 0; call < callIndex; call++) {
+      runtime.computeWorkspaceManifest.mockResolvedValueOnce({ ok: true as const, data: MANIFEST });
+    }
+    runtime.computeWorkspaceManifest.mockResolvedValueOnce({
+      ok: false as const,
+      error: { code: RUNTIME_ERROR_CODES.WORKSPACE_CHANGED, message: 'workspace changed while it was read' },
+    } as never);
+    const result = await handoverAgentRuntime(deps, INPUT);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.stage).toBe('source_manifest');
+      expect(result.error.code).toBe(UPDATE_AGENT_BUSY_CODE);
+      expect(result.error.promoted).toBe(false);
+    }
+    expect(runtime.discardCandidate).toHaveBeenCalledWith(CANDIDATE_REF);
+  });
+  it('discards the job named in the start error when the adapter could not purge it itself', async () => {
+    const { deps, runtime, repository } = makeDeps(log);
+    runtime.startCandidate.mockResolvedValueOnce({
+      ok: false as const,
+      error: { code: RUNTIME_ERROR_CODES.LAUNCH_FAILED, message: 'not ready', context: { jobId: CANDIDATE_REF, runtimeRef: CANDIDATE_REF } },
+    } as never);
+    const result = await handoverAgentRuntime(deps, INPUT);
+    expect(result.ok).toBe(false);
+    expect(runtime.discardCandidate).toHaveBeenCalledWith(CANDIDATE_REF);
+    expect(repository.updateSession).toHaveBeenCalledWith(CANDIDATE_SESSION, expect.objectContaining({ status: 'crashed' }));
+  });
+  it('discards nothing when the start error names no leftover job', async () => {
+    const { deps, runtime } = makeDeps(log);
+    runtime.startCandidate.mockResolvedValueOnce({
+      ok: false as const,
+      error: { code: RUNTIME_ERROR_CODES.LAUNCH_FAILED, message: 'not ready', context: { jobId: CANDIDATE_REF } },
+    } as never);
+    await handoverAgentRuntime(deps, INPUT);
+    expect(runtime.discardCandidate).not.toHaveBeenCalled();
+  });
+  it('discards the job named in the error when the restart on the retry path cannot purge it', async () => {
+    const { deps, runtime } = makeDeps(log);
+    runtime.transferWorkspace.mockResolvedValueOnce({
+      ok: false as const,
+      error: { code: RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED, message: 'exec failed' },
+    } as never);
+    runtime.startCandidate
+      .mockImplementationOnce(async () => ({
+        ok: true as const,
+        data: { runtimeId: CANDIDATE_REF, agentId: INPUT.agentId, sessionId: CANDIDATE_SESSION, startedAt: new Date(), imageRef: IMAGE_REF, imageDigest: DIGEST, runtimeRef: CANDIDATE_REF },
+      }))
+      .mockResolvedValueOnce({
+        ok: false as const,
+        error: { code: RUNTIME_ERROR_CODES.LAUNCH_FAILED, message: 'not ready', context: { runtimeRef: CANDIDATE_REF } },
+      } as never);
+    const result = await handoverAgentRuntime(deps, INPUT);
+    expect(result.ok).toBe(false);
+    // Once for the clean restart, once for the leftover job named in the second start error.
+    expect(runtime.discardCandidate).toHaveBeenCalledTimes(2);
+  });
   it('retries once with a clean candidate when the copy fails and the second copy succeeds', async () => {
     const { deps, runtime, repository } = makeDeps(log);
     runtime.transferWorkspace.mockResolvedValueOnce({ ok: false, error: { code: 'runtime.workspace_transfer_failed', message: 'stream reset' } } as any);

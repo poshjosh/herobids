@@ -12,6 +12,7 @@ type SweepRepository = Pick<
   | 'listPromoteUnknownAgentUpdates'
   | 'getActiveAgentUpdate'
   | 'transitionAgentUpdate'
+  | 'markStandbySessionCrashed'
   | 'getCurrentSession'
   | 'isSessionRetainedByUpdate'
 >;
@@ -28,8 +29,11 @@ export interface SweepCounts {
   errors: number;
 }
 
-/** A row untouched for longer than this is treated as abandoned. Other replicas may still be working on fresher rows. */
-const UPDATE_STALE_AFTER_MS = 15 * 60_000;
+/**
+ * A row untouched for longer than this is treated as abandoned. Other replicas may still be working on fresher rows.
+ * The Nomad candidate job sweep uses it as the minimum age of a job it may purge.
+ */
+export const UPDATE_STALE_AFTER_MS = 15 * 60_000;
 
 function isStale(row: Pick<AgentUpdateRow, 'updatedAt'>, now: Date): boolean {
   return now.getTime() - row.updatedAt.getTime() >= UPDATE_STALE_AFTER_MS;
@@ -58,7 +62,8 @@ async function recoverStalePromotion(repository: SweepRepository, row: AgentUpda
 
 /**
  * A `promote_unknown` failure has no recorded outcome. Fail it only when the source is still current, which
- * proves the promotion did not commit. The source was never paused, so nothing else needs undoing.
+ * proves the promotion did not commit. The source was never paused, so nothing else needs undoing except the
+ * candidate session, which is ended if it is still `standby`.
  */
 async function recoverPromoteUnknown(repository: SweepRepository): Promise<number> {
   let recovered = 0;
@@ -73,9 +78,28 @@ async function recoverPromoteUnknown(repository: SweepRepository): Promise<numbe
     const moved = await repository.transitionAgentUpdate(row.id, 'update_failed', 'failed', {
       failureReason: 'promote_unknown_source_current',
     });
-    if (moved) recovered += 1;
+    if (!moved) continue;
+    recovered += 1;
+    // The source is current, so the candidate was never promoted and its session can only be an abandoned standby.
+    await endAbandonedCandidateSession(repository, row);
   }
   return recovered;
+}
+
+/**
+ * A failed pre-promotion update leaves its candidate session in `standby`, which no code path would end. Mark it
+ * `crashed`, as a handover abort does. Only a `standby` row is touched, so a promoted session is never changed.
+ * A row from before the candidate session was recorded on the update has none, and its session stays as it was.
+ * Best effort: the update is already failed, so a database error here is logged and does not stop the run.
+ */
+async function endAbandonedCandidateSession(repository: SweepRepository, row: AgentUpdateRow): Promise<void> {
+  if (!row.candidateSessionId) return;
+  try {
+    await repository.markStandbySessionCrashed(row.candidateSessionId, new Date());
+  } catch (cause) {
+    logger.error({ updateId: row.id, candidateSessionId: row.candidateSessionId, error: cause instanceof Error ? cause.name : typeof cause },
+      'failed to end the candidate session of an interrupted update');
+  }
 }
 
 /**
@@ -112,7 +136,9 @@ export async function recoverInterruptedUpdates(repository: SweepRepository, now
     }
     if (!(AGENT_UPDATE_PRE_PROMOTION_STATES as string[]).includes(row.state)) continue;
     const moved = await repository.transitionAgentUpdate(row.id, row.state, 'failed', { failureReason: 'interrupted' });
-    if (moved) recovered += 1;
+    if (!moved) continue;
+    recovered += 1;
+    await endAbandonedCandidateSession(repository, row);
   }
   recovered += await recoverPromoteUnknown(repository);
   if (recovered > 0) logger.warn({ recovered }, 'recovered interrupted agent updates');

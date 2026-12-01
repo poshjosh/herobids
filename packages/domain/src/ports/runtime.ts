@@ -158,6 +158,8 @@ export const RUNTIME_ERROR_CODES = {
   SESSION_MISMATCH: 'runtime.session_mismatch',
   WORKSPACE_TRANSFER_FAILED: 'runtime.workspace_transfer_failed',
   WORKSPACE_MANIFEST_FAILED: 'runtime.workspace_manifest_failed',
+  /** The source `tar` reported that a file changed while it was read, so the agent was writing. */
+  WORKSPACE_CHANGED: 'runtime.workspace_changed',
   /** Workspace exceeds the transfer size cap. Refused before the candidate receives it. */
   WORKSPACE_TOO_LARGE: 'runtime.workspace_too_large',
   RENAME_FAILED: 'runtime.rename_failed',
@@ -269,6 +271,12 @@ export interface RuntimePort {
     sessionId: string,
   ): Promise<Result<RuntimeStartupObservation, RuntimeError>>;
 
+  /**
+   * Tell the adapter which runtime is an agent's live one after a worker restart. Optional: only
+   * adapters whose runtime refs are not derivable from the agent ID (Nomad promoted candidates) need it.
+   * Idempotent, and a no-op for refs the adapter does not treat as a promoted candidate.
+   */
+  trackRecoveredRuntime?(agentId: string, sessionId: string, runtimeRef: string): void;
   /**
    * Start a candidate runtime for an agent update. The runtime starts in standby
    * with its restore gate closed. `runtimeRef` in the handle is the candidate name.

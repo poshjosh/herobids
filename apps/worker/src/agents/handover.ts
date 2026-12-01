@@ -85,10 +85,11 @@ export interface HandoverDeps {
     updateShortId: string,
   ) => RuntimeCandidateLaunchConfig | Promise<RuntimeCandidateLaunchConfig>;
   /**
-   * Called before each side effect with the stage about to run. Returning false before
-   * promotion aborts the handover. Return values are ignored after promotion.
+   * Called before each side effect with the stage about to run, and the candidate session once it exists
+   * (every stage after `create_session`). Returning false before promotion aborts the handover. Return values
+   * are ignored after promotion.
    */
-  onStage?: (stage: HandoverStage) => Promise<boolean>;
+  onStage?: (stage: HandoverStage, context: { candidateSessionId?: string }) => Promise<boolean>;
 }
 
 const POST_PROMOTION_ATTEMPTS = 3;
@@ -105,6 +106,20 @@ function describeError(cause: unknown): string {
 /** Logged in place of raw error text, which can carry runtime or database detail. */
 export function errorKind(cause: unknown): string {
   return cause instanceof Error ? cause.name : typeof cause;
+}
+
+/** A failed start whose runtime may still exist (the adapter could not purge it) names it in the error context. */
+function leftoverRuntimeRef(error: { context?: Record<string, unknown> }): string | undefined {
+  const ref = error.context?.['runtimeRef'];
+  return typeof ref === 'string' && ref.length > 0 ? ref : undefined;
+}
+
+/**
+ * The code a failed source read or copy reports. A source that changed under tar means the agent was writing,
+ * which is `agent.update_agent_busy` and is never retried, like a manifest difference.
+ */
+function sourceReadCode(error: { code: string }): string {
+  return error.code === RUNTIME_ERROR_CODES.WORKSPACE_CHANGED ? UPDATE_AGENT_BUSY_CODE : error.code;
 }
 
 function expectOk<T, E extends { message: string }>(res: Result<T, E>): void {
@@ -148,7 +163,7 @@ export async function handoverAgentRuntime(
   const gate = async (stage: HandoverStage): Promise<boolean> => {
     if (!deps.onStage) return true;
     try {
-      return await deps.onStage(stage);
+      return await deps.onStage(stage, candidateSessionId ? { candidateSessionId } : {});
     } catch (cause) {
       logger.error({ agentId, stage, error: errorKind(cause) }, 'stage gate failed');
       return false;
@@ -200,7 +215,11 @@ export async function handoverAgentRuntime(
     return abortBeforePromotion('start_candidate', describeError(error));
   }
   const started = await runtime.startCandidate(candidateConfig);
-  if (!started.ok) return abortBeforePromotion('start_candidate', started.error.message, started.error.code);
+  if (!started.ok) {
+    // Set so the abort discards a candidate that the adapter could not purge itself.
+    candidateRef = leftoverRuntimeRef(started.error);
+    return abortBeforePromotion('start_candidate', started.error.message, started.error.code);
+  }
   candidateRef = started.data.runtimeRef;
   if (!candidateRef) return abortBeforePromotion('start_candidate', 'candidate has no runtime ref');
   let imageRef = started.data.imageRef ?? null;
@@ -216,7 +235,10 @@ export async function handoverAgentRuntime(
       const discarded = await runtime.discardCandidate(candidateRef);
       if (!discarded.ok) return abortBeforePromotion('transfer', discarded.error.message, discarded.error.code);
       const restarted = await runtime.startCandidate(candidateConfig);
-      if (!restarted.ok) return abortBeforePromotion('transfer', restarted.error.message, restarted.error.code);
+      if (!restarted.ok) {
+        candidateRef = leftoverRuntimeRef(restarted.error);
+        return abortBeforePromotion('transfer', restarted.error.message, restarted.error.code);
+      }
       candidateRef = restarted.data.runtimeRef;
       if (!candidateRef) return abortBeforePromotion('transfer', 'candidate has no runtime ref');
       imageRef = restarted.data.imageRef ?? null;
@@ -225,12 +247,15 @@ export async function handoverAgentRuntime(
 
     // M1: the source manifest before the copy.
     const before = await runtime.computeWorkspaceManifest(sourceRuntimeRef);
-    if (!before.ok) return abortBeforePromotion('source_manifest', before.error.message, before.error.code);
+    if (!before.ok) return abortBeforePromotion('source_manifest', before.error.message, sourceReadCode(before.error));
 
     const transfer = await runtime.transferWorkspace(sourceRuntimeRef, candidateRef);
     if (!transfer.ok) {
       if (transfer.error.code === RUNTIME_ERROR_CODES.WORKSPACE_TOO_LARGE) {
         return abortBeforePromotion('transfer', transfer.error.message, transfer.error.code);
+      }
+      if (transfer.error.code === RUNTIME_ERROR_CODES.WORKSPACE_CHANGED) {
+        return abortBeforePromotion('transfer', 'agent wrote to its workspace during the copy', UPDATE_AGENT_BUSY_CODE);
       }
       lastTransferError = transfer.error.message;
       continue;
@@ -238,7 +263,7 @@ export async function handoverAgentRuntime(
 
     // M2: the source manifest after the copy. M1 differing from M2 means the agent wrote during the copy.
     const after = await runtime.computeWorkspaceManifest(sourceRuntimeRef);
-    if (!after.ok) return abortBeforePromotion('source_manifest', after.error.message, after.error.code);
+    if (!after.ok) return abortBeforePromotion('source_manifest', after.error.message, sourceReadCode(after.error));
     if (!manifestsEqual(before.data, after.data)) {
       return abortBeforePromotion('verify', 'agent wrote to its workspace during the copy', UPDATE_AGENT_BUSY_CODE);
     }

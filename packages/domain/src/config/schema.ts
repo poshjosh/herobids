@@ -1972,6 +1972,27 @@ export const NomadConfigSchema = z.object({
   /** Interval (ms) between candidate readiness checks. Default: 2_000. */
   candidateReadyPollIntervalMs: z.number().int().min(100).default(2_000),
   /**
+   * Recovery sweep of update candidate jobs (`agent-<agentId>-<8 hex>`) that nothing references any more.
+   * YAML only, no env override.
+   */
+  candidateSweep: z.object({
+    /**
+     * Also purge a candidate job whose agent row is missing from this worker's database (the delete's
+     * cleanup signal never arrived). Default false, because "row missing" is also what a worker sees when its
+     * database is not the authority for the Nomad namespace (a fresh local DB pointed at a shared cluster, a
+     * restored or empty DB), and the sweep would then purge a live promoted agent. Enable it only where this
+     * worker's database is the sole authority for `nomad.namespace`. When false, such a job is logged at warn
+     * and left alone.
+     */
+    purgeOrphans: z.boolean().default(false),
+    /**
+     * Most orphan purges one sweep run makes. Beyond it the remaining orphans are skipped and an
+     * `operator_action_required` error is logged, because a mass of orphans means the database is probably
+     * wrong, not that that many agents were deleted. Only applies when `purgeOrphans` is true.
+     */
+    maxOrphanPurgesPerRun: z.number().int().min(1).default(5),
+  }).default({}),
+  /**
    * Scale-out ceiling for agent nodes, surfaced to the admin dashboard as the "max" the
    * cluster can grow to. Mirror the infra autoscaler's `max_agent_nodes` (staging/production
    * tfvars) — the dashboard shows this value, but the real ceiling is enforced by Terraform,

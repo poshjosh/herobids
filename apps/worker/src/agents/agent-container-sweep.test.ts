@@ -35,8 +35,11 @@ function makeRepository(options: {
   inFlightAgents?: string[];
   currentSessionByAgent?: Record<string, string>;
   retainedSessions?: string[];
-  updates?: Array<{ id: string; agentId: string; state: string; updatedAt: Date; sourceSessionId?: string | null }>;
-  promoteUnknown?: Array<{ id: string; agentId: string; state: string; updatedAt: Date; sourceSessionId: string | null }>;
+  updates?: Array<{ id: string; agentId: string; state: string; updatedAt: Date; sourceSessionId?: string | null; candidateSessionId?: string | null }>;
+  /** Result of every update transition. False means another replica moved the row first. */
+  transitionResult?: boolean;
+  markStandbyCrashedError?: Error;
+  promoteUnknown?: Array<{ id: string; agentId: string; state: string; updatedAt: Date; sourceSessionId: string | null; candidateSessionId?: string | null }>;
   activeOverride?: Record<string, { id: string; agentId: string; state: string; updatedAt: Date }>;
   nonTerminalListing?: Array<{ id: string; agentId: string; state: string; updatedAt: Date }>;
 }) {
@@ -46,7 +49,11 @@ function makeRepository(options: {
     listNonTerminalAgentUpdates: vi.fn(async () => options.nonTerminalListing ?? activeRows),
     listPromoteUnknownAgentUpdates: vi.fn(async () => options.promoteUnknown ?? []),
     getActiveAgentUpdate: vi.fn(async (agentId: string) => options.activeOverride?.[agentId] ?? activeRows.find((row) => row.agentId === agentId) ?? null),
-    transitionAgentUpdate: vi.fn(async () => true),
+    transitionAgentUpdate: vi.fn(async () => options.transitionResult ?? true),
+    markStandbySessionCrashed: vi.fn(async (_sessionId: string, _stoppedAt: Date) => {
+      if (options.markStandbyCrashedError) throw options.markStandbyCrashedError;
+      return true;
+    }),
     getCurrentSession: vi.fn(async (agentId: string) => {
       const id = options.currentSessionByAgent?.[agentId];
       return id ? { id } : null;
@@ -321,6 +328,76 @@ describe('recoverInterruptedUpdates', () => {
     expect(repository.transitionAgentUpdate).toHaveBeenCalledWith('u-stale', 'verifying', 'failed', { failureReason: 'interrupted' });
   });
 
+  describe('candidate session of a failed pre-promotion update', () => {
+    it.each(['requested', 'starting_candidate', 'verifying'])('marks the standby candidate session crashed when it fails a stale %s row', async (state) => {
+      const repository = makeRepository({ updates: [{ id: 'u-1', agentId: 'agent-g', state, updatedAt: STALE, candidateSessionId: 'sess-cand' }] });
+
+      await recoverInterruptedUpdates(repository as never, NOW);
+
+      expect(repository.markStandbySessionCrashed).toHaveBeenCalledExactlyOnceWith('sess-cand', expect.any(Date));
+    });
+
+    it('does nothing for a row that never recorded a candidate session', async () => {
+      const repository = makeRepository({ updates: [{ id: 'u-1', agentId: 'agent-g', state: 'requested', updatedAt: STALE, candidateSessionId: null }] });
+
+      const recovered = await recoverInterruptedUpdates(repository as never, NOW);
+
+      expect(recovered).toBe(1);
+      expect(repository.markStandbySessionCrashed).not.toHaveBeenCalled();
+    });
+
+    it('leaves the session alone when another replica moved the row first', async () => {
+      const repository = makeRepository({
+        updates: [{ id: 'u-1', agentId: 'agent-g', state: 'verifying', updatedAt: STALE, candidateSessionId: 'sess-cand' }],
+        transitionResult: false,
+      });
+
+      const recovered = await recoverInterruptedUpdates(repository as never, NOW);
+
+      expect(recovered).toBe(0);
+      expect(repository.markStandbySessionCrashed).not.toHaveBeenCalled();
+    });
+
+    it('does not touch the session of a row that is not failed here: fresh, live, transferring, promoting or retiring', async () => {
+      liveUpdates.add('u-live');
+      const repository = makeRepository({
+        updates: [
+          { id: 'u-fresh', agentId: 'a1', state: 'verifying', updatedAt: FRESH, candidateSessionId: 'c1' },
+          { id: 'u-live', agentId: 'a2', state: 'verifying', updatedAt: STALE, candidateSessionId: 'c2' },
+          { id: 'u-xfer', agentId: 'a3', state: 'transferring', updatedAt: STALE, candidateSessionId: 'c3' },
+          { id: 'u-prom', agentId: 'a4', state: 'promoting', updatedAt: STALE, sourceSessionId: 's4', candidateSessionId: 'c4' },
+          { id: 'u-ret', agentId: 'a5', state: 'retiring', updatedAt: STALE, candidateSessionId: 'c5' },
+        ],
+        currentSessionByAgent: { a4: 'c4' },
+      });
+
+      try {
+        await recoverInterruptedUpdates(repository as never, NOW);
+      } finally {
+        liveUpdates.delete('u-live');
+      }
+
+      expect(repository.markStandbySessionCrashed).not.toHaveBeenCalled();
+    });
+
+    it('still counts the recovery and goes on to the next row when ending the session fails', async () => {
+      const repository = makeRepository({
+        updates: [
+          { id: 'u-1', agentId: 'agent-g', state: 'verifying', updatedAt: STALE, candidateSessionId: 'sess-1' },
+          { id: 'u-2', agentId: 'agent-h', state: 'verifying', updatedAt: STALE, candidateSessionId: 'sess-2' },
+        ],
+        markStandbyCrashedError: new Error('db down'),
+      });
+      logError.mockClear();
+
+      const recovered = await recoverInterruptedUpdates(repository as never, NOW);
+
+      expect(recovered).toBe(2);
+      expect(repository.markStandbySessionCrashed).toHaveBeenCalledTimes(2);
+      expect(logError).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('never auto-fails a stale workspace transfer, since the copy does not refresh updatedAt', async () => {
     const repository = makeRepository({ updates: [{ id: 'u-xfer', agentId: 'agent-m', state: 'transferring', updatedAt: STALE }] });
 
@@ -366,6 +443,37 @@ describe('recoverInterruptedUpdates', () => {
     expect(repository.transitionAgentUpdate).toHaveBeenCalledWith('u-pu', 'update_failed', 'failed', { failureReason: 'promote_unknown_source_current' });
   });
 
+  it('ends the standby candidate session of a promote_unknown update once the source is proven current', async () => {
+    const repository = makeRepository({
+      promoteUnknown: [{ id: 'u-pu3', agentId: 'agent-p', state: 'update_failed', updatedAt: STALE, sourceSessionId: 'sess-p', candidateSessionId: 'sess-cand' }],
+      currentSessionByAgent: { 'agent-p': 'sess-p' },
+    });
+    await recoverInterruptedUpdates(repository as never, NOW);
+    expect(repository.markStandbySessionCrashed).toHaveBeenCalledExactlyOnceWith('sess-cand', expect.any(Date));
+  });
+  it('leaves the candidate session of a promote_unknown update alone when the row has none, or another replica moved it first', async () => {
+    const noSession = makeRepository({
+      promoteUnknown: [{ id: 'u-pu4', agentId: 'agent-p', state: 'update_failed', updatedAt: STALE, sourceSessionId: 'sess-p', candidateSessionId: null }],
+      currentSessionByAgent: { 'agent-p': 'sess-p' },
+    });
+    await recoverInterruptedUpdates(noSession as never, NOW);
+    expect(noSession.markStandbySessionCrashed).not.toHaveBeenCalled();
+    const lostRace = makeRepository({
+      promoteUnknown: [{ id: 'u-pu5', agentId: 'agent-p', state: 'update_failed', updatedAt: STALE, sourceSessionId: 'sess-p', candidateSessionId: 'sess-cand' }],
+      currentSessionByAgent: { 'agent-p': 'sess-p' },
+      transitionResult: false,
+    });
+    await recoverInterruptedUpdates(lostRace as never, NOW);
+    expect(lostRace.markStandbySessionCrashed).not.toHaveBeenCalled();
+  });
+  it('leaves the candidate session of a promote_unknown update alone while the promotion outcome is unconfirmed', async () => {
+    const repository = makeRepository({
+      promoteUnknown: [{ id: 'u-pu6', agentId: 'agent-q', state: 'update_failed', updatedAt: STALE, sourceSessionId: 'sess-q', candidateSessionId: 'sess-cand' }],
+      currentSessionByAgent: { 'agent-q': 'sess-other' },
+    });
+    await recoverInterruptedUpdates(repository as never, NOW);
+    expect(repository.markStandbySessionCrashed).not.toHaveBeenCalled();
+  });
   it('leaves a promote_unknown update untouched when the promotion outcome cannot be confirmed', async () => {
     const repository = makeRepository({
       promoteUnknown: [{ id: 'u-pu2', agentId: 'agent-q', state: 'update_failed', updatedAt: STALE, sourceSessionId: 'sess-q' }],

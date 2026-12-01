@@ -765,7 +765,9 @@ export class AgentRuntimeLauncher {
   async stopByAgentId(agentId: string): Promise<void> {
     const result = await this.port.removeAgentRuntimes(agentId);
     if (!result.ok) {
-      logger.warn({ error: result.error, agentId }, 'Failed to remove all runtimes by agentId');
+      // The message is not retried. Only the Nomad candidate-job sweep reclaims a missed one later (the agent row is gone).
+      // A canonical Nomad job or a Docker container left here stays until an operator removes it.
+      logger.error({ error: result.error, agentId }, 'Failed to remove all runtimes by agentId');
     }
   }
 
@@ -878,6 +880,8 @@ export class AgentRuntimeLauncher {
       ...(runtimeRef ? { runtimeRef } : {}),
     };
     this.runtimes.set(sessionId, handle);
+    // A promoted Nomad candidate is only the live job once the adapter knows it. After a restart the database says so.
+    if (runtimeRef) this.port.trackRecoveredRuntime?.(agentId, sessionId, runtimeRef);
     logger.info({ sessionId, agentId }, 'Registered recovered runtime handle (runtime survived worker restart)');
   }
 

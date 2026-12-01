@@ -52,6 +52,7 @@ import { DockerAgentManager } from './agents/docker-agent-manager.js';
 import { DockerRuntimeDocumentMaterializer } from './agents/docker-document-materializer.js';
 import { recoverInterruptedUpdates, sweepAgentContainers } from './agents/agent-container-sweep.js';
 import { AgentUpdateOrchestrator } from './agents/agent-update-orchestrator.js';
+import { sweepNomadCandidateJobs } from './agents/nomad-candidate-sweep.js';
 import { StubRuntimeDocumentMaterializer } from './agents/stub-document-materializer.js';
 import { LocalDocumentStore, OutboundAttachmentResolver, OutboundAttachmentService } from '@herobids/documents';
 import { UserEventPublisher } from './user-event-publisher.js';
@@ -208,7 +209,10 @@ const agentRuntimeConfigJson = JSON.stringify({
   },
 });
 
-// Assigned inside the docker branch below; the poll that drives it starts after sessionManager exists.
+/** How often the runtime recovery sweep (stale update rows, leftover candidates) runs. */
+const AGENT_RECOVERY_SWEEP_INTERVAL_MS = 60 * 60_000;
+
+// Assigned inside the docker and nomad branches below; the poll that drives it starts after sessionManager exists.
 let agentUpdateOrchestrator: AgentUpdateOrchestrator | undefined;
 const agentRuntimeLauncher = await (async () => {
   // ── Service Registry ──────────────────────────────────────────────────
@@ -435,11 +439,11 @@ const agentRuntimeLauncher = await (async () => {
         await recoverInterruptedUpdates(agentRepo);
         await sweepAgentContainers({ repository: agentRepo, manager: dockerManager });
       } catch (err) {
-        logger.error({ err }, 'agent container sweep failed');
+        logger.error({ error: err instanceof Error ? err.name : typeof err }, 'agent container sweep failed');
       }
     };
     void runContainerSweep();
-    setInterval(() => void runContainerSweep(), 60 * 60_000).unref();
+    setInterval(() => void runContainerSweep(), AGENT_RECOVERY_SWEEP_INTERVAL_MS).unref();
     agentUpdateOrchestrator = new AgentUpdateOrchestrator({
       runtime: dockerAdapter,
       repository: agentRepo,
@@ -485,6 +489,31 @@ const agentRuntimeLauncher = await (async () => {
       candidateReadyTimeoutMs: appConfig.nomad.candidateReadyTimeoutMs,
       candidateReadyPollIntervalMs: appConfig.nomad.candidateReadyPollIntervalMs,
       nomadClient,
+    });
+    // The Nomad counterpart of the container sweep: fail stale update rows, then purge candidate jobs no
+    // update or session references. Both read the database, so they hold across a worker restart.
+    const runNomadSweep = async (): Promise<void> => {
+      try {
+        await recoverInterruptedUpdates(agentRepo);
+        await sweepNomadCandidateJobs({
+          repository: agentRepo,
+          adapter: nomadAdapter,
+          purgeOrphans: appConfig.nomad.candidateSweep.purgeOrphans,
+          maxOrphanPurgesPerRun: appConfig.nomad.candidateSweep.maxOrphanPurgesPerRun,
+        });
+      } catch (err) {
+        logger.error({ error: err instanceof Error ? err.name : typeof err }, 'nomad candidate sweep failed');
+      }
+    };
+    void runNomadSweep();
+    setInterval(() => void runNomadSweep(), AGENT_RECOVERY_SWEEP_INTERVAL_MS).unref();
+    agentUpdateOrchestrator = new AgentUpdateOrchestrator({
+      runtime: nomadAdapter,
+      repository: agentRepo,
+      redis: redisClient,
+      runtimeBackend,
+      buildCandidateConfig: (candidateSessionId, updateShortId, image) =>
+        sessionManager.buildUpdateCandidateConfig(candidateSessionId, updateShortId, image),
     });
     return new AgentRuntimeLauncher({
       port: nomadAdapter,

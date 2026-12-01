@@ -332,6 +332,45 @@ describe('AgentUpdateOrchestrator', () => {
     expect(ctx.repository.sessions.get('sess-old')!.status).toBe('running');
   });
 
+  it('records the candidate session on the update row as soon as the candidate starts, so recovery can end it after a crash', async () => {
+    // The run is mid-transfer when it reads this, as it is when a worker dies.
+    let midTransfer: { state: string; candidateSessionId: string | null; standbyId: string | undefined } | null = null;
+    ctx.runtime.transferWorkspace.mockImplementationOnce(async () => {
+      const [row] = [...ctx.repository.updates.values()];
+      const standby = [...ctx.repository.sessions.values()].find((session) => session.status === 'standby');
+      midTransfer = { state: row!.state, candidateSessionId: row!.candidateSessionId ?? null, standbyId: standby?.id };
+      return { ok: true as const, data: { bytes: 10 } };
+    });
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(midTransfer).toEqual({ state: 'transferring', candidateSessionId: expect.any(String), standbyId: expect.any(String) });
+    expect(midTransfer!.candidateSessionId).toBe(midTransfer!.standbyId);
+    expect(final?.state).toBe('done');
+    expect(final?.candidateSessionId).toBe(final?.promotedSessionId);
+  });
+
+  it.each([
+    ['the size pre-check read', 'preCheck'],
+    ['the copy itself', 'transfer'],
+  ])('fails with agent.update_agent_busy when the source tar reports a changed file during %s', async (_where, where) => {
+    const changed = {
+      ok: false as const,
+      error: { code: 'runtime.workspace_changed', message: 'workspace changed while it was read' },
+    };
+    if (where === 'preCheck') ctx.runtime.computeWorkspaceManifest.mockResolvedValueOnce(changed as never);
+    else ctx.runtime.transferWorkspace.mockResolvedValueOnce(changed as never);
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+    expect(final?.state).toBe('failed');
+    expect(final?.failureReason).toBe('agent.update_agent_busy');
+    expect(ctx.runtime.transferWorkspace).toHaveBeenCalledTimes(where === 'preCheck' ? 0 : 1);
+    expect(ctx.repository.promoteStandbySession).not.toHaveBeenCalled();
+    expect(ctx.repository.sessions.get('sess-old')!.status).toBe('running');
+  });
   it('retries a failed copy once with a clean candidate and completes', async () => {
     ctx.runtime.transferWorkspace.mockImplementationOnce(async () => ({
       ok: false as const, error: { code: 'docker.copy_failed', message: 'copy interrupted' },

@@ -148,6 +148,27 @@ interface NomadJobListEntry {
   Status: string;
   Type: string;
   JobSummary?: NomadJob['JobSummary'];
+  /** Nanoseconds since epoch. */
+  SubmitTime?: number;
+}
+
+/** An update candidate job found in Nomad, for the recovery sweep. */
+export interface NomadCandidateJob {
+  /** Job ID, `agent-<agentId>-<8 hex>`. */
+  runtimeRef: string;
+  agentId: string;
+  /** When the job was last submitted. Null when Nomad reports none, and the sweep then never purges it. */
+  submittedAt: Date | null;
+  /**
+   * `herobids.agentId` from the job's Meta. Null when the Meta key is absent or the job could not be read. A
+   * job only belongs to `agentId` when this equals it, so the sweep never acts on a name match alone.
+   */
+  metaAgentId: string | null;
+  /**
+   * `herobids.sessionId` from the job's Meta, the session the job was launched for. Null when the key is absent
+   * or the job could not be read. The sweep purges a job only when this names a session it can read and judge.
+   */
+  metaSessionId: string | null;
 }
 
 // ── Nomad Job Spec Builder ──────────────────────────────────────────────────
@@ -200,6 +221,72 @@ function isJobOfAgent(jobId: string, agentId: string): boolean {
   return suffix.length === UPDATE_SHORT_ID_LENGTH && UPDATE_SHORT_ID_PATTERN.test(suffix);
 }
 
+/** Allocation client statuses that never return to running. */
+const TERMINAL_ALLOCATION_STATUSES: ReadonlySet<string> = new Set(['failed', 'complete', 'lost']);
+/** A candidate that was not ready is purged, and the purge is tried once more if it fails. */
+const CANDIDATE_PURGE_ATTEMPTS = 2;
+
+type CandidateReadiness =
+  | { kind: 'ready' }
+  | { kind: 'waiting'; reason: string }
+  | { kind: 'terminal'; reason: string };
+
+/**
+ * Exit code the workspace read uses for "a file changed while tar read it". It sits outside the codes tar itself
+ * uses (0 to 2), and 75 is EX_TEMPFAIL, the sysexits "try again later" status.
+ *
+ * Why not read tar's own exit code: GNU tar exits 1 for "file changed as we read it", "File shrank by N bytes" and
+ * "File removed before we read it", and 2 for fatal errors, so 1 is distinguishable. busybox tar (the agent image,
+ * `node:22-alpine`, busybox 1.37) exits 1 for EVERY error. It has no changed-file detection: a file that shrinks
+ * mid-read aborts with `tar: short read` (exit 1), a file that grows is silently cut at its header size (exit 0),
+ * and an unreadable or vanished file is also exit 1. Checked against both tars in containers. The message is the
+ * only thing that tells busybox's changed-file case apart, and the exec session carries no stderr, so the read runs
+ * through a small shell wrapper that matches the message and maps it to this code. Growth on busybox stays
+ * invisible to tar and is caught by the M1 versus M2 manifest comparison. Any other tar failure keeps its code.
+ */
+export const SOURCE_CHANGED_EXIT_CODE = 75;
+/**
+ * Whole stderr lines (extended regex, matched case-insensitively) that mean a file changed under tar.
+ * Anchored at both ends, so a file NAME that contains the phrase cannot match. busybox quotes a name in the middle
+ * of its message (`tar: can't open 'workspace/short read.txt': Permission denied`), and GNU tar puts the message
+ * after the name, so every changed-file message ends the line and no other message does:
+ * - busybox: the line is exactly `tar: short read`.
+ * - GNU: `tar: <path>: file changed as we read it`, `tar: <path>: File removed before we read it`, and
+ *   `tar: <path>: File shrank by N byte(s); padding with zeros`.
+ * Not covered: a file name with a literal newline, which busybox prints unescaped, can fake a line. The effect is a
+ * false "agent busy" on that agent's own update, so it is accepted.
+ */
+const SOURCE_CHANGED_MESSAGE_PATTERN =
+  '^tar: (short read|.+: (file changed as we read it|file removed before we read it|file shrank by [0-9]+ bytes?(;.*)?))$';
+const TAR_WORKSPACE_ARGS = 'tar -cf - -C / workspace';
+/**
+ * `tar` of `/workspace` with its stderr kept in a temp file and mapped to {@link SOURCE_CHANGED_EXIT_CODE}.
+ * Without `mktemp` it runs plain tar, which keeps tar's own code. The temp file is removed on every path, and
+ * `err` is never `/dev/null`, so the cleanup cannot touch a device.
+ *
+ * tar runs in the background and the shell `wait`s for it, so a signal sent to the shell alone is handled at once
+ * instead of after tar ends. A trap that only ran `rm` would resume the shell and swallow the signal, so HUP, INT
+ * and TERM each exit with the usual 128 + n code, and the EXIT trap then kills tar and removes the temp file.
+ * Plain POSIX sh, so it runs on dash and busybox ash.
+ */
+const SOURCE_TAR_SCRIPT = [
+  `err=$(mktemp 2>/dev/null) || err=''`,
+  `pid=''`,
+  `cleanup() { [ -z "$pid" ] || kill "$pid" 2>/dev/null; [ -z "$err" ] || rm -f "$err"; }`,
+  `trap cleanup EXIT`,
+  `trap 'exit 143' TERM`,
+  `trap 'exit 129' HUP`,
+  `trap 'exit 130' INT`,
+  `if [ -n "$err" ]; then ${TAR_WORKSPACE_ARGS} 2>"$err" & else ${TAR_WORKSPACE_ARGS} & fi`,
+  'pid=$!',
+  'wait "$pid"',
+  'rc=$?',
+  `pid=''`,
+  `if [ "$rc" -ne 0 ] && [ -n "$err" ] && grep -qiE '${SOURCE_CHANGED_MESSAGE_PATTERN}' "$err"; then rc=${SOURCE_CHANGED_EXIT_CODE}; fi`,
+  'exit "$rc"',
+].join('\n');
+export const SOURCE_TAR_COMMAND: readonly string[] = ['sh', '-c', SOURCE_TAR_SCRIPT];
+
 /** Task name used by the agent job spec. Exec and workspace reads target it. */
 const AGENT_TASK_NAME = 'agent';
 /** Workspace transfers and manifests stream the whole tree, so they get the same deadline as Docker. */
@@ -212,6 +299,11 @@ const WORKSPACE_TRANSFER_HARD_CAP_BYTES = 2_000_000_000;
 /** Largest tar stream accepted for a workspace. Derived from the workspace quota. */
 function workspaceTransferCapBytes(): number {
   return Math.min(getWorkspaceQuotaBytes() + TAR_OVERHEAD_BYTES, WORKSPACE_TRANSFER_HARD_CAP_BYTES);
+}
+
+/** Agent ID encoded in a well-formed candidate job ID, else null. */
+function agentIdFromCandidateJobId(jobId: string): string | null {
+  return isCandidateJobId(jobId) ? jobId.slice(AGENT_JOB_PREFIX.length, -(UPDATE_SHORT_ID_LENGTH + 1)) : null;
 }
 
 function agentIdFromJobId(jobId: string): string | null {
@@ -411,6 +503,32 @@ function nomadClientStatusToRuntimeStatus(
 }
 
 // ── HTTP Helpers ────────────────────────────────────────────────────────────
+
+/** The source tar reported a file that changed while it was read. Becomes {@link RUNTIME_ERROR_CODES.WORKSPACE_CHANGED}. */
+class SourceChangedError extends Error {
+  constructor() {
+    super('workspace changed while it was read');
+    this.name = 'SourceChangedError';
+  }
+}
+
+function sourceChangedError(jobId: string): RuntimeError {
+  return {
+    code: RUNTIME_ERROR_CODES.WORKSPACE_CHANGED,
+    message: `workspace of ${jobId} changed while it was read`,
+    context: { jobId },
+  };
+}
+
+/** Exit code of an exec whose stdout reader already failed. Drains stdout so the process can finish. Null when unknown. */
+async function readExitCodeAfterFailure(session: NomadExecSession): Promise<number | null> {
+  try {
+    session.discardStdout();
+    return await session.exitCode;
+  } catch {
+    return null;
+  }
+}
 
 class NomadApiError extends Error {
   constructor(
@@ -664,7 +782,7 @@ export class NomadRuntimeAdapter implements RuntimePort {
         });
       }
 
-      const agentId = agentIdFromJobId(jobId) ?? runtimeId;
+      const agentId = agentIdFromJobId(jobId) ?? agentIdFromCandidateJobId(jobId) ?? runtimeId;
       const allocations = await this.fetchJobAllocations(jobId);
       const alloc = allocations[0]; // agent jobs have exactly one allocation
 
@@ -829,20 +947,19 @@ export class NomadRuntimeAdapter implements RuntimePort {
   async reconcile(): Promise<{ ok: true; data: RuntimeReconcileResult } | { ok: false; error: RuntimeError }> {
     try {
       const jobs = await this.fetchAgentJobs();
-      const actualJobs = new Map<string, NomadJobListEntry>();
+      // Keyed by job ID: a replaced canonical job that is still lingering and the promoted candidate share one agent ID.
+      const actualJobs = new Map<string, { agentId: string; job: NomadJobListEntry }>();
 
       for (const job of jobs) {
         const agentId = this.agentIdForJob(job.ID);
         if (agentId) {
-          actualJobs.set(agentId, job);
+          actualJobs.set(job.ID, { agentId, job });
         }
       }
 
       // Compare desired (tracked allocations) vs actual (Nomad jobs)
       const desiredIds = new Set(this.knownAllocations.keys());
-      const actualIds = new Set(
-        [...actualJobs.values()].map((j) => j.ID),
-      );
+      const actualIds = new Set(actualJobs.keys());
 
       // Orphans: jobs in Nomad that we don't track locally
       const orphans = [...actualIds].filter((id) => !desiredIds.has(id));
@@ -855,8 +972,7 @@ export class NomadRuntimeAdapter implements RuntimePort {
         });
 
       // Update local tracking from actual state
-      for (const [agentId, job] of actualJobs) {
-        const jobId = job.ID;
+      for (const [jobId, { agentId }] of actualJobs) {
         if (!this.knownAllocations.has(jobId)) {
           // Discovered a running job we didn't know about — track it
           this.knownAllocations.set(jobId, {
@@ -958,52 +1074,84 @@ export class NomadRuntimeAdapter implements RuntimePort {
 
   /**
    * Waits until the candidate has one running allocation that accepts exec, within the operator-configured
-   * timeout. A timeout purges the submitted job and returns LAUNCH_FAILED, so the caller has nothing to clean up.
+   * timeout. A timeout, or an allocation that ended without ever running, purges the submitted job and returns
+   * LAUNCH_FAILED, so the caller has nothing to clean up. If the purge fails twice, the error context carries the
+   * job as `runtimeRef`, which lets the handover discard it.
    */
   private async awaitCandidateReady(jobId: string): Promise<Result<void, RuntimeError>> {
     const { candidateReadyTimeoutMs: timeoutMs, candidateReadyPollIntervalMs: intervalMs } = this.config;
     const deadline = Date.now() + timeoutMs;
-    let lastReason: string;
+    let failure: Extract<CandidateReadiness, { kind: 'waiting' | 'terminal' }>;
     for (;;) {
-      const notReady = await this.candidateNotReadyReason(jobId);
-      if (notReady === null) return ok(undefined);
-      lastReason = notReady;
-      if (Date.now() + intervalMs > deadline) break;
+      const readiness = await this.checkCandidateReadiness(jobId, deadline);
+      if (readiness.kind === 'ready') return ok(undefined);
+      failure = readiness;
+      // A terminal allocation is not going to become ready, so waiting out the timeout only delays the failure.
+      if (readiness.kind === 'terminal' || Date.now() + intervalMs > deadline) break;
       await sleep(intervalMs);
+      // No budget left for another probe. The last real reason stays, rather than a bare "deadline reached".
+      if (Date.now() >= deadline) break;
     }
 
-    logger.error({ jobId, timeoutMs, reason: lastReason }, 'Update candidate was not ready in time');
-    const discarded = await this.discardCandidate(jobId);
-    if (!discarded.ok) {
-      logger.error({ jobId, code: discarded.error.code }, 'Failed to purge update candidate after readiness timeout');
-    }
+    const ended = failure.kind === 'terminal';
+    logger.error({ jobId, timeoutMs, ended, reason: failure.reason }, 'Update candidate did not become ready');
+    const purged = await this.purgeCandidateWithRetry(jobId);
     return err({
       code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
-      message: `Update candidate ${jobId} was not ready within ${timeoutMs}ms: ${lastReason}`,
-      context: { jobId, timeoutMs },
+      message: ended
+        ? `Update candidate ${jobId} ended before it was ready: ${failure.reason}`
+        : `Update candidate ${jobId} was not ready within ${timeoutMs}ms: ${failure.reason}`,
+      // The ref is only set when the job may still exist, so the caller discards exactly what could be left behind.
+      context: { jobId, timeoutMs, ...(purged ? {} : { runtimeRef: jobId }) },
     });
   }
 
   /**
-   * Null when the candidate is running and accepts exec. Otherwise the reason, so a timeout can report it.
-   * A running allocation may refuse exec for a moment, so the exec check shares the readiness deadline.
+   * One retry, because a purge that fails right after a timeout is often a transient API error. The retry waits one
+   * readiness poll interval, so it does not hit the same moment of the same outage. True once the job is gone.
    */
-  private async candidateNotReadyReason(jobId: string): Promise<string | null> {
+  private async purgeCandidateWithRetry(jobId: string): Promise<boolean> {
+    for (let attempt = 1; attempt <= CANDIDATE_PURGE_ATTEMPTS; attempt++) {
+      if (attempt > 1) await sleep(this.config.candidateReadyPollIntervalMs);
+      const discarded = await this.discardCandidate(jobId);
+      if (discarded.ok) return true;
+      logger.error({ jobId, attempt, code: discarded.error.code }, 'Failed to purge update candidate that was not ready');
+    }
+    return false;
+  }
+
+  /**
+   * Ready when the candidate has one running allocation that accepts exec. Otherwise the reason, and whether the
+   * allocation has ended for good. A running allocation may refuse exec for a moment, so the probe shares the
+   * readiness deadline and never outlives it.
+   */
+  private async checkCandidateReadiness(jobId: string, deadline: number): Promise<CandidateReadiness> {
     try {
-      const alloc = await this.findRunningAllocation(jobId);
-      await this.probeExec(alloc.ID);
-      return null;
+      const allocations = await this.fetchJobAllocations(jobId);
+      // Nomad may reschedule a failed allocation later, but a candidate that fails to start is a launch fault.
+      if (allocations.length > 0 && allocations.every((alloc) => TERMINAL_ALLOCATION_STATUSES.has(alloc.ClientStatus))) {
+        const statuses = [...new Set(allocations.map((alloc) => alloc.ClientStatus))].join(',');
+        return { kind: 'terminal', reason: `allocation ${statuses}` };
+      }
+      const running = allocations.filter((alloc) => alloc.ClientStatus === 'running');
+      if (running.length !== 1) {
+        return { kind: 'waiting', reason: `expected exactly one running allocation for ${jobId}, found ${running.length}` };
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return { kind: 'waiting', reason: 'readiness deadline reached before the exec probe' };
+      await this.probeExec(running[0]!.ID, Math.min(this.requestTimeoutMs, remainingMs));
+      return { kind: 'ready' };
     } catch (error) {
-      return error instanceof Error ? error.message : String(error);
+      return { kind: 'waiting', reason: error instanceof Error ? error.message : String(error) };
     }
   }
 
   /** Runs a no-op through the same exec transport the workspace transfer uses. */
-  private async probeExec(allocId: string): Promise<void> {
+  private async probeExec(allocId: string, timeoutMs: number): Promise<void> {
     const session = await this.execInAllocation({
       ...this.execBase(allocId),
       command: ['sh', '-c', 'exit 0'],
-      timeoutMs: this.requestTimeoutMs,
+      timeoutMs,
     });
     try {
       const exitCode = await session.exitCode;
@@ -1034,7 +1182,7 @@ export class NomadRuntimeAdapter implements RuntimePort {
       const candidateAlloc = await this.findRunningAllocation(candidateJob);
       source = await this.execInAllocation({
         ...this.execBase(sourceAlloc.ID),
-        command: ['tar', '-cf', '-', '-C', '/', 'workspace'],
+        command: [...SOURCE_TAR_COMMAND],
       });
       // Extract into /workspace with the leading `workspace/` component stripped. Extracting the
       // archive root with `-C /` replaces the top-level directory and ends the exec session.
@@ -1054,6 +1202,8 @@ export class NomadRuntimeAdapter implements RuntimePort {
       await target.closeStdin();
 
       const [sourceExit, targetExit] = await Promise.all([source.exitCode, target.exitCode]);
+      // Checked first: a source that changed mid-read also leaves the candidate with a short archive.
+      if (sourceExit === SOURCE_CHANGED_EXIT_CODE) throw new SourceChangedError();
       if (sourceExit !== 0 || targetExit !== 0) {
         throw new Error(`tar exited with source=${sourceExit} candidate=${targetExit}`);
       }
@@ -1064,6 +1214,9 @@ export class NomadRuntimeAdapter implements RuntimePort {
       source?.close();
       target?.close();
       await this.discardCandidate(candidateRuntimeRef).catch(() => undefined);
+      if (error instanceof SourceChangedError) {
+        return err(sourceChangedError(sourceJob));
+      }
       if (error instanceof ByteCapExceededError) {
         logger.error({ sourceJob, capBytes }, 'Workspace exceeds transfer cap');
         return err({
@@ -1097,15 +1250,20 @@ export class NomadRuntimeAdapter implements RuntimePort {
       const alloc = await this.findRunningAllocation(jobId);
       session = await this.execInAllocation({
         ...this.execBase(alloc.ID),
-        command: ['tar', '-cf', '-', '-C', '/', 'workspace'],
+        command: [...SOURCE_TAR_COMMAND],
       });
       const entries = await computeTarWorkspaceManifest(capByteStream(session.stdout, capBytes));
       // The parser stops at end-of-archive. Drop the padding so tar can exit.
       session.discardStdout();
       const exitCode = await session.exitCode;
+      if (exitCode === SOURCE_CHANGED_EXIT_CODE) throw new SourceChangedError();
       if (exitCode !== 0) throw new Error(`tar exited with ${exitCode}`);
       return ok(entries);
     } catch (error) {
+      // busybox tar aborts mid-archive when a file shrinks, so the parser can fail before the exit code is read.
+      const changed = error instanceof SourceChangedError
+        || (!(error instanceof ByteCapExceededError) && session !== null && (await readExitCodeAfterFailure(session)) === SOURCE_CHANGED_EXIT_CODE);
+      if (changed) return err(sourceChangedError(jobId));
       if (error instanceof ByteCapExceededError) {
         return err({
           code: RUNTIME_ERROR_CODES.WORKSPACE_TOO_LARGE,
@@ -1137,19 +1295,46 @@ export class NomadRuntimeAdapter implements RuntimePort {
    */
   async rename(runtimeRef: string): Promise<Result<string, RuntimeError>> {
     const jobId = toJobId(runtimeRef);
-    if (isCandidateJobId(jobId)) {
+    const agentId = agentIdFromCandidateJobId(jobId);
+    if (agentId) {
       this.knownAllocations.set(jobId, {
-        agentId: jobId.slice(AGENT_JOB_PREFIX.length, -(UPDATE_SHORT_ID_LENGTH + 1)),
-        sessionId: '',
+        agentId,
+        sessionId: await this.readJobSessionId(jobId),
         status: 'running',
       });
     }
     return ok(runtimeRef);
   }
 
-  /** Agent ID for a job: the live job ID, or a promoted candidate this adapter tracks. Standby candidates map to null. */
+  /**
+   * Re-seeds the promoted-candidate tracking that only `rename` learns in memory. The caller knows from the
+   * database that this session is the agent's current one, which the job itself cannot say: standby and
+   * promoted candidates look the same in Nomad. Refs that are not well-formed candidates for this agent are ignored.
+   */
+  trackRecoveredRuntime(agentId: string, sessionId: string, runtimeRef: string): void {
+    const jobId = toJobId(runtimeRef);
+    if (agentIdFromCandidateJobId(jobId) !== agentId) return;
+    this.knownAllocations.set(jobId, { agentId, sessionId, status: 'running' });
+  }
+
+  /**
+   * Agent ID for a job reported as the agent's live one: the canonical job, or a candidate that was promoted
+   * (tracked by `rename` or `trackRecoveredRuntime`). A candidate that is not tracked is still standby, so it
+   * maps to null and a standby candidate dying cannot mark the agent crashed.
+   */
   private agentIdForJob(jobId: string): string | null {
-    return agentIdFromJobId(jobId) ?? (isCandidateJobId(jobId) ? (this.knownAllocations.get(jobId)?.agentId ?? null) : null);
+    const canonical = agentIdFromJobId(jobId);
+    if (canonical) return canonical;
+    return this.knownAllocations.has(jobId) ? agentIdFromCandidateJobId(jobId) : null;
+  }
+
+  /** `herobids.sessionId` from the job's Meta. Empty when the job or key is unavailable, so tracking never fails on it. */
+  private async readJobSessionId(jobId: string): Promise<string> {
+    try {
+      return (await this.fetchJob(jobId))?.Meta?.['herobids.sessionId'] ?? '';
+    } catch {
+      return '';
+    }
   }
 
   /**
@@ -1182,6 +1367,48 @@ export class NomadRuntimeAdapter implements RuntimePort {
         code: RUNTIME_ERROR_CODES.STOP_FAILED,
         message: error instanceof Error ? error.message : 'Candidate discard failed',
       });
+    }
+  }
+
+  /**
+   * Candidate-format jobs (`agent-<agentId>-<8 hex>`) in Nomad, with their submit time and the agent their Meta
+   * names, for the recovery sweep. The job list stub carries no Meta, so each candidate job is read once, and
+   * that read also supplies the age when the list entry has none. A job with no known age is returned with
+   * `submittedAt: null`, one whose Meta is absent or unreadable with `metaAgentId: null`, and one with no session
+   * in its Meta with `metaSessionId: null`. The sweep purges none of these.
+   */
+  async listCandidateJobs(): Promise<Result<NomadCandidateJob[], RuntimeError>> {
+    try {
+      const jobs = await this.fetchAgentJobs();
+      const candidates: NomadCandidateJob[] = [];
+      for (const job of jobs) {
+        const agentId = agentIdFromCandidateJobId(job.ID);
+        if (!agentId) continue;
+        candidates.push({ runtimeRef: job.ID, agentId, ...(await this.readCandidateJobDetails(job)) });
+      }
+      return ok(candidates);
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.LIST_FAILED,
+        message: error instanceof Error ? error.message : 'Nomad candidate list failed',
+      });
+    }
+  }
+
+  /** One job read for both age and Meta. A failed read leaves the list entry's age and no Meta, so nothing is purged. */
+  private async readCandidateJobDetails(
+    job: NomadJobListEntry,
+  ): Promise<Pick<NomadCandidateJob, 'submittedAt' | 'metaAgentId' | 'metaSessionId'>> {
+    const listedAt = nanosToDate(job.SubmitTime);
+    try {
+      const full = await this.fetchJob(job.ID);
+      return {
+        submittedAt: listedAt ?? nanosToDate(full?.SubmitTime),
+        metaAgentId: full?.Meta?.['herobids.agentId'] ?? null,
+        metaSessionId: full?.Meta?.['herobids.sessionId'] ?? null,
+      };
+    } catch {
+      return { submittedAt: listedAt, metaAgentId: null, metaSessionId: null };
     }
   }
 
@@ -1227,16 +1454,19 @@ export class NomadRuntimeAdapter implements RuntimePort {
   }
 
   /**
-   * Purges one job after a second check on its Meta: a job that names another agent is left alone.
+   * Purges one job after a second check on its Meta: a job that names another agent is left alone, and a
+   * candidate-format job with no Meta is left alone too.
    * A job that vanished since the listing counts as already gone.
    */
   private async purgeJobOfAgent(jobId: string, agentId: string): Promise<'removed' | 'skipped' | 'failed'> {
     try {
       const job = await this.fetchJob(jobId);
       if (!job) return 'skipped';
+      // Only the exact `agent-<id>` name may go without Meta. A suffixed job must name this agent, so a name match alone never purges it.
       const metaAgentId = job.Meta?.['herobids.agentId'];
-      if (metaAgentId !== undefined && metaAgentId !== agentId) {
-        logger.warn({ agentId, jobId }, 'Skipped Nomad job whose Meta names a different agent');
+      const nameIsCanonical = jobId === agentJobId(agentId);
+      if (metaAgentId === undefined ? !nameIsCanonical : metaAgentId !== agentId) {
+        logger.warn({ agentId, jobId, hasMeta: metaAgentId !== undefined }, 'Skipped Nomad job whose Meta does not name this agent');
         return 'skipped';
       }
     } catch (error) {
@@ -1446,16 +1676,18 @@ export class NomadRuntimeAdapter implements RuntimePort {
           // Fall through with default reason
         }
 
+        // A tracked job learned after a restart has no session. The job's Meta names it, so the crash is not misattributed.
+        const sessionId = tracked?.sessionId || await this.readJobSessionId(job.ID);
         this.knownAllocations.set(job.ID, {
           agentId,
-          sessionId: tracked?.sessionId ?? '',
+          sessionId,
           status: reason === 'container_exit' ? 'stopped' : 'crashed',
         });
 
         const event: RuntimeTerminationEvent = {
           runtimeId: job.ID,
           agentId,
-          sessionId: tracked?.sessionId,
+          sessionId: sessionId || undefined,
           reason,
         };
 

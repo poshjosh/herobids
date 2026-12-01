@@ -26,6 +26,7 @@ import {
   BotRiskSchema,
   ExecutionDefaultsSchema,
   AppConfigSchema,
+  NomadConfigSchema,
   PlanLimitsEntitlementsSchema,
   type AgentStyleValue,
   type ReasoningLevel,
@@ -2133,5 +2134,24 @@ describe('PlanLimitsEntitlementsSchema — childAgentLimitCeiling', () => {
 
   it('rejects a negative childAgentLimitCeiling', () => {
     expect(PlanLimitsEntitlementsSchema.safeParse({ childAgentLimitCeiling: -1 }).success).toBe(false);
+  });
+});
+
+describe('NomadConfigSchema — candidateSweep', () => {
+  it('leaves the orphan purge off and caps it at 5 per run by default', () => {
+    expect(NomadConfigSchema.parse({}).candidateSweep).toEqual({ purgeOrphans: false, maxOrphanPurgesPerRun: 5 });
+  });
+
+  it('keeps the other candidateSweep default when only one key is set', () => {
+    expect(NomadConfigSchema.parse({ candidateSweep: { purgeOrphans: true } }).candidateSweep)
+      .toEqual({ purgeOrphans: true, maxOrphanPurgesPerRun: 5 });
+  });
+
+  it.each([0, -1, 1.5])('rejects maxOrphanPurgesPerRun %s', (value) => {
+    expect(NomadConfigSchema.safeParse({ candidateSweep: { maxOrphanPurgesPerRun: value } }).success).toBe(false);
+  });
+
+  it('rejects a non-boolean purgeOrphans instead of coercing it', () => {
+    expect(NomadConfigSchema.safeParse({ candidateSweep: { purgeOrphans: 'true' } }).success).toBe(false);
   });
 });

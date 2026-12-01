@@ -2719,9 +2719,12 @@ export async function agentRoutes(
     }
 
     // Signal the worker to stop and remove every runtime (Docker container or Nomad job) of each deleted agent.
-    // Best-effort — the 204 response does not guarantee the worker received or
-    // processed this signal. The worker's periodic reconciliation is the safety net
-    // for missed deliveries (Redis pub/sub has no delivery guarantees).
+    // Best-effort. Redis pub/sub has no delivery guarantees, so the 204 does not mean the worker received or
+    // processed this signal. Nothing reclaims a missed delivery by default. Only when an operator sets
+    // `nomad.candidateSweep.purgeOrphans` (off by default, since it can purge live jobs when a worker's database is
+    // not the authority for the namespace) does the Nomad recovery sweep purge a leftover update candidate job
+    // (`agent-<id>-<8 hex>`) of a deleted agent, once it is older than the stale threshold. It never reclaims a
+    // Nomad `agent-<id>` job or a Docker container.
     if (redisClient) {
       for (const agentId of deletedIds) {
         redisClient.publish(`agent:cleanup:${agentId}`, JSON.stringify({ agentId })).catch((err: unknown) => {
