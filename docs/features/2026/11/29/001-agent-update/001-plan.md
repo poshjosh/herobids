@@ -1,6 +1,6 @@
 # Implementation Plan: Update Agent to Latest Software Version, Keeping Its Workspace
 
-Status: draft for review. Supersedes the Stop-time download and Start-time restore plan in `docs/features/pending/000-agent-workspace-download/001-plan.md`, which is deleted as part of work item R4 (section 12). Parts of that plan are reused (see section 10).
+Status: draft for review. Supersedes the earlier Stop-time download and Start-time restore plan (`docs/features/pending/000-agent-workspace-download/001-plan.md`), which was deleted in work item R4 (section 12) and remains in git history. Parts of that plan are reused (see section 10).
 
 **Revision 2026-12-01 (pending implementation, section 12 items R1 to R5):**
 - **No rollback window.** The replaced runtime is removed at retirement, on both backends. Docker no longer keeps a stopped, renamed copy for 24 hours. The `AGENT_UPDATE_ROLLBACK_WINDOW_MS` setting goes away. Reason: the retained container was never used by any code path (the reverse handover copies from the promoted runtime), there is no user-facing rollback, and it cost one workspace-sized disk layer per updated agent on Docker hosts. Nomad already kept nothing.
@@ -288,7 +288,7 @@ Manual and end to end (disposable environments only, per the existing rollout ga
 
 ## 10. What is reused from the old workspace-download plan
 
-Reused:
+The old plan (Stop-time download, Start-time restore) was deleted and is no longer in the tree. These ideas carry over into this plan:
 
 - Verification philosophy: no silent partial success, explicit errors, no trimming to fit.
 - Authorization per owner and agent, and refusal of cross-owner or stale references.
@@ -341,7 +341,7 @@ Nothing below has been implemented. Implementation starts only after the user gi
   - Nomad: delete after promotion purges the live candidate job.
   - Docker: removes the canonical, candidate and held containers of the agent, and none of another agent's.
   - One runtime failing does not stop the others.
-- **R4 [PENDING]. Housekeeping.**
+- **R4 [DONE]. Housekeeping.** (Old plan deleted; no rollback-window mentions found in `infra/hetzner/docs` or `docs/`.)
   - Delete `docs/features/pending/000-agent-workspace-download/001-plan.md`. `git grep "agent-workspace-download"` (checked 2026-12-01) finds only this plan, so no other reference needs fixing. Re-run it just before deleting.
   - Check `infra/hetzner/docs` and `docs/` for mentions of the rollback window or `AGENT_UPDATE_ROLLBACK_WINDOW_MS`.
 - **N1 [PENDING]. Wire the update orchestrator on Nomad.** Found while reviewing R0: `AgentUpdateOrchestrator` and its poll are created only inside the Docker branch of `apps/worker/src/index.ts`, so on Nomad a requested update is never executed. Scope:
@@ -410,3 +410,8 @@ Non-blocking findings from code reviews. Grouped by item.
 - LOW: for the suffixed Nomad form (`agent-<id>-<8hex>`), require Meta `herobids.agentId === agentId`. Today an absent Meta passes on the name match alone.
 - LOW: add the empty-`agentId` guard to the Docker removal, as Nomad has.
 - LOW: add a Docker test where the fake daemon ignores the label filter and returns another agent's container, to exercise the client-side label check. Add a test for "delete wins a race with an in-flight update".
+
+### R4 (housekeeping)
+- MEDIUM: section 8.4 does not say how symlinks, hard links, devices, sockets, empty directories, ownership and setuid/setgid bits are handled in the copy. The old plan required rejecting unsafe links and special entries and dropping host ownership and setuid bits. The manifest covers regular files only, so a dropped link or empty directory passes verification while section 9 promises "no automatic exclusions". Add a rule to 8.4 and either extend the manifest or state that it does not compare them. Verify tar extraction flags (`--no-same-owner`, mode handling) in the round trip (R5).
+- MEDIUM: the plan does not say what happens to documents when the old session ends and the promoted session id takes over. `AgentSessionManager` refreshes live documents and `cleanupSessionDocuments` resets documents to staged when a session ends, which could re-materialize over the copied `docs/`. Not traced to a confirmed bug. State the intended behaviour in 8.4 or section 13, add a test in R5, and narrow the section 10 "not carried over" wording to upload-time document conflict handling.
+- LOW: section 9 has no step to measure memory, disk and network during concurrent transfers (the old plan had one).
