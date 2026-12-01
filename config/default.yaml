@@ -94,7 +94,6 @@ agentApprovals:
 
 # In-place agent runtime update (Phase 3). Override via env vars.
 agentUpdate:
-  quiesceTimeoutMs: 60000            # max wait for the source to acknowledge the freeze — override: AGENT_UPDATE_QUIESCE_TIMEOUT_MS
   rollbackWindowMs: 86400000         # 24h — retired source kept stopped for rollback before removal — override: AGENT_UPDATE_ROLLBACK_WINDOW_MS
 
 # Agent-created agents (001-agent-creating-agents §3). Plan-level childAgentLimitCeiling is

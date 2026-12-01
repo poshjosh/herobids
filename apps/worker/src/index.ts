@@ -447,7 +447,6 @@ const agentRuntimeLauncher = await (async () => {
       runtimeBackend,
       buildCandidateConfig: (candidateSessionId, updateShortId, image) =>
         sessionManager.buildUpdateCandidateConfig(candidateSessionId, updateShortId, image),
-      quiesceTimeoutMs: appConfig.agentUpdate.quiesceTimeoutMs,
       rollbackWindowMs: appConfig.agentUpdate.rollbackWindowMs,
     });
     return new AgentRuntimeLauncher({

@@ -128,7 +128,8 @@ export async function computeTarWorkspaceManifest(
 
   for (;;) {
     const header = await reader.take(BLOCK);
-    if (header.length === 0) break;
+    // EOF before the end-of-archive marker means the stream was cut at a block boundary.
+    if (header.length === 0) throw new Error('workspace archive truncated: missing end-of-archive marker');
     if (header.length < BLOCK) throw new Error('workspace archive truncated');
     // Two zero blocks mark end of archive. A single zero block is treated the same way.
     if (header.every((byte) => byte === 0)) break;

@@ -501,27 +501,6 @@ export class DockerAgentManager {
   }
 
   /**
-   * Freeze a container's processes (cgroup freezer via `POST /containers/{id}/pause`).
-   * A 409 (already paused) is a failure: the caller must not assume it froze the container.
-   */
-  async freezeContainer(containerRef: string): Promise<void> {
-    const res = await this.dockerRequest('POST', `/containers/${encodeURIComponent(containerRef)}/pause`);
-    if (!res.ok) {
-      throw new Error(`Docker container freeze failed for ${containerRef}: HTTP ${res.status}`);
-    }
-    logger.info({ containerRef }, 'Agent container frozen');
-  }
-
-  /** Resume a frozen container. A 409 (not paused) means it is already running, so this is idempotent. */
-  async thawContainer(containerRef: string): Promise<void> {
-    const res = await this.dockerRequest('POST', `/containers/${encodeURIComponent(containerRef)}/unpause`);
-    if (!res.ok && res.status !== 409) {
-      throw new Error(`Docker container thaw failed for ${containerRef}: HTTP ${res.status}`);
-    }
-    logger.info({ containerRef }, 'Agent container thawed');
-  }
-
-  /**
    * Register a termination listener invoked on every container die detection.
    * Used by {@link DockerRuntimeAdapter} to bridge Docker events into the
    * port-level {@link RuntimePort.onTermination} contract.
@@ -552,7 +531,7 @@ export class DockerAgentManager {
       for (const c of containers) {
         const agentId = c.Labels['herobids.agentId'];
         if (!agentId) continue;
-        // A paused container is a frozen update source, so it is still owned by its agent.
+        // A paused container is still owned by its agent, so it is not reclaimed.
         if (c.State === 'running' || c.State === 'paused') {
           runningAgentIds.add(agentId);
         } else if (c.State === 'exited' || c.State === 'dead') {

@@ -102,14 +102,6 @@ export class StubRuntimeAdapter implements RuntimePort {
     return err(notImplementedRuntimeError('retire'));
   }
 
-  async freeze(): Promise<Result<never, RuntimeError>> {
-    return err(notImplementedRuntimeError('freeze'));
-  }
-
-  async thaw(): Promise<Result<never, RuntimeError>> {
-    return err(notImplementedRuntimeError('thaw'));
-  }
-
   async rename(): Promise<Result<never, RuntimeError>> {
     return err(notImplementedRuntimeError('rename'));
   }

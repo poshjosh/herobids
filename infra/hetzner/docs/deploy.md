@@ -73,8 +73,9 @@ the first failure and changes nothing until step 4:
    `setup-env.sh`, recreates the worker (`docker compose up -d --force-recreate --no-deps
    worker`; a plain `restart` does not re-read the env file) and confirms the worker
    reports the new value.
-5. Asks whether to relaunch the running agents (`--relaunch` / `--no-relaunch` skip the
-   question). Running agents keep their old image until relaunched. Live-mode agents are
+5. Asks whether to relaunch the running agents (`--no-relaunch` skips the question). A
+   relaunch discards each agent's workspace, so `--relaunch` is refused unless
+   `--discard-workspaces` is also given. Running agents keep their old image until relaunched. Live-mode agents are
    skipped; relaunch them deliberately with
    `maintenance-restart-from-local.sh --env <env> --skip-deploy --include-live`.
 

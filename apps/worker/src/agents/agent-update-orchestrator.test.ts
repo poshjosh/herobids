@@ -34,7 +34,7 @@ type UpdateRow = {
   meta: Record<string, unknown>;
 };
 
-const PRE_PROMOTION = ['requested', 'quiescing', 'starting_candidate', 'transferring', 'verifying'];
+const PRE_PROMOTION = ['requested', 'starting_candidate', 'transferring', 'verifying'];
 const TERMINAL = ['done', 'failed', 'cancelled', 'update_failed'];
 const CURRENT = ['starting', 'launching', 'running', 'unhealthy'];
 
@@ -42,11 +42,10 @@ const CURRENT = ['starting', 'launching', 'running', 'unhealthy'];
 function makeRepository() {
   const sessions = new Map<string, Session>();
   const updates = new Map<string, UpdateRow>();
-  const agent = { status: 'active', pauseReason: null as string | null };
   let seq = 0;
 
   const repo = {
-    sessions, updates, agent,
+    sessions, updates,
     createSession: vi.fn(async (input: { agentId: string; status: string }) => {
       const id = `sess-${++seq}`;
       sessions.set(id, { id, agentId: input.agentId, status: input.status, runtimeRef: null, imageDigest: null });
@@ -59,18 +58,6 @@ function makeRepository() {
     getSession: vi.fn(async (id: string) => sessions.get(id) ?? null),
     getCurrentSession: vi.fn(async (agentId: string) =>
       [...sessions.values()].find((s) => s.agentId === agentId && CURRENT.includes(s.status)) ?? null),
-    pauseAgentForUpdate: vi.fn(async () => {
-      if (agent.status !== 'active') return false;
-      agent.status = 'paused';
-      agent.pauseReason = 'software_update';
-      return true;
-    }),
-    resumeAfterUpdate: vi.fn(async () => {
-      if (agent.status !== 'paused' || agent.pauseReason !== 'software_update') return false;
-      agent.status = 'active';
-      agent.pauseReason = null;
-      return true;
-    }),
     promoteStandbySession: vi.fn(async (input: { fromSessionId: string; toSessionId: string; imageDigest: string; runtimeRef: string }) => {
       const from = sessions.get(input.fromSessionId);
       if (!from) return { ok: false as const, reason: 'stale_from_session' };
@@ -145,8 +132,6 @@ function makeRuntime(workspaces: Map<string, typeof ENTRY[]>) {
       workspaces.set(dst, [...(workspaces.get(src) ?? [])]);
       return ok({ bytes: 10 });
     }),
-    freeze: vi.fn(async () => ok(undefined)),
-    thaw: vi.fn(async () => ok(undefined)),
     stop: vi.fn(async () => ok(undefined)),
     retire: vi.fn(async (ref: string, name: string) => {
       workspaces.set(name, workspaces.get(ref) ?? []);
@@ -166,7 +151,7 @@ function makeRuntime(workspaces: Map<string, typeof ENTRY[]>) {
   };
 }
 
-function setup(options: { quiesceTimeoutMs?: number; workspaceQuotaBytes?: number; runtimeBackend?: string } = {}) {
+function setup(options: { workspaceQuotaBytes?: number; runtimeBackend?: string } = {}) {
   const workspaces = new Map<string, typeof ENTRY[]>();
   const repository = makeRepository();
   const runtime = makeRuntime(workspaces);
@@ -179,7 +164,6 @@ function setup(options: { quiesceTimeoutMs?: number; workspaceQuotaBytes?: numbe
     repository: repository as never,
     redis: redis as never,
     buildCandidateConfig,
-    quiesceTimeoutMs: options.quiesceTimeoutMs ?? 5_000,
     rollbackWindowMs: ROLLBACK_WINDOW_MS,
     workspaceQuotaBytes: options.workspaceQuotaBytes !== undefined ? () => options.workspaceQuotaBytes! : undefined,
     runtimeBackend: options.runtimeBackend ?? 'docker',
@@ -210,7 +194,6 @@ describe('AgentUpdateOrchestrator', () => {
     expect(final?.promotedSessionId).toBeTruthy();
     expect(final?.targetImageDigest).toBe(NEW_DIGEST);
     expect(final?.rollbackUntil!.getTime()).toBeGreaterThan(Date.now() + ROLLBACK_WINDOW_MS - 60_000);
-    expect(ctx.repository.agent.status).toBe('active');
   });
 
   it('refuses a second update while one is in flight for the same agent (single-flight)', async () => {
@@ -226,7 +209,7 @@ describe('AgentUpdateOrchestrator', () => {
     });
   });
 
-  it('cancels a requested update before promotion without pausing or freezing the agent', async () => {
+  it('cancels a requested update before promotion without starting a candidate', async () => {
     const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
     if (!created.ok) throw new Error('setup failed');
     const cancelled = await ctx.orchestrator.cancelUpdate(created.data.id, 'user-1');
@@ -235,8 +218,7 @@ describe('AgentUpdateOrchestrator', () => {
     const final = await ctx.orchestrator.executeUpdate(created.data.id);
 
     expect(final?.state).toBe('cancelled');
-    expect(ctx.repository.pauseAgentForUpdate).not.toHaveBeenCalled();
-    expect(ctx.runtime.freeze).not.toHaveBeenCalled();
+    expect(ctx.runtime.startCandidate).not.toHaveBeenCalled();
   });
 
   it('honours a cancel that arrives during verification and aborts before promotion', async () => {
@@ -258,7 +240,6 @@ describe('AgentUpdateOrchestrator', () => {
 
     expect(final?.state).toBe('cancelled');
     expect(ctx.repository.promoteStandbySession).not.toHaveBeenCalled();
-    expect(ctx.repository.agent.status).toBe('active');
   });
 
   it('polls a requested update once: claims it, runs it, and skips it on the next tick', async () => {
@@ -275,7 +256,7 @@ describe('AgentUpdateOrchestrator', () => {
     expect(ctx.repository.updates.get(created.data.id)!.meta['claimedAt']).toBeTruthy();
   });
 
-  it('ends a requested update that was cancelled before the poll claimed it, without quiescing', async () => {
+  it('ends a requested update that was cancelled before the poll claimed it', async () => {
     const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
     if (!created.ok) throw new Error('setup failed');
     await ctx.orchestrator.cancelUpdate(created.data.id, 'user-1');
@@ -285,8 +266,7 @@ describe('AgentUpdateOrchestrator', () => {
 
     expect(execute).not.toHaveBeenCalled();
     expect(ctx.repository.updates.get(created.data.id)!.state).toBe('cancelled');
-    expect(ctx.repository.pauseAgentForUpdate).not.toHaveBeenCalled();
-    expect(ctx.runtime.freeze).not.toHaveBeenCalled();
+    expect(ctx.runtime.startCandidate).not.toHaveBeenCalled();
   });
 
   it('refuses to cancel once the update has promoted', async () => {
@@ -302,38 +282,7 @@ describe('AgentUpdateOrchestrator', () => {
     });
   });
 
-  it('times out quiescing, leaves the workspace unchanged, and resumes the agent', async () => {
-    ctx = setup({ quiesceTimeoutMs: 20 });
-    ctx.runtime.freeze.mockImplementationOnce(() => new Promise(() => undefined) as never);
-    const before = JSON.stringify([...ctx.workspaces.entries()]);
-    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
-    if (!created.ok) throw new Error('setup failed');
-
-    const final = await ctx.orchestrator.executeUpdate(created.data.id);
-
-    expect(final?.state).toBe('failed');
-    expect(final?.failureReason).toBe('agent.update_quiescence_timeout');
-    expect(ctx.runtime.transferWorkspace).not.toHaveBeenCalled();
-    expect(ctx.repository.promoteStandbySession).not.toHaveBeenCalled();
-    expect(JSON.stringify([...ctx.workspaces.entries()])).toBe(before);
-    expect(ctx.repository.agent.status).toBe('active');
-  });
-
-  it('thaws a freeze that lands after the quiescence timeout', async () => {
-    ctx = setup({ quiesceTimeoutMs: 20 });
-    let landLateFreeze: (value: unknown) => void = () => undefined;
-    ctx.runtime.freeze.mockImplementationOnce(() => new Promise((resolve) => { landLateFreeze = resolve; }) as never);
-    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
-    if (!created.ok) throw new Error('setup failed');
-
-    await ctx.orchestrator.executeUpdate(created.data.id);
-    landLateFreeze({ ok: true, data: undefined });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(ctx.runtime.thaw).toHaveBeenCalledWith(CANONICAL);
-  });
-
-  it('refuses an oversized workspace before quiescing, and never pauses or freezes', async () => {
+  it('refuses an oversized workspace before starting a candidate', async () => {
     ctx = setup({ workspaceQuotaBytes: 5 });
     const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
     if (!created.ok) throw new Error('setup failed');
@@ -342,9 +291,56 @@ describe('AgentUpdateOrchestrator', () => {
 
     expect(final?.state).toBe('failed');
     expect(final?.failureReason).toBe('agent.update_workspace_too_large');
-    expect(ctx.repository.pauseAgentForUpdate).not.toHaveBeenCalled();
-    expect(ctx.runtime.freeze).not.toHaveBeenCalled();
     expect(ctx.runtime.startCandidate).not.toHaveBeenCalled();
+    expect(ctx.runtime.transferWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('fails with agent.update_agent_busy when the agent writes during the copy, without retrying', async () => {
+    ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
+      ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);
+      ctx.workspaces.set(src, [...(ctx.workspaces.get(src) ?? []), { ...ENTRY, path: 'notes/written-mid-copy.md' }]);
+      return { ok: true as const, data: { bytes: 10 } };
+    });
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(final?.state).toBe('failed');
+    expect(final?.failureReason).toBe('agent.update_agent_busy');
+    expect(ctx.runtime.transferWorkspace).toHaveBeenCalledTimes(1);
+    expect(ctx.runtime.startCandidate).toHaveBeenCalledTimes(1);
+    expect(ctx.repository.promoteStandbySession).not.toHaveBeenCalled();
+    expect(ctx.repository.sessions.get('sess-old')!.status).toBe('running');
+  });
+
+  it('retries a failed copy once with a clean candidate and completes', async () => {
+    ctx.runtime.transferWorkspace.mockImplementationOnce(async () => ({
+      ok: false as const, error: { code: 'docker.copy_failed', message: 'copy interrupted' },
+    }));
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(final?.state).toBe('done');
+    expect(ctx.runtime.startCandidate).toHaveBeenCalledTimes(2);
+    expect(ctx.runtime.discardCandidate).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails with agent.update_workspace_transfer_failed when the copy fails twice', async () => {
+    ctx.runtime.transferWorkspace.mockImplementation(async () => ({
+      ok: false as const, error: { code: 'docker.copy_failed', message: 'copy refused' },
+    }));
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(final?.state).toBe('failed');
+    expect(final?.failureReason).toBe('agent.update_workspace_transfer_failed');
+    expect(ctx.runtime.transferWorkspace).toHaveBeenCalledTimes(2);
+    expect(ctx.repository.promoteStandbySession).not.toHaveBeenCalled();
   });
 
   it('reverse-hands over to the previous digest when the forward rename fails after promotion', async () => {
@@ -371,7 +367,9 @@ describe('AgentUpdateOrchestrator', () => {
     const rollback = ctx.repository.sessions.get(final!.rollbackSessionId!);
     expect(rollback?.imageDigest).toBe(OLD_DIGEST);
     expect(rollback?.status).toBe('running');
-    expect(ctx.repository.agent.status).toBe('active');
+    expect(ctx.runtime.startCandidate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ updateShortId: expect.stringMatching(/^[0-9a-f]{8}$/) }),
+    );
   });
 
   it('reports update_failed and keeps the old runtime when the reverse handover also fails', async () => {
@@ -383,8 +381,6 @@ describe('AgentUpdateOrchestrator', () => {
 
     expect(final?.state).toBe('update_failed');
     expect(final?.failureReason).toBe('reverse_failed');
-    expect(ctx.repository.agent.status).toBe('active');
-    expect(ctx.repository.agent.pauseReason).toBeNull();
     expect(final?.meta['errorStage']).toBe('rename');
     expect(final?.meta).not.toHaveProperty('errorMessage');
     expect(logError).toHaveBeenCalledWith(
@@ -454,39 +450,28 @@ describe('AgentUpdateOrchestrator', () => {
     expect(isAgentUpdateLive(created.data.id)).toBe(false);
   });
 
-  it('keeps a user pause in place when the reverse handover fails after the user paused the agent', async () => {
-    ctx.runtime.rename.mockImplementation(async () => ({ ok: false as const, error: { code: 'docker.rename_failed', message: 'rename refused' } }));
-    // The first freeze is the forward handover's; the second is the reverse's. The user pauses mid-reverse and the freeze fails.
-    let freezeCalls = 0;
-    ctx.runtime.freeze.mockImplementation(async () => {
-      freezeCalls += 1;
-      if (freezeCalls === 1) return { ok: true as const, data: undefined };
-      ctx.repository.agent.status = 'paused';
-      ctx.repository.agent.pauseReason = 'user';
-      return { ok: false as const, error: { code: 'docker.freeze_failed', message: 'freeze refused' } };
-    });
-    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
-    if (!created.ok) throw new Error('setup failed');
-
-    const final = await ctx.orchestrator.executeUpdate(created.data.id);
-
-    expect(final?.state).toBe('update_failed');
-    expect(final?.failureReason).toBe('reverse_failed');
-    expect(ctx.repository.agent.status).toBe('paused');
-    expect(ctx.repository.agent.pauseReason).toBe('user');
-  });
-
-  it('leaves the source frozen through a failed retire and never thaws it after promotion', async () => {
+  it('falls back to stop when retire fails after promotion, and still completes', async () => {
     ctx.runtime.retire.mockImplementation(async () => ({ ok: false as const, error: { code: 'docker.retire_failed', message: 'docker down' } }));
     const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
     if (!created.ok) throw new Error('setup failed');
 
     const final = await ctx.orchestrator.executeUpdate(created.data.id);
 
-    expect(ctx.runtime.freeze).toHaveBeenCalledWith(CANONICAL);
     expect(ctx.runtime.stop).toHaveBeenCalledWith(CANONICAL);
-    expect(ctx.runtime.thaw).not.toHaveBeenCalled();
     expect(final?.state).toBe('done');
+    expect(final?.meta['sourceStillRunning']).toBe(false);
+  });
+
+  it('completes as done with sourceStillRunning when both retire and stop fail after promotion', async () => {
+    ctx.runtime.retire.mockImplementation(async () => ({ ok: false as const, error: { code: 'docker.retire_failed', message: 'docker down' } }));
+    ctx.runtime.stop.mockImplementation(async () => ({ ok: false as const, error: { code: 'docker.stop_failed', message: 'docker down' } }));
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(final?.state).toBe('done');
+    expect(final?.meta['sourceStillRunning']).toBe(true);
   });
 
   it('fails closed as update_failed when the done transition loses its compare-and-set', async () => {
@@ -507,7 +492,7 @@ describe('AgentUpdateOrchestrator', () => {
     let hideOnce = true;
     ctx.repository.getAgentUpdate.mockImplementation(async (id: string) => {
       const row = await realGet(id);
-      if (row?.state === 'resuming' && hideOnce) {
+      if (row?.state === 'retiring' && hideOnce) {
         hideOnce = false;
         return null;
       }
@@ -537,7 +522,6 @@ describe('AgentUpdateOrchestrator', () => {
 
   it('refuses an update for a stopped agent with agent.update_not_running and no writes or runtime calls', async () => {
     ctx.repository.sessions.get('sess-old')!.status = 'stopped';
-    ctx.repository.agent.status = 'stopped';
 
     const result = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
 
@@ -548,7 +532,7 @@ describe('AgentUpdateOrchestrator', () => {
     expect(ctx.repository.updates.size).toBe(0);
     for (const write of [
       'createAgentUpdate', 'transitionAgentUpdate', 'requestAgentUpdateCancel', 'createSession', 'updateSession',
-      'promoteStandbySession', 'pauseAgentForUpdate', 'resumeAfterUpdate',
+      'promoteStandbySession',
     ] as const) {
       expect(ctx.repository[write]).not.toHaveBeenCalled();
     }

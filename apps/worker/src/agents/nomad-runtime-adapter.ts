@@ -10,10 +10,22 @@ import type {
   RuntimeStartupObservation,
   RuntimeStatus,
   RuntimeStopOptions,
+  RuntimeCandidateLaunchConfig,
+  WorkspaceManifestEntry,
+  WorkspaceTransferResult,
 } from '@herobids/domain';
 import { ok, err, type Result } from '@herobids/domain';
-import { RUNTIME_ERROR_CODES, notImplementedRuntimeError } from '@herobids/domain';
+import { RUNTIME_ERROR_CODES } from '@herobids/domain';
 import { NomadClient as NomadClientImpl } from './nomad-client.js';
+import {
+  ByteCapExceededError,
+  capByteStream,
+  execInAllocation as defaultExecInAllocation,
+  type NomadExecOptions,
+  type NomadExecSession,
+} from './nomad-exec.js';
+import { computeTarWorkspaceManifest } from './workspace-manifest.js';
+import { getWorkspaceQuotaBytes } from '../tools/file-limits.js';
 import { createLogger } from '../logger.js';
 
 const logger = createLogger('nomad-runtime-adapter');
@@ -72,6 +84,8 @@ export interface NomadRuntimeAdapterConfig {
   };
   /** Interval (ms) between termination polls. */
   terminationPollIntervalMs?: number;
+  /** Exec transport override for tests. Defaults to the Nomad exec websocket. */
+  execInAllocation?: (options: NomadExecOptions) => Promise<NomadExecSession>;
   /** Nomad API request timeout in ms. */
   requestTimeoutMs?: number;
   /**
@@ -151,8 +165,38 @@ function nanosToDate(nanos: unknown): Date | null {
   return Number.isFinite(date.getTime()) ? date : null;
 }
 
+/** Candidate jobs are `agent-<agentId>-<updateShortId>`. Agent IDs are UUIDs and the short ID is 8 hex. */
+const CANDIDATE_JOB_PATTERN =
+  /^agent-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[0-9a-f]{8}$/i;
+const UPDATE_SHORT_ID_PATTERN = /^[0-9a-f]{8}$/i;
+const UPDATE_SHORT_ID_LENGTH = 8;
+
+function candidateJobId(agentId: string, updateShortId: string): string {
+  return `${AGENT_JOB_PREFIX}${agentId}-${updateShortId}`;
+}
+
+function isCandidateJobId(jobId: string): boolean {
+  return CANDIDATE_JOB_PATTERN.test(jobId);
+}
+
+/** Task name used by the agent job spec. Exec and workspace reads target it. */
+const AGENT_TASK_NAME = 'agent';
+/** Workspace transfers and manifests stream the whole tree, so they get the same deadline as Docker. */
+const WORKSPACE_EXEC_TIMEOUT_MS = 10 * 60 * 1000;
+/** Headroom over the workspace quota for tar headers and padding. */
+const TAR_OVERHEAD_BYTES = 64 * 1024 * 1024;
+/** Hard ceiling, kept below 2^31 (the signed 32-bit limit) for safe offset and size handling in tar tooling. */
+const WORKSPACE_TRANSFER_HARD_CAP_BYTES = 2_000_000_000;
+
+/** Largest tar stream accepted for a workspace. Derived from the workspace quota. */
+function workspaceTransferCapBytes(): number {
+  return Math.min(getWorkspaceQuotaBytes() + TAR_OVERHEAD_BYTES, WORKSPACE_TRANSFER_HARD_CAP_BYTES);
+}
+
 function agentIdFromJobId(jobId: string): string | null {
   if (!jobId.startsWith(AGENT_JOB_PREFIX)) return null;
+  // Candidates are not the live agent. Returning null keeps listing and reconcile from treating them as one.
+  if (isCandidateJobId(jobId)) return null;
   return jobId.slice(AGENT_JOB_PREFIX.length);
 }
 
@@ -387,9 +431,11 @@ export class NomadRuntimeAdapter implements RuntimePort {
   private readonly requestTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly client: NomadClientImpl;
+  private readonly execInAllocation: (options: NomadExecOptions) => Promise<NomadExecSession>;
 
   constructor(config: NomadRuntimeAdapterConfig) {
     this.config = config;
+    this.execInAllocation = config.execInAllocation ?? defaultExecInAllocation;
     this.nomadAddr = config.nomadAddr.replace(/\/+$/, ''); // strip trailing slashes
     this.requestTimeoutMs = config.requestTimeoutMs ?? 10_000;
     this.pollIntervalMs = config.terminationPollIntervalMs ?? 30_000;
@@ -729,7 +775,7 @@ export class NomadRuntimeAdapter implements RuntimePort {
       const results: RuntimeInspectResult[] = [];
 
       for (const job of jobs) {
-        const agentId = agentIdFromJobId(job.ID);
+        const agentId = this.agentIdForJob(job.ID);
         if (!agentId) continue;
 
         // Determine status from job summary when possible (avoids N+1 allocation lookups)
@@ -765,7 +811,7 @@ export class NomadRuntimeAdapter implements RuntimePort {
       const actualJobs = new Map<string, NomadJobListEntry>();
 
       for (const job of jobs) {
-        const agentId = agentIdFromJobId(job.ID);
+        const agentId = this.agentIdForJob(job.ID);
         if (agentId) {
           actualJobs.set(agentId, job);
         }
@@ -788,8 +834,8 @@ export class NomadRuntimeAdapter implements RuntimePort {
         });
 
       // Update local tracking from actual state
-      for (const [agentId] of actualJobs) {
-        const jobId = agentJobId(agentId);
+      for (const [agentId, job] of actualJobs) {
+        const jobId = job.ID;
         if (!this.knownAllocations.has(jobId)) {
           // Discovered a running job we didn't know about — track it
           this.knownAllocations.set(jobId, {
@@ -818,38 +864,240 @@ export class NomadRuntimeAdapter implements RuntimePort {
     }
   }
 
-  /** Update seam is Docker-only until Phase 4 (Nomad). */
-  async startCandidate(): Promise<Result<never, RuntimeError>> {
-    return err(notImplementedRuntimeError('startCandidate'));
+  /**
+   * Launch an update candidate as `agent-<agentId>-<updateShortId>`. It runs in standby with
+   * the resolved digest image and is never tracked as the live agent. Attempts stay at 0.
+   */
+  async startCandidate(
+    config: RuntimeCandidateLaunchConfig,
+  ): Promise<Result<RuntimeHandle, RuntimeError>> {
+    if (!UPDATE_SHORT_ID_PATTERN.test(config.updateShortId)) {
+      return err({
+        code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
+        message: 'Update candidate short id must be 8 hex characters',
+      });
+    }
+    const digest = digestFromImageRef(config.image);
+    if (!digest) {
+      return err({
+        code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
+        message: 'Update candidate requires a digest-pinned image',
+      });
+    }
+
+    try {
+      const jobId = candidateJobId(config.agentId, config.updateShortId);
+      const spec = buildNomadJobSpec(config, this.config);
+      spec.Job.ID = jobId;
+      spec.Job.Name = jobId;
+      // buildNomadJobSpec ignores config.mode. Docker signals standby through this env, so set it here.
+      spec.Job.TaskGroups[0]!.Tasks[0]!.Env = {
+        ...config.env,
+        AGENT_RUNTIME_MODE: 'standby',
+      };
+
+      const response = await this.nomadRequest(this._jobPath(jobId), {
+        method: 'PUT',
+        body: JSON.stringify(spec),
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        throw new NomadApiError(
+          `Nomad PUT /v1/job/${jobId} failed (${response.status}): ${body}`,
+          response.status,
+        );
+      }
+
+      logger.info({ jobId, agentId: config.agentId }, 'Update candidate job submitted');
+      return ok({
+        runtimeId: jobId,
+        agentId: config.agentId,
+        sessionId: config.sessionId,
+        startedAt: new Date().toISOString(),
+        imageRef: config.image,
+        imageDigest: digest,
+        runtimeRef: jobId,
+      });
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
+        message: error instanceof Error ? error.message : 'Update candidate launch failed',
+      });
+    }
   }
 
-  async transferWorkspace(): Promise<Result<never, RuntimeError>> {
-    return err(notImplementedRuntimeError('transferWorkspace'));
+  /**
+   * Stream `/workspace` out of the source allocation into the candidate allocation.
+   * T2: `tar` runs inside the source and its stdout is piped into `tar -x` in the candidate,
+   * with backpressure end to end. Nothing is buffered as a whole. The caller compares manifests
+   * afterwards, so a truncated stream fails the update.
+   */
+  async transferWorkspace(
+    sourceRuntimeRef: string,
+    candidateRuntimeRef: string,
+  ): Promise<Result<WorkspaceTransferResult, RuntimeError>> {
+    const sourceJob = toJobId(sourceRuntimeRef);
+    const candidateJob = toJobId(candidateRuntimeRef);
+    const capBytes = workspaceTransferCapBytes();
+    let source: NomadExecSession | null = null;
+    let target: NomadExecSession | null = null;
+
+    try {
+      const sourceAlloc = await this.findRunningAllocation(sourceJob);
+      const candidateAlloc = await this.findRunningAllocation(candidateJob);
+      source = await this.execInAllocation({
+        ...this.execBase(sourceAlloc.ID),
+        command: ['tar', '-cf', '-', '-C', '/', 'workspace'],
+      });
+      // Extract into /workspace with the leading `workspace/` component stripped. Extracting the
+      // archive root with `-C /` replaces the top-level directory and ends the exec session.
+      // tar stops at the end-of-archive marker and leaves trailing padding unread, so the shell
+      // drains stdin after tar. Otherwise the session can close before the last writes land.
+      // The exit status is still tar's, so a truncated stream fails here.
+      target = await this.execInAllocation({
+        ...this.execBase(candidateAlloc.ID),
+        command: ['sh', '-c', 'cd /workspace && tar -xf - --strip-components=1; rc=$?; cat >/dev/null; exit $rc'],
+      });
+
+      let bytes = 0;
+      for await (const chunk of capByteStream(source.stdout, capBytes)) {
+        bytes += chunk.length;
+        await target.write(chunk);
+      }
+      await target.closeStdin();
+
+      const [sourceExit, targetExit] = await Promise.all([source.exitCode, target.exitCode]);
+      if (sourceExit !== 0 || targetExit !== 0) {
+        throw new Error(`tar exited with source=${sourceExit} candidate=${targetExit}`);
+      }
+
+      logger.info({ sourceJob, candidateJob, bytes }, 'Workspace transferred to update candidate');
+      return ok({ bytes });
+    } catch (error) {
+      source?.close();
+      target?.close();
+      await this.discardCandidate(candidateRuntimeRef).catch(() => undefined);
+      if (error instanceof ByteCapExceededError) {
+        logger.error({ sourceJob, capBytes }, 'Workspace exceeds transfer cap');
+        return err({
+          code: RUNTIME_ERROR_CODES.WORKSPACE_TOO_LARGE,
+          message: `Workspace exceeds the ${capBytes} byte transfer cap`,
+          context: { capBytes },
+        });
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error({ sourceJob, candidateJob }, 'Workspace transfer failed');
+      return err({
+        code: RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED,
+        message: `Workspace transfer failed: ${message}`,
+      });
+    }
   }
 
-  async computeWorkspaceManifest(): Promise<Result<never, RuntimeError>> {
-    return err(notImplementedRuntimeError('computeWorkspaceManifest'));
+  /**
+   * Manifest of `/workspace` in a running allocation. It reads the same `tar` stream the
+   * transfer uses, so source and candidate are hashed identically. Any tar failure or
+   * truncated archive is an error and never an empty manifest.
+   */
+  async computeWorkspaceManifest(
+    runtimeRef: string,
+  ): Promise<Result<WorkspaceManifestEntry[], RuntimeError>> {
+    const jobId = toJobId(runtimeRef);
+    const capBytes = workspaceTransferCapBytes();
+    let session: NomadExecSession | null = null;
+
+    try {
+      const alloc = await this.findRunningAllocation(jobId);
+      session = await this.execInAllocation({
+        ...this.execBase(alloc.ID),
+        command: ['tar', '-cf', '-', '-C', '/', 'workspace'],
+      });
+      const entries = await computeTarWorkspaceManifest(capByteStream(session.stdout, capBytes));
+      // The parser stops at end-of-archive. Drop the padding so tar can exit.
+      session.discardStdout();
+      const exitCode = await session.exitCode;
+      if (exitCode !== 0) throw new Error(`tar exited with ${exitCode}`);
+      return ok(entries);
+    } catch (error) {
+      if (error instanceof ByteCapExceededError) {
+        return err({
+          code: RUNTIME_ERROR_CODES.WORKSPACE_TOO_LARGE,
+          message: `Workspace exceeds the ${capBytes} byte transfer cap`,
+          context: { capBytes },
+        });
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return err({
+        code: RUNTIME_ERROR_CODES.WORKSPACE_MANIFEST_FAILED,
+        message: `workspace manifest failed for ${jobId}: ${message}`,
+      });
+    } finally {
+      session?.close();
+    }
   }
 
-  async retire(): Promise<Result<never, RuntimeError>> {
-    return err(notImplementedRuntimeError('retire'));
+  /**
+   * Nomad keeps no retired job: the replaced job is purged. Rollback copies the workspace back from the
+   * promoted job into a fresh candidate on the previous digest, so the old job is not needed.
+   */
+  async retire(runtimeRef: string): Promise<Result<void, RuntimeError>> {
+    return this.stop(runtimeRef);
   }
 
-  async freeze(): Promise<Result<never, RuntimeError>> {
-    return err(notImplementedRuntimeError('freeze'));
+  /**
+   * Nomad jobs cannot be renamed, so the promoted candidate keeps its ID, which is the ref the row stores.
+   * Tracking it here makes list, reconcile and crash detection treat it as the agent's live job.
+   */
+  async rename(runtimeRef: string): Promise<Result<string, RuntimeError>> {
+    const jobId = toJobId(runtimeRef);
+    if (isCandidateJobId(jobId)) {
+      this.knownAllocations.set(jobId, {
+        agentId: jobId.slice(AGENT_JOB_PREFIX.length, -(UPDATE_SHORT_ID_LENGTH + 1)),
+        sessionId: '',
+        status: 'running',
+      });
+    }
+    return ok(runtimeRef);
   }
 
-  async thaw(): Promise<Result<never, RuntimeError>> {
-    return err(notImplementedRuntimeError('thaw'));
+  /** Agent ID for a job: the live job ID, or a promoted candidate this adapter tracks. Standby candidates map to null. */
+  private agentIdForJob(jobId: string): string | null {
+    return agentIdFromJobId(jobId) ?? (isCandidateJobId(jobId) ? (this.knownAllocations.get(jobId)?.agentId ?? null) : null);
   }
 
-  async rename(): Promise<Result<never, RuntimeError>> {
-    return err(notImplementedRuntimeError('rename'));
+  /**
+   * Purge a candidate job. Refuses any non-candidate ID, so a stale or mistaken ref can
+   * never purge the live agent. A missing job counts as already discarded.
+   */
+  async discardCandidate(runtimeRef: string): Promise<Result<void, RuntimeError>> {
+    const jobId = toJobId(runtimeRef);
+    if (!isCandidateJobId(jobId)) {
+      return err({
+        code: RUNTIME_ERROR_CODES.STOP_FAILED,
+        message: `Refusing to discard non-candidate job ${jobId}`,
+      });
+    }
+    try {
+      const response = await this.nomadRequest(this._jobPath(jobId, { purge: 'true' }), {
+        method: 'DELETE',
+      });
+      if (!response.ok && response.status !== 404) {
+        const body = await response.text();
+        throw new NomadApiError(
+          `Nomad DELETE /v1/job/${jobId} failed (${response.status}): ${body}`,
+          response.status,
+        );
+      }
+      logger.info({ jobId }, 'Update candidate discarded');
+      return ok(undefined);
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.STOP_FAILED,
+        message: error instanceof Error ? error.message : 'Candidate discard failed',
+      });
+    }
   }
 
-  async discardCandidate(): Promise<Result<never, RuntimeError>> {
-    return err(notImplementedRuntimeError('discardCandidate'));
-  }
 
   onTermination(handler: RuntimeTerminationHandler): () => void {
     this.terminationHandlers.add(handler);
@@ -931,6 +1179,28 @@ export class NomadRuntimeAdapter implements RuntimePort {
     return (await response.json()) as NomadAllocation[];
   }
 
+  /** The single running allocation of a job. Zero or several is an error, never a guess. */
+  private async findRunningAllocation(jobId: string): Promise<NomadAllocation> {
+    const running = (await this.fetchJobAllocations(jobId)).filter(
+      (alloc) => alloc.ClientStatus === 'running',
+    );
+    if (running.length !== 1) {
+      throw new Error(`expected exactly one running allocation for ${jobId}, found ${running.length}`);
+    }
+    return running[0]!;
+  }
+
+  private execBase(allocId: string): Omit<NomadExecOptions, 'command'> {
+    return {
+      baseUrl: this.nomadAddr,
+      token: this.config.token,
+      namespace: this.config.namespace,
+      allocId,
+      task: AGENT_TASK_NAME,
+      timeoutMs: WORKSPACE_EXEC_TIMEOUT_MS,
+    };
+  }
+
   private async fetchAgentJobs(): Promise<NomadJobListEntry[]> {
     // List all jobs, then filter by prefix client-side.
     // Nomad's prefix filtering happens via ?prefix= but returns all job stubs.
@@ -979,7 +1249,7 @@ export class NomadRuntimeAdapter implements RuntimePort {
 
       for (const job of jobs) {
         seenJobIds.add(job.ID);
-        const agentId = agentIdFromJobId(job.ID);
+        const agentId = this.agentIdForJob(job.ID);
         if (!agentId) continue;
 
         const summary = job.JobSummary?.Children;

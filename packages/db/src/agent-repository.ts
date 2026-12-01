@@ -434,7 +434,7 @@ export async function revokeChatAddress(
 export { AGENT_UPDATE_STATES, type AgentUpdateState } from './schema/agent-updates.js';
 export const AGENT_UPDATE_TERMINAL_STATES: AgentUpdateState[] = ['done', 'failed', 'cancelled', 'update_failed'];
 /** Cancel is allowed only in these states, which are all before the promotion commits (Q6). */
-export const AGENT_UPDATE_PRE_PROMOTION_STATES: AgentUpdateState[] = ['requested', 'quiescing', 'starting_candidate', 'transferring', 'verifying'];
+export const AGENT_UPDATE_PRE_PROMOTION_STATES: AgentUpdateState[] = ['requested', 'starting_candidate', 'transferring', 'verifying'];
 
 export type AgentUpdateRow = typeof agentUpdates.$inferSelect;
 
@@ -559,39 +559,6 @@ export class AgentRepository {
       .returning({ status: agents.status });
     if (updated.length > 0) return 'active';
     return this.getAgentStatus(id);
-  }
-
-  /**
-   * Compare-and-set pause for a software update: moves only an `active` row to
-   * `paused`. Returns false when the row is not active (stopped, user-paused, missing),
-   * in which case nothing is changed.
-   */
-  async pauseAgentForUpdate(id: string): Promise<boolean> {
-    const updated = await this.db.update(agents).set({
-      status: 'paused',
-      pauseState: { reason: 'software_update', requestedBy: 'system', pausedAt: new Date().toISOString() },
-      updatedAt: new Date(),
-    }).where(and(eq(agents.id, id), eq(agents.status, 'active')))
-      .returning({ id: agents.id });
-    return updated.length > 0;
-  }
-
-  /**
-   * Compare-and-set resume after a software-update pause: moves a `paused` row to
-   * `active` only when the pause was placed by `pauseAgentForUpdate`. A stopped
-   * agent or a user pause is left untouched. Returns false when nothing changed.
-   */
-  async resumeAfterUpdate(id: string): Promise<boolean> {
-    const updated = await this.db.update(agents).set({
-      status: 'active',
-      pauseState: null,
-      updatedAt: new Date(),
-    }).where(and(
-      eq(agents.id, id),
-      eq(agents.status, 'paused'),
-      sql`${agents.pauseState}->>'reason' = 'software_update'`,
-    )).returning({ id: agents.id });
-    return updated.length > 0;
   }
 
   /**

@@ -21,16 +21,14 @@ type Container = {
 };
 
 function makeContainers(list: Container[]) {
-  const thawed: string[] = [];
   const stopped: string[] = [];
   const discarded: string[] = [];
   const manager = {
     listAgentContainers: vi.fn(async () => list),
-    thawContainer: vi.fn(async (id: string) => { thawed.push(id); return { ok: true as const, data: undefined }; }),
     stopByContainerId: vi.fn(async (id: string) => { stopped.push(id); return { ok: true as const, data: undefined }; }),
     discardCandidate: vi.fn(async (id: string) => { discarded.push(id); return { ok: true as const, data: undefined }; }),
   };
-  return { manager, thawed, stopped, discarded };
+  return { manager, stopped, discarded };
 }
 
 function makeRepository(options: {
@@ -49,7 +47,6 @@ function makeRepository(options: {
     listPromoteUnknownAgentUpdates: vi.fn(async () => options.promoteUnknown ?? []),
     getActiveAgentUpdate: vi.fn(async (agentId: string) => options.activeOverride?.[agentId] ?? activeRows.find((row) => row.agentId === agentId) ?? null),
     transitionAgentUpdate: vi.fn(async () => true),
-    resumeAfterUpdate: vi.fn(async () => true),
     getCurrentSession: vi.fn(async (agentId: string) => {
       const id = options.currentSessionByAgent?.[agentId];
       return id ? { id } : null;
@@ -61,7 +58,7 @@ function makeRepository(options: {
 describe('sweepAgentContainers', () => {
   it('never touches containers of an agent with an in-flight update', async () => {
     const repository = makeRepository({ inFlightAgents: ['agent-a'] });
-    const { manager, thawed, stopped, discarded } = makeContainers([
+    const { manager, stopped, discarded } = makeContainers([
       { containerId: 'c1', name: 'herobids-agent-agent-a', agentId: 'agent-a', sessionId: 'sess-a', status: 'running' },
       { containerId: 'c2', name: 'herobids-agent-agent-a-12345678', agentId: 'agent-a', sessionId: 'sess-cand', status: 'running' },
     ]);
@@ -69,35 +66,32 @@ describe('sweepAgentContainers', () => {
     const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
 
     expect(counts.skippedInFlight).toBe(2);
-    expect(thawed).toEqual([]);
     expect(stopped).toEqual([]);
     expect(discarded).toEqual([]);
   });
 
-  it('thaws but keeps the current runtime, so a frozen current source never stays frozen', async () => {
+  it('keeps the current runtime and leaves it untouched', async () => {
     const repository = makeRepository({ currentSessionByAgent: { 'agent-b': 'sess-current' } });
-    const { manager, thawed, stopped, discarded } = makeContainers([
+    const { manager, stopped, discarded } = makeContainers([
       { containerId: 'cur', name: 'herobids-agent-agent-b', agentId: 'agent-b', sessionId: 'sess-current', status: 'unknown' },
     ]);
 
     const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
 
-    expect(thawed).toEqual(['cur']);
     expect(stopped).toEqual([]);
     expect(discarded).toEqual([]);
     expect(counts.kept).toBe(1);
   });
 
-  it('thaws and stops a live source retained for rollback, and keeps it stopped', async () => {
+  it('stops a live source retained for rollback, and keeps an already-stopped one', async () => {
     const repository = makeRepository({ currentSessionByAgent: { 'agent-c': 'sess-new' }, retainedSessions: ['sess-old'] });
-    const { manager, thawed, stopped, discarded } = makeContainers([
+    const { manager, stopped, discarded } = makeContainers([
       { containerId: 'old', name: 'herobids-agent-agent-c-retired-abcd1234', agentId: 'agent-c', sessionId: 'sess-old', status: 'running' },
       { containerId: 'oldStopped', name: 'herobids-agent-agent-c-retired-ffff0000', agentId: 'agent-c', sessionId: 'sess-old', status: 'stopped' },
     ]);
 
     await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
 
-    expect(thawed).toEqual(['old']);
     expect(stopped).toEqual(['old']);
     expect(discarded).toEqual([]);
   });
@@ -130,23 +124,22 @@ describe('sweepAgentContainers', () => {
 
   it('skips containers that carry no session label without touching them', async () => {
     const repository = makeRepository({});
-    const { manager, thawed, stopped, discarded } = makeContainers([
+    const { manager, stopped, discarded } = makeContainers([
       { containerId: 'unlabelled', name: 'herobids-agent-agent-f', agentId: 'agent-f', sessionId: null, status: 'running' },
     ]);
 
     const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
 
     expect(counts.skippedNoSession).toBe(1);
-    expect(thawed).toEqual([]);
     expect(stopped).toEqual([]);
     expect(discarded).toEqual([]);
   });
   it('skips a container whose update started after the listing was read (no stale snapshot)', async () => {
     const repository = makeRepository({
       nonTerminalListing: [],
-      activeOverride: { 'agent-j': { id: 'u-late', agentId: 'agent-j', state: 'quiescing', updatedAt: FRESH } },
+      activeOverride: { 'agent-j': { id: 'u-late', agentId: 'agent-j', state: 'requested', updatedAt: FRESH } },
     });
-    const { manager, thawed, stopped, discarded } = makeContainers([
+    const { manager, stopped, discarded } = makeContainers([
       { containerId: 'late', name: 'herobids-agent-agent-j-cafe0000', agentId: 'agent-j', sessionId: 'sess-j', status: 'running' },
     ]);
 
@@ -155,10 +148,9 @@ describe('sweepAgentContainers', () => {
     expect(counts.skippedInFlight).toBe(1);
     expect(discarded).toEqual([]);
     expect(stopped).toEqual([]);
-    expect(thawed).toEqual([]);
   });
 
-  it('thaws a replaced source frozen by a stale abandoned update, but leaves a fresh live update alone', async () => {
+  it('leaves containers of a stale non-terminal update alone, since recovery must fail the row first', async () => {
     const repository = makeRepository({
       currentSessionByAgent: { 'agent-k': 'sess-new', 'agent-l': 'sess-new-l' },
       retainedSessions: ['sess-old-k', 'sess-old-l'],
@@ -167,43 +159,40 @@ describe('sweepAgentContainers', () => {
         'agent-l': { id: 'u-fresh-l', agentId: 'agent-l', state: 'verifying', updatedAt: FRESH },
       },
     });
-    const { manager, thawed, stopped } = makeContainers([
+    const { manager, stopped, discarded } = makeContainers([
       { containerId: 'oldK', name: 'herobids-agent-agent-k-retired-aaaa1111', agentId: 'agent-k', sessionId: 'sess-old-k', status: 'running' },
       { containerId: 'oldL', name: 'herobids-agent-agent-l-retired-bbbb2222', agentId: 'agent-l', sessionId: 'sess-old-l', status: 'running' },
     ]);
 
-    await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
 
-    expect(thawed).toEqual(['oldK']);
+    expect(counts.skippedInFlight).toBe(2);
     expect(stopped).toEqual([]);
+    expect(discarded).toEqual([]);
   });
 
-  it('thaws a live non-current source whose rollback window has ended before discarding it', async () => {
+  it('discards a live non-current source whose rollback window has ended, without stopping it first', async () => {
     const repository = makeRepository({ currentSessionByAgent: { 'agent-r': 'sess-new-r' } });
-    const { manager, thawed, stopped, discarded } = makeContainers([
+    const { manager, stopped, discarded } = makeContainers([
       { containerId: 'src', name: 'herobids-agent-agent-r-retired-cafe1234', agentId: 'agent-r', sessionId: 'sess-old-r', status: 'running' },
     ]);
 
     const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
 
-    expect(thawed).toEqual(['src']);
     expect(discarded).toEqual(['src']);
     expect(stopped).toEqual([]);
-    expect(counts.thawed).toBe(1);
     expect(counts.discarded).toBe(1);
-    expect(manager.thawContainer.mock.invocationCallOrder[0]).toBeLessThan(manager.discardCandidate.mock.invocationCallOrder[0]);
   });
 });
 
 describe('recoverInterruptedUpdates', () => {
-  it('fails a stale pre-promotion update and resumes its agent', async () => {
+  it('fails a stale pre-promotion update so its candidate can be reclaimed', async () => {
     const repository = makeRepository({ updates: [{ id: 'u-stale', agentId: 'agent-g', state: 'verifying', updatedAt: STALE }] });
 
     const recovered = await recoverInterruptedUpdates(repository as never, NOW);
 
     expect(recovered).toBe(1);
     expect(repository.transitionAgentUpdate).toHaveBeenCalledWith('u-stale', 'verifying', 'failed', { failureReason: 'interrupted' });
-    expect(repository.resumeAfterUpdate).toHaveBeenCalledWith('agent-g');
   });
 
   it('never auto-fails a stale workspace transfer, since the copy does not refresh updatedAt', async () => {
@@ -213,10 +202,9 @@ describe('recoverInterruptedUpdates', () => {
 
     expect(recovered).toBe(0);
     expect(repository.transitionAgentUpdate).not.toHaveBeenCalled();
-    expect(repository.resumeAfterUpdate).not.toHaveBeenCalled();
   });
 
-  it('resumes a stale promoting update whose source is still current, since the promotion never committed', async () => {
+  it('fails a stale promoting update whose source is still current, since the promotion never committed', async () => {
     const repository = makeRepository({
       updates: [{ id: 'u-prom', agentId: 'agent-n', state: 'promoting', updatedAt: STALE, sourceSessionId: 'sess-src' }],
       currentSessionByAgent: { 'agent-n': 'sess-src' },
@@ -226,10 +214,9 @@ describe('recoverInterruptedUpdates', () => {
 
     expect(recovered).toBe(1);
     expect(repository.transitionAgentUpdate).toHaveBeenCalledWith('u-prom', 'promoting', 'failed', { failureReason: 'interrupted' });
-    expect(repository.resumeAfterUpdate).toHaveBeenCalledWith('agent-n');
   });
 
-  it('holds a stale promoting update whose candidate is already current, without resuming the source', async () => {
+  it('holds a stale promoting update whose candidate is already current', async () => {
     const repository = makeRepository({
       updates: [{ id: 'u-prom2', agentId: 'agent-o', state: 'promoting', updatedAt: STALE, sourceSessionId: 'sess-src' }],
       currentSessionByAgent: { 'agent-o': 'sess-cand' },
@@ -239,10 +226,9 @@ describe('recoverInterruptedUpdates', () => {
 
     expect(recovered).toBe(0);
     expect(repository.transitionAgentUpdate).toHaveBeenCalledWith('u-prom2', 'promoting', 'update_failed', { failureReason: 'promoted_before_crash' });
-    expect(repository.resumeAfterUpdate).not.toHaveBeenCalled();
   });
 
-  it('fails a promote_unknown update and resumes its source when the source is still current', async () => {
+  it('fails a promote_unknown update when the source is still current, proving the promotion did not commit', async () => {
     const repository = makeRepository({
       promoteUnknown: [{ id: 'u-pu', agentId: 'agent-p', state: 'update_failed', updatedAt: STALE, sourceSessionId: 'sess-p' }],
       currentSessionByAgent: { 'agent-p': 'sess-p' },
@@ -252,7 +238,6 @@ describe('recoverInterruptedUpdates', () => {
 
     expect(recovered).toBe(1);
     expect(repository.transitionAgentUpdate).toHaveBeenCalledWith('u-pu', 'update_failed', 'failed', { failureReason: 'promote_unknown_source_current' });
-    expect(repository.resumeAfterUpdate).toHaveBeenCalledWith('agent-p');
   });
 
   it('leaves a promote_unknown update untouched when the promotion outcome cannot be confirmed', async () => {
@@ -265,20 +250,18 @@ describe('recoverInterruptedUpdates', () => {
 
     expect(recovered).toBe(0);
     expect(repository.transitionAgentUpdate).not.toHaveBeenCalled();
-    expect(repository.resumeAfterUpdate).not.toHaveBeenCalled();
   });
 
   it('leaves a fresh pre-promotion update alone, since another replica may be driving it', async () => {
-    const repository = makeRepository({ updates: [{ id: 'u-fresh', agentId: 'agent-h', state: 'quiescing', updatedAt: FRESH }] });
+    const repository = makeRepository({ updates: [{ id: 'u-fresh', agentId: 'agent-h', state: 'requested', updatedAt: FRESH }] });
 
     const recovered = await recoverInterruptedUpdates(repository as never, NOW);
 
     expect(recovered).toBe(0);
     expect(repository.transitionAgentUpdate).not.toHaveBeenCalled();
-    expect(repository.resumeAfterUpdate).not.toHaveBeenCalled();
   });
 
-  it('holds a stale retiring or resuming update as update_failed for the operator, without resuming the agent', async () => {
+  it('holds a stale retiring update as update_failed for the operator', async () => {
     const repository = makeRepository({
       updates: [{ id: 'u-promoted', agentId: 'agent-i', state: 'retiring', updatedAt: STALE }],
     });
@@ -287,22 +270,10 @@ describe('recoverInterruptedUpdates', () => {
 
     expect(recovered).toBe(0);
     expect(repository.transitionAgentUpdate).toHaveBeenCalledWith('u-promoted', 'retiring', 'update_failed', { failureReason: 'crashed_after_promotion' });
-    expect(repository.resumeAfterUpdate).not.toHaveBeenCalled();
     expect(logError).toHaveBeenCalledWith(
       expect.objectContaining({ alert: 'operator_action_required', updateId: 'u-promoted', agentId: 'agent-i' }),
       expect.any(String),
     );
-  });
-
-  it('holds a stale resuming update the same way', async () => {
-    const repository = makeRepository({
-      updates: [{ id: 'u-resume', agentId: 'agent-s', state: 'resuming', updatedAt: STALE }],
-    });
-
-    await recoverInterruptedUpdates(repository as never, NOW);
-
-    expect(repository.transitionAgentUpdate).toHaveBeenCalledWith('u-resume', 'resuming', 'update_failed', { failureReason: 'crashed_after_promotion' });
-    expect(repository.resumeAfterUpdate).not.toHaveBeenCalled();
   });
 
   it('leaves a fresh retiring update alone, since another replica may still be driving it', async () => {
@@ -311,7 +282,6 @@ describe('recoverInterruptedUpdates', () => {
     await recoverInterruptedUpdates(repository as never, NOW);
 
     expect(repository.transitionAgentUpdate).not.toHaveBeenCalled();
-    expect(repository.resumeAfterUpdate).not.toHaveBeenCalled();
   });
 
   it('never recovers a stale update that a live in-process execution still owns', async () => {
@@ -323,7 +293,6 @@ describe('recoverInterruptedUpdates', () => {
 
       expect(recovered).toBe(0);
       expect(repository.transitionAgentUpdate).not.toHaveBeenCalled();
-      expect(repository.resumeAfterUpdate).not.toHaveBeenCalled();
     } finally {
       liveUpdates.delete('u-live');
     }

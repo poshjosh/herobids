@@ -215,10 +215,10 @@ export class DockerRuntimeAdapter implements RuntimePort {
   async rename(
     runtimeRef: string,
     newName: string,
-  ): Promise<{ ok: true; data: void } | { ok: false; error: RuntimeError }> {
+  ): Promise<{ ok: true; data: string } | { ok: false; error: RuntimeError }> {
     try {
       await this.manager.rename(runtimeRef, newName);
-      return ok(undefined);
+      return ok(newName);
     } catch (error) {
       return err({
         code: RUNTIME_ERROR_CODES.RENAME_FAILED,
@@ -238,36 +238,6 @@ export class DockerRuntimeAdapter implements RuntimePort {
       return err({
         code: RUNTIME_ERROR_CODES.STOP_FAILED,
         message: error instanceof Error ? error.message : 'Docker candidate discard failed',
-        context: { runtimeRef },
-      });
-    }
-  }
-
-  async freeze(
-    runtimeRef: string,
-  ): Promise<{ ok: true; data: void } | { ok: false; error: RuntimeError }> {
-    try {
-      await this.manager.freezeContainer(runtimeRef);
-      return ok(undefined);
-    } catch (error) {
-      return err({
-        code: RUNTIME_ERROR_CODES.FREEZE_FAILED,
-        message: error instanceof Error ? error.message : 'Docker freeze failed',
-        context: { runtimeRef },
-      });
-    }
-  }
-
-  async thaw(
-    runtimeRef: string,
-  ): Promise<{ ok: true; data: void } | { ok: false; error: RuntimeError }> {
-    try {
-      await this.manager.thawContainer(runtimeRef);
-      return ok(undefined);
-    } catch (error) {
-      return err({
-        code: RUNTIME_ERROR_CODES.THAW_FAILED,
-        message: error instanceof Error ? error.message : 'Docker thaw failed',
         context: { runtimeRef },
       });
     }

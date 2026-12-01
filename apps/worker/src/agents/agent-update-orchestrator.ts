@@ -1,23 +1,29 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { type AgentRepository, type AgentUpdateRow, type AgentUpdateState } from '@herobids/db';
 import type { Result, RuntimeCandidateLaunchConfig } from '@herobids/domain';
-import { err, ok, runtimeError } from '@herobids/domain';
+import { err, ok, RUNTIME_ERROR_CODES } from '@herobids/domain';
 import { createLogger } from '../logger.js';
 import { getWorkspaceQuotaBytes } from '../tools/file-limits.js';
-import { errorKind, handoverAgentRuntime, type HandoverDeps, type HandoverError, type HandoverStage } from './handover.js';
+import {
+  errorKind,
+  handoverAgentRuntime,
+  UPDATE_AGENT_BUSY_CODE,
+  UPDATE_TRANSFER_FAILED_CODE,
+  type HandoverDeps,
+  type HandoverError,
+  type HandoverStage,
+} from './handover.js';
 
 const logger = createLogger('agent-update-orchestrator');
 
-/** Update ids executing in this process. The container sweep must not fail or thaw rows these still own. */
+/** Update ids executing in this process. The container sweep must not fail or resume rows these still own. */
 const liveUpdateIds = new Set<string>();
 
 /** True while this process is executing the update. Sweep recovery skips such rows. */
 export function isAgentUpdateLive(updateId: string): boolean {
   return liveUpdateIds.has(updateId);
 }
-
-const QUIESCENCE_TIMEOUT_CODE = 'agent.update_quiescence_timeout';
 
 export type AgentUpdateErrorCode =
   | 'agent.update_in_progress'
@@ -26,7 +32,8 @@ export type AgentUpdateErrorCode =
   | 'agent.update_not_running'
   | 'agent.update_source_unreadable'
   | 'agent.update_workspace_too_large'
-  | 'agent.update_quiescence_timeout'
+  | 'agent.update_agent_busy'
+  | 'agent.update_workspace_transfer_failed'
   | 'agent.update_handover_failed';
 
 export interface AgentUpdateError {
@@ -61,8 +68,6 @@ export interface AgentUpdateOrchestratorDeps {
   /** Builds a candidate launch config. `image` overrides the default image (update target or previous digest). */
   buildCandidateConfig: (candidateSessionId: string, updateShortId: string, image?: string) =>
     RuntimeCandidateLaunchConfig | Promise<RuntimeCandidateLaunchConfig>;
-  /** Max wait for the source container to freeze before the update is aborted (ms). */
-  quiesceTimeoutMs: number;
   /** How long a replaced runtime is kept for rollback after promotion (ms). */
   rollbackWindowMs: number;
   /** Workspace size ceiling in bytes. Defaults to the AGENT_WORKSPACE_QUOTA_MB quota. */
@@ -72,18 +77,22 @@ export interface AgentUpdateOrchestratorDeps {
 
 /** Pre-promotion gate stages mapped to the update transition that must succeed before the stage runs. */
 const STAGE_TRANSITIONS: Partial<Record<HandoverStage, { from: AgentUpdateState; to: AgentUpdateState; refuseIfCancelRequested: boolean }>> = {
-  start_candidate: { from: 'quiescing', to: 'starting_candidate', refuseIfCancelRequested: true },
+  start_candidate: { from: 'requested', to: 'starting_candidate', refuseIfCancelRequested: true },
   transfer: { from: 'starting_candidate', to: 'transferring', refuseIfCancelRequested: true },
-  candidate_manifest: { from: 'transferring', to: 'verifying', refuseIfCancelRequested: true },
+  verify: { from: 'transferring', to: 'verifying', refuseIfCancelRequested: true },
   promote: { from: 'verifying', to: 'promoting', refuseIfCancelRequested: true },
   // Post-promotion stages ignore cancel: the promotion has already committed.
   retire: { from: 'promoting', to: 'retiring', refuseIfCancelRequested: false },
-  resume_source: { from: 'retiring', to: 'resuming', refuseIfCancelRequested: false },
 };
 
 /** Short, collision-resistant suffix for candidate container names. */
 function updateShortId(updateId: string): string {
   return updateId.replace(/-/g, '').slice(0, 8);
+}
+
+/** Rollback candidates need their own 8-hex ID (Nomad job IDs are fixed-format). Derived, so retries reuse it. */
+function reverseUpdateShortId(updateId: string): string {
+  return createHash('sha256').update(`${updateId}:reverse`).digest('hex').slice(0, 8);
 }
 
 export class AgentUpdateOrchestrator {
@@ -141,8 +150,8 @@ export class AgentUpdateOrchestrator {
 
   /**
    * Claims requested updates and runs them one at a time in this process. The claim is a compare-and-set,
-   * so a second poller cannot run the same row. A cancel recorded before the claim ends the row without
-   * quiescing the agent, since nothing has been frozen yet.
+   * so a second poller cannot run the same row. A cancel recorded before the claim ends the row before
+   * any candidate starts.
    */
   async reconcileAgentUpdates(): Promise<void> {
     if (this.reconciling) return;
@@ -193,7 +202,6 @@ export class AgentUpdateOrchestrator {
     if (!current) return null;
     const currentSession = await repository.getCurrentSession(row.agentId);
     const promoted = current.state === 'retiring'
-      || current.state === 'resuming'
       || (current.state === 'promoting' && currentSession !== null && currentSession.id !== row.sourceSessionId);
     if (!promoted) return current;
     logger.error(
@@ -212,9 +220,12 @@ export class AgentUpdateOrchestrator {
     const sourceRef = source.runtimeRef;
     if (!sourceRef) return this.failBeforePromotion(id, 'agent.update_source_unreadable');
 
-    // Size pre-check runs before quiescing, so an oversized workspace is refused without pausing the agent.
+    // Size pre-check runs before any candidate starts, so an oversized workspace is refused cheaply.
     const manifest = await this.deps.runtime.computeWorkspaceManifest(sourceRef);
     if (!manifest.ok) {
+      if (manifest.error.code === RUNTIME_ERROR_CODES.WORKSPACE_TOO_LARGE) {
+        return this.failBeforePromotion(id, 'agent.update_workspace_too_large', { code: manifest.error.code });
+      }
       return this.failBeforePromotion(id, 'agent.update_source_unreadable', { code: manifest.error.code });
     }
     const totalBytes = manifest.data.reduce((sum, entry) => sum + entry.size, 0);
@@ -223,20 +234,13 @@ export class AgentUpdateOrchestrator {
       return this.failBeforePromotion(id, 'agent.update_workspace_too_large', { bytes: totalBytes, limitBytes: quota });
     }
 
-    const quiescing = await repository.transitionAgentUpdate(
-      id, 'requested', 'quiescing',
-      { meta: { sourceKind: 'active', sourceSessionId: source.id }, sourceSessionId: source.id },
-      { refuseIfCancelRequested: true },
-    );
-    if (!quiescing) return this.failBeforePromotion(id, 'agent.update_handover_failed');
-
     const handover = await handoverAgentRuntime({
-      runtime: this.guardedRuntime(),
+      runtime: this.deps.runtime,
       repository,
       redis: this.deps.redis,
       buildCandidateConfig: (candidateSessionId, shortId) =>
         this.deps.buildCandidateConfig(candidateSessionId, shortId, row.targetImageRef ?? undefined),
-      onStage: (stage) => this.onStage(id, stage),
+      onStage: (stage) => this.onStage(id, stage, source.id),
     }, {
       agentId: row.agentId,
       sourceSessionId: source.id,
@@ -248,10 +252,10 @@ export class AgentUpdateOrchestrator {
       const result = handover.data;
       const current = await repository.getAgentUpdate(id);
       if (!current) {
-        // The stage transitions only reach 'resuming' when the update row exists, so a missing row here is unexpected.
+        // The stage transitions only reach 'retiring' when the update row exists, so a missing row here is unexpected.
         // Close the promoted update as failed from its last known state rather than guessing a new one.
         logger.error({ alert: 'operator_action_required', updateId: id, agentId: row.agentId }, 'update row missing at done transition');
-        await repository.transitionAgentUpdate(id, 'resuming', 'update_failed', { failureReason: 'done_row_missing' });
+        await repository.transitionAgentUpdate(id, 'retiring', 'update_failed', { failureReason: 'done_row_missing' });
         return repository.getAgentUpdate(id);
       }
       const now = new Date();
@@ -278,9 +282,11 @@ export class AgentUpdateOrchestrator {
       return this.recordTerminal(id, current, 'update_failed', 'promote_unknown');
     }
     if (!failure.promoted) {
-      const code: AgentUpdateErrorCode = failure.code === QUIESCENCE_TIMEOUT_CODE
-        ? 'agent.update_quiescence_timeout'
-        : 'agent.update_handover_failed';
+      const code: AgentUpdateErrorCode = failure.code === UPDATE_AGENT_BUSY_CODE
+        ? 'agent.update_agent_busy'
+        : failure.code === UPDATE_TRANSFER_FAILED_CODE
+          ? 'agent.update_workspace_transfer_failed'
+          : 'agent.update_handover_failed';
       return this.failBeforePromotion(id, code);
     }
     return this.reverseAfterPromotion(row, failure, source.id);
@@ -311,11 +317,6 @@ export class AgentUpdateOrchestrator {
       meta: { forwardFailedStage: failure.stage },
     });
 
-    // The forward handover may have left the agent paused for the update. Clear it so the reverse can pause it.
-    // This only clears the DB pause. The candidate's restore gate opened during the forward handover, so the
-    // candidate is already live on this path. The reverse re-pauses the agent before it freezes the candidate.
-    await repository.resumeAfterUpdate(row.agentId);
-
     const candidate = await repository.getSession(candidateSessionId);
     const previous = await repository.getSession(sourceSessionId);
     if (!candidate?.runtimeRef || !previous?.imageDigest) {
@@ -328,7 +329,7 @@ export class AgentUpdateOrchestrator {
     const previousDigest = previous.imageDigest;
 
     const reverse = await handoverAgentRuntime({
-      runtime: this.guardedRuntime(),
+      runtime: this.deps.runtime,
       repository,
       redis: this.deps.redis,
       buildCandidateConfig: (reverseSessionId, shortId) =>
@@ -337,7 +338,7 @@ export class AgentUpdateOrchestrator {
       agentId: row.agentId,
       sourceSessionId: candidateSessionId,
       sourceRuntimeRef: candidate.runtimeRef,
-      updateShortId: `${updateShortId(id)}r`,
+      updateShortId: reverseUpdateShortId(id),
     });
 
     const latest = await repository.getAgentUpdate(id);
@@ -353,14 +354,6 @@ export class AgentUpdateOrchestrator {
       return repository.getAgentUpdate(id);
     }
 
-    // The verified runtime is current after a failed reverse. Clear the update pause so the agent is not left
-    // stuck; a pause the user set is not software_update, so the repository leaves it in place.
-    let resumed = false;
-    try {
-      resumed = await repository.resumeAfterUpdate(row.agentId);
-    } catch (cause) {
-      logger.error({ updateId: id, agentId: row.agentId, error: errorKind(cause) }, 'failed to clear update pause after reverse failure');
-    }
     logger.error(
       {
         alert: 'operator_action_required',
@@ -368,7 +361,6 @@ export class AgentUpdateOrchestrator {
         agentId: row.agentId,
         forwardStage: failure.stage,
         reverseStage: reverse.error.stage,
-        resumed,
       },
       'reverse handover failed; update held for operator, old container kept for manual recovery',
     );
@@ -382,15 +374,19 @@ export class AgentUpdateOrchestrator {
     });
   }
 
-  /** Stage gate. Pre-promotion refusals abort the handover; post-promotion results are ignored by it. */
-  private async onStage(updateId: string, stage: HandoverStage): Promise<boolean> {
+  /**
+   * Stage gate. Pre-promotion refusals abort the handover; post-promotion results are ignored by it.
+   * The first gate also records the source resolved at execute time, which recovery compares against later.
+   */
+  private async onStage(updateId: string, stage: HandoverStage, resolvedSourceSessionId: string): Promise<boolean> {
     const transition = STAGE_TRANSITIONS[stage];
     if (!transition) return true;
+    const patch = stage === 'start_candidate' ? { sourceSessionId: resolvedSourceSessionId } : {};
     const moved = await this.deps.repository.transitionAgentUpdate(
       updateId,
       transition.from,
       transition.to,
-      {},
+      patch,
       { refuseIfCancelRequested: transition.refuseIfCancelRequested },
     );
     if (!moved) logger.warn({ updateId, stage }, 'update stage transition refused');
@@ -426,46 +422,4 @@ export class AgentUpdateOrchestrator {
     return this.deps.repository.getAgentUpdate(updateId);
   }
 
-  /** Active source: the freeze is raced against the quiescence timeout. The runtime port is unchanged. */
-  private guardedRuntime(): OrchestratorRuntime {
-    const { runtime } = this.deps;
-    return {
-      startCandidate: runtime.startCandidate.bind(runtime),
-      transferWorkspace: runtime.transferWorkspace.bind(runtime),
-      computeWorkspaceManifest: runtime.computeWorkspaceManifest.bind(runtime),
-      retire: runtime.retire.bind(runtime),
-      stop: runtime.stop.bind(runtime),
-      rename: runtime.rename.bind(runtime),
-      discardCandidate: runtime.discardCandidate.bind(runtime),
-      thaw: runtime.thaw.bind(runtime),
-      freeze: (runtimeRef) => this.freezeWithTimeout(runtimeRef),
-    };
-  }
-
-  private async freezeWithTimeout(runtimeRef: string): ReturnType<OrchestratorRuntime['freeze']> {
-    const { runtime, quiesceTimeoutMs } = this.deps;
-    const pending = runtime.freeze(runtimeRef);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<'timeout'>((resolve) => {
-      timer = setTimeout(() => resolve('timeout'), quiesceTimeoutMs);
-    });
-    let outcome: Awaited<typeof pending> | 'timeout';
-    try {
-      outcome = await Promise.race([pending, timedOut]);
-    } finally {
-      clearTimeout(timer);
-    }
-    if (outcome !== 'timeout') return outcome;
-
-    // The freeze may still land after we give up. Thaw it so a late freeze cannot leave the source frozen.
-    pending
-      .then(async (late) => {
-        if (late.ok) {
-          const thawed = await runtime.thaw(runtimeRef);
-          if (!thawed.ok) logger.error({ runtimeRef, code: thawed.error.code }, 'failed to thaw late-frozen source');
-        }
-      })
-      .catch((cause: unknown) => logger.error({ runtimeRef, error: errorKind(cause) }, 'late freeze check failed'));
-    return err(runtimeError(QUIESCENCE_TIMEOUT_CODE, 'quiescence_timeout'));
-  }
 }

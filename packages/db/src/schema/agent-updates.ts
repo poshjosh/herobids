@@ -3,8 +3,8 @@ import { sql } from 'drizzle-orm';
 import { agents } from './agents.js';
 
 export const AGENT_UPDATE_STATES = [
-  'requested', 'quiescing', 'starting_candidate', 'transferring', 'verifying', 'promoting',
-  'retiring', 'resuming', 'done', 'failed', 'cancelled', 'update_failed',
+  'requested', 'starting_candidate', 'transferring', 'verifying', 'promoting',
+  'retiring', 'done', 'failed', 'cancelled', 'update_failed',
 ] as const;
 export type AgentUpdateState = typeof AGENT_UPDATE_STATES[number];
 
@@ -16,7 +16,7 @@ export type AgentUpdateState = typeof AGENT_UPDATE_STATES[number];
 export const agentUpdates = pgTable('agent_updates', {
   id: text('id').primaryKey(),
   agentId: text('agent_id').notNull().references(() => agents.id, { onDelete: 'cascade' }),
-  /** requested | quiescing | starting_candidate | transferring | verifying | promoting | retiring | resuming | done | failed | cancelled | update_failed */
+  /** requested | starting_candidate | transferring | verifying | promoting | retiring | done | failed | cancelled | update_failed */
   state: text('state').$type<AgentUpdateState>().notNull().default('requested'),
   /** Session that was current when the update started. */
   sourceSessionId: text('source_session_id'),

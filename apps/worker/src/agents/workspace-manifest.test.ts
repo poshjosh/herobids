@@ -72,6 +72,14 @@ describe('computeTarWorkspaceManifest', () => {
     await expect(computeTarWorkspaceManifest(inChunks(truncated, 256))).rejects.toThrow(/truncated/);
   });
 
+  it('throws when the archive is cut at a block boundary with no end-of-archive marker', async () => {
+    const archive = tarOf(tarEntry('workspace/a.txt', Buffer.from('hello')));
+    // Drop the two zero blocks. A clean-looking EOF here is still a truncated stream.
+    const truncated = archive.subarray(0, archive.length - BLOCK * 2);
+
+    await expect(computeTarWorkspaceManifest(inChunks(truncated, 512))).rejects.toThrow(/truncated/);
+  });
+
   it('throws a typed error for an oversized PAX header instead of buffering it', async () => {
     const oversizedPax = tarEntry('PaxHeader/x', Buffer.alloc(70 * 1024, 0x20), 'x');
     const archive = tarOf(oversizedPax, tarEntry('workspace/a.txt', Buffer.from('hi')));

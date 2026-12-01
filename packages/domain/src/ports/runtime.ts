@@ -155,9 +155,9 @@ export const RUNTIME_ERROR_CODES = {
   SESSION_MISMATCH: 'runtime.session_mismatch',
   WORKSPACE_TRANSFER_FAILED: 'runtime.workspace_transfer_failed',
   WORKSPACE_MANIFEST_FAILED: 'runtime.workspace_manifest_failed',
+  /** Workspace exceeds the transfer size cap. Refused before the candidate receives it. */
+  WORKSPACE_TOO_LARGE: 'runtime.workspace_too_large',
   RENAME_FAILED: 'runtime.rename_failed',
-  FREEZE_FAILED: 'runtime.freeze_failed',
-  THAW_FAILED: 'runtime.thaw_failed',
   /** Operation is part of the update seam but this adapter has not implemented it yet. */
   NOT_IMPLEMENTED: 'runtime.not_implemented',
 } as const;
@@ -268,15 +268,6 @@ export interface RuntimePort {
     config: RuntimeCandidateLaunchConfig,
   ): Promise<Result<RuntimeHandle, RuntimeError>>;
 
-  /**
-   * Freeze a runtime's processes so no write can land while a handover takes its
-   * workspace manifest. Docker-only; other schedulers return NOT_IMPLEMENTED.
-   */
-  freeze(runtimeRef: string): Promise<Result<void, RuntimeError>>;
-
-  /** Resume a runtime frozen by {@link freeze}. Idempotent for a runtime that is not frozen. */
-  thaw(runtimeRef: string): Promise<Result<void, RuntimeError>>;
-
   /** Copy `/workspace` from a source runtime into a candidate runtime. Streams; never stages on disk. */
   transferWorkspace(
     sourceRuntimeRef: string,
@@ -291,8 +282,11 @@ export interface RuntimePort {
   /** Stop a runtime and keep it stopped under `retiredName` (rollback window). Does not delete it. */
   retire(runtimeRef: string, retiredName: string): Promise<Result<void, RuntimeError>>;
 
-  /** Rename a runtime. Used to give a promoted candidate the canonical name. */
-  rename(runtimeRef: string, newName: string): Promise<Result<void, RuntimeError>>;
+  /**
+   * Rename a runtime to the canonical name. Resolves to the ref the runtime answers to afterwards.
+   * Backends that cannot rename (Nomad jobs) return `runtimeRef` unchanged.
+   */
+  rename(runtimeRef: string, newName: string): Promise<Result<string, RuntimeError>>;
 
   /** Stop and remove a candidate that never got promoted. */
   discardCandidate(runtimeRef: string): Promise<Result<void, RuntimeError>>;

@@ -703,7 +703,7 @@ export class AgentRuntimeLauncher {
       // looking up the session by ID from the DB so we can still stop the
       // runtime by agentId.
       if (this.agentRepo) {
-        let session: { agentId: string } | null;
+        let session: { agentId: string; runtimeRef: string | null } | null;
         try {
           session = await this.agentRepo.getSession(sessionId);
         } catch (err) {
@@ -711,11 +711,13 @@ export class AgentRuntimeLauncher {
           return;
         }
         if (session) {
-          const result = await this.port.stop(session.agentId, ...this.stopOptionsFor(sessionId));
+          // The session's stored ref is the live runtime. After a Nomad promotion the agentId-keyed job is the retired one.
+          const runtimeId = session.runtimeRef ?? session.agentId;
+          const result = await this.port.stop(runtimeId, ...this.stopOptionsFor(sessionId));
           if (!result.ok) {
             this.logStopFailure(result.error, sessionId, 'Failed to stop agent runtime with missing handle');
           } else {
-            logger.info({ sessionId, agentId: session.agentId }, 'Agent runtime stopped (handle was missing, stopped by agentId)');
+            logger.info({ sessionId, agentId: session.agentId, runtimeId }, 'Agent runtime stopped (handle was missing)');
           }
         }
       }

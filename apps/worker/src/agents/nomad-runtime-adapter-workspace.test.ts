@@ -1,0 +1,413 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { mkdtemp, mkdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { RUNTIME_ERROR_CODES } from '@herobids/domain';
+import { NomadRuntimeAdapter } from './nomad-runtime-adapter.js';
+import type { NomadRuntimeAdapterConfig } from './nomad-runtime-adapter.js';
+import type { NomadClient } from './nomad-client.js';
+import type { NomadExecOptions, NomadExecSession } from './nomad-exec.js';
+import { manifestsEqual } from './workspace-manifest.js';
+
+vi.mock('../logger.js', () => ({
+  createLogger: () => ({
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  }),
+}));
+
+// Candidate IDs need a UUID agent ID, as in production.
+const AGENT_ID = '11111111-2222-3333-4444-555555555555';
+const SOURCE_JOB = `agent-${AGENT_ID}`;
+const CANDIDATE_JOB = `agent-${AGENT_ID}-abcdef12`;
+const SOURCE_ALLOC = 'alloc-source';
+const CANDIDATE_ALLOC = 'alloc-candidate';
+
+const adapterBase: NomadRuntimeAdapterConfig = {
+  nomadAddr: 'http://127.0.0.1:4646',
+  datacenters: ['dc1'],
+  namespace: 'herobids-agents',
+  agentImage: 'registry.example/herobids-agent@sha256:' + 'a'.repeat(64),
+  defaultResources: { memoryLimitMb: 512, cpuShares: 256, tempStorageMb: 100, maxProcesses: 50 },
+};
+
+const DIGEST_IMAGE = 'registry.example/herobids-agent@sha256:' + 'b'.repeat(64);
+
+let tempRoot: string;
+let sourceRoot: string;
+let candidateRoot: string;
+let savedQuota: string | undefined;
+
+beforeEach(async () => {
+  tempRoot = await mkdtemp(join(tmpdir(), 'nomad-transfer-'));
+  sourceRoot = join(tempRoot, 'source');
+  candidateRoot = join(tempRoot, 'candidate');
+  await mkdir(join(sourceRoot, 'workspace', 'nested', 'deeper'), { recursive: true });
+  await mkdir(join(candidateRoot, 'workspace'), { recursive: true });
+  await writeFile(join(sourceRoot, 'workspace', 'notes.md'), 'hello workspace\n');
+  await writeFile(join(sourceRoot, 'workspace', 'nested', 'data.bin'), Buffer.alloc(200_000, 9));
+  await writeFile(join(sourceRoot, 'workspace', 'nested', 'deeper', 'empty.txt'), '');
+  savedQuota = process.env['AGENT_WORKSPACE_QUOTA_MB'];
+});
+
+afterEach(async () => {
+  if (savedQuota === undefined) delete process.env['AGENT_WORKSPACE_QUOTA_MB'];
+  else process.env['AGENT_WORKSPACE_QUOTA_MB'] = savedQuota;
+  await rm(tempRoot, { recursive: true, force: true });
+});
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+interface FakeNomad {
+  request: ReturnType<typeof vi.fn>;
+  calls: Array<{ path: string; method: string; body?: string }>;
+}
+
+/** Fake Nomad HTTP API that returns the given allocations per job and accepts writes. */
+function fakeNomad(allocationsByJob: Record<string, Array<{ ID: string; ClientStatus: string }>>): FakeNomad {
+  const calls: FakeNomad['calls'] = [];
+  const request = vi.fn(async (path: string, options: { method: string; body?: string }) => {
+    calls.push({ path, method: options.method, body: options.body });
+    if (options.method === 'GET' && path.includes('/allocations')) {
+      const jobId = decodeURIComponent(path.split('/v1/job/')[1]!.split('/allocations')[0]!);
+      return jsonResponse(allocationsByJob[jobId] ?? [], 200);
+    }
+    return jsonResponse({}, 200);
+  });
+  return { request, calls };
+}
+
+function buildAdapter(
+  nomad: FakeNomad,
+  execInAllocation: NonNullable<NomadRuntimeAdapterConfig['execInAllocation']>,
+): NomadRuntimeAdapter {
+  return new NomadRuntimeAdapter({
+    ...adapterBase,
+    nomadClient: { request: nomad.request } as unknown as NomadClient,
+    execInAllocation,
+  });
+}
+
+function runningAllocations(): Record<string, Array<{ ID: string; ClientStatus: string }>> {
+  return {
+    [SOURCE_JOB]: [{ ID: SOURCE_ALLOC, ClientStatus: 'running' }],
+    [CANDIDATE_JOB]: [{ ID: CANDIDATE_ALLOC, ClientStatus: 'running' }],
+  };
+}
+
+interface LocalExecOptions {
+  /** Deliver only the first N bytes of stdout, then end it. The process still exits 0. */
+  truncateStdoutAt?: number;
+}
+
+/**
+ * Runs the exec command as a real local process. `-C /` and `/workspace` are redirected into the
+ * temp root, so the real tar and tar -x run against a temp directory.
+ */
+function spawnLocalExec(options: NomadExecOptions, root: string, local: LocalExecOptions): NomadExecSession {
+  const command = options.command.map((arg, index) => {
+    if (index > 0 && options.command[index - 1] === '-C' && arg === '/') return root;
+    // The transfer's target runs `cd /workspace` inside a shell script.
+    if (options.command[0] === 'sh' && index === 2) return arg.replaceAll('/workspace', `${root}/workspace`);
+    return arg;
+  });
+  // macOS tar adds AppleDouble ._ files unless told not to. The Linux allocation tar does not.
+  const child = spawn(command[0]!, command.slice(1), {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
+  });
+  child.stdin.on('error', () => undefined);
+  child.stderr.resume();
+
+  const stdout = new PassThrough();
+  stdout.on('error', () => undefined);
+  let sent = 0;
+  let ended = false;
+  const endStdout = (): void => {
+    if (!ended && !stdout.destroyed) {
+      ended = true;
+      stdout.end();
+    }
+  };
+  child.stdout.on('data', (chunk: Buffer) => {
+    if (stdout.destroyed || ended) return;
+    if (local.truncateStdoutAt === undefined) {
+      stdout.write(chunk);
+      return;
+    }
+    const remaining = local.truncateStdoutAt - sent;
+    const slice = chunk.subarray(0, Math.max(0, remaining));
+    sent += slice.length;
+    if (slice.length > 0) stdout.write(slice);
+    if (sent >= local.truncateStdoutAt) endStdout();
+  });
+  child.stdout.on('end', endStdout);
+
+  const exitCode = new Promise<number>((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (code) => resolve(code ?? -1));
+  });
+  exitCode.catch(() => undefined);
+
+  return {
+    stdout,
+    exitCode,
+    async write(chunk: Uint8Array): Promise<void> {
+      if (!child.stdin.write(chunk)) await once(child.stdin, 'drain');
+    },
+    async closeStdin(): Promise<void> {
+      child.stdin.end();
+    },
+    discardStdout(): void {
+      stdout.destroy();
+      child.stdout.resume();
+    },
+    close(): void {
+      child.kill();
+    },
+  };
+}
+
+/** Exec seam that serves each allocation from a local directory. */
+function localExecSeam(
+  roots: Record<string, string>,
+  local: Record<string, LocalExecOptions> = {},
+): ReturnType<typeof vi.fn> {
+  return vi.fn(async (options: NomadExecOptions) => {
+    const root = roots[options.allocId];
+    if (!root) throw new Error(`no allocation ${options.allocId}`);
+    return spawnLocalExec(options, root, local[options.allocId] ?? {});
+  });
+}
+
+const sourceRef = SOURCE_JOB;
+const candidateRef = CANDIDATE_JOB;
+
+describe('NomadRuntimeAdapter workspace transfer (T2)', () => {
+  it('transfers the workspace and the candidate manifest matches the source', async () => {
+    const nomad = fakeNomad(runningAllocations());
+    const exec = localExecSeam({ [SOURCE_ALLOC]: sourceRoot, [CANDIDATE_ALLOC]: candidateRoot });
+    const adapter = buildAdapter(nomad, exec);
+
+    const transfer = await adapter.transferWorkspace(sourceRef, candidateRef);
+    expect(transfer.ok).toBe(true);
+    if (transfer.ok) expect(transfer.data.bytes).toBeGreaterThan(200_000);
+
+    expect(await readFile(join(candidateRoot, 'workspace', 'notes.md'), 'utf8')).toBe('hello workspace\n');
+
+    const sourceManifest = await adapter.computeWorkspaceManifest(sourceRef);
+    const candidateManifest = await adapter.computeWorkspaceManifest(candidateRef);
+    expect(sourceManifest.ok && candidateManifest.ok).toBe(true);
+    if (!sourceManifest.ok || !candidateManifest.ok) return;
+    expect(sourceManifest.data.map((e) => e.path)).toEqual(['nested/data.bin', 'nested/deeper/empty.txt', 'notes.md']);
+    expect(manifestsEqual(sourceManifest.data, candidateManifest.data)).toBe(true);
+  });
+
+  it('fails the update when the stream is truncated, because the manifests differ', async () => {
+    const nomad = fakeNomad(runningAllocations());
+    const exec = localExecSeam(
+      { [SOURCE_ALLOC]: sourceRoot, [CANDIDATE_ALLOC]: candidateRoot },
+      // Cut the archive mid-file. The source tar still exits 0, so only the manifest can catch it.
+      { [SOURCE_ALLOC]: { truncateStdoutAt: 1024 + 512 } },
+    );
+    const adapter = buildAdapter(nomad, exec);
+
+    const transfer = await adapter.transferWorkspace(sourceRef, candidateRef);
+    let safe = transfer.ok;
+    if (transfer.ok) {
+      const sourceManifest = await adapter.computeWorkspaceManifest(sourceRef);
+      const candidateManifest = await adapter.computeWorkspaceManifest(candidateRef);
+      safe =
+        sourceManifest.ok &&
+        candidateManifest.ok &&
+        manifestsEqual(sourceManifest.data, candidateManifest.data);
+    }
+    expect(safe).toBe(false);
+  });
+
+  it('manifest check fails on any mismatch after transfer', async () => {
+    const nomad = fakeNomad(runningAllocations());
+    const exec = localExecSeam({ [SOURCE_ALLOC]: sourceRoot, [CANDIDATE_ALLOC]: candidateRoot });
+    const adapter = buildAdapter(nomad, exec);
+
+    expect((await adapter.transferWorkspace(sourceRef, candidateRef)).ok).toBe(true);
+    await writeFile(join(candidateRoot, 'workspace', 'notes.md'), 'tampered\n');
+
+    const sourceManifest = await adapter.computeWorkspaceManifest(sourceRef);
+    const candidateManifest = await adapter.computeWorkspaceManifest(candidateRef);
+    expect(sourceManifest.ok && candidateManifest.ok).toBe(true);
+    if (!sourceManifest.ok || !candidateManifest.ok) return;
+    expect(manifestsEqual(sourceManifest.data, candidateManifest.data)).toBe(false);
+  });
+
+  it('fails with WORKSPACE_TRANSFER_FAILED and discards the candidate when exec fails', async () => {
+    const nomad = fakeNomad(runningAllocations());
+    const exec = vi.fn(async () => {
+      throw new Error('exec connection refused');
+    });
+    const adapter = buildAdapter(nomad, exec);
+
+    const result = await adapter.transferWorkspace(sourceRef, candidateRef);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED);
+
+    const purge = nomad.calls.find((call) => call.method === 'DELETE');
+    expect(purge?.path).toContain(`/v1/job/${encodeURIComponent(CANDIDATE_JOB)}`);
+    expect(purge?.path).toContain('purge=true');
+  });
+
+  it('fails when the candidate tar exits non-zero', async () => {
+    const nomad = fakeNomad(runningAllocations());
+    const exec = vi.fn(async (options: NomadExecOptions) => {
+      const session = spawnLocalExec(options, candidateRoot, {});
+      if (options.allocId === CANDIDATE_ALLOC) {
+        // Replace the extract with a command that exits non-zero after reading stdin.
+        session.close();
+        return spawnLocalExec({ ...options, command: ['sh', '-c', 'cat >/dev/null; exit 2'] }, candidateRoot, {});
+      }
+      return spawnLocalExec(options, sourceRoot, {});
+    });
+    const adapter = buildAdapter(nomad, exec);
+
+    const result = await adapter.transferWorkspace(sourceRef, candidateRef);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED);
+  });
+
+  it('refuses an over-limit workspace before copying, with WORKSPACE_TOO_LARGE', async () => {
+    // A 1 MB quota gives a cap of about 65 MiB. The file is non-zero so tar cannot store it as a
+    // sparse map, which would shrink the stream and skip the cap.
+    process.env['AGENT_WORKSPACE_QUOTA_MB'] = '1';
+    await writeFile(join(sourceRoot, 'workspace', 'big.img'), Buffer.alloc(70 * 1024 * 1024, 1));
+    const nomad = fakeNomad(runningAllocations());
+    const exec = localExecSeam({ [SOURCE_ALLOC]: sourceRoot });
+    const adapter = buildAdapter(nomad, exec);
+
+    const result = await adapter.computeWorkspaceManifest(sourceRef);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_TOO_LARGE);
+  });
+
+  it('computeWorkspaceManifest reports a non-zero tar exit as a manifest failure', async () => {
+    const nomad = fakeNomad(runningAllocations());
+    const exec = vi.fn(async (options: NomadExecOptions) =>
+      spawnLocalExec({ ...options, command: ['sh', '-c', 'exit 3'] }, sourceRoot, {}),
+    );
+    const adapter = buildAdapter(nomad, exec);
+
+    const result = await adapter.computeWorkspaceManifest(sourceRef);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_MANIFEST_FAILED);
+  });
+});
+
+describe('NomadRuntimeAdapter candidate lifecycle', () => {
+  it('startCandidate submits agent-<agentId>-<shortId> in standby with Attempts 0', async () => {
+    const nomad = fakeNomad({});
+    const adapter = buildAdapter(nomad, localExecSeam({}));
+
+    const result = await adapter.startCandidate({
+      agentId: AGENT_ID,
+      sessionId: 'session-candidate',
+      image: DIGEST_IMAGE,
+      env: { FOO: 'bar' },
+      labels: {},
+      resources: { memoryLimitMb: 512, cpuShares: 256, maxProcesses: 50, tempStorageMb: 100 },
+      updateShortId: 'abcdef12',
+    });
+
+    expect(result.ok).toBe(true);
+    const put = nomad.calls.find((call) => call.method === 'PUT');
+    expect(put?.path).toContain(`/v1/job/${encodeURIComponent(CANDIDATE_JOB)}`);
+    const body = JSON.parse(put!.body!) as {
+      Job: {
+        ID: string;
+        TaskGroups: Array<{ RestartPolicy: { Attempts: number }; Tasks: Array<{ Env: Record<string, string> }> }>;
+      };
+    };
+    expect(body.Job.ID).toBe(CANDIDATE_JOB);
+    expect(body.Job.TaskGroups[0]!.RestartPolicy.Attempts).toBe(0);
+    expect(body.Job.TaskGroups[0]!.Tasks[0]!.Env).toMatchObject({
+      FOO: 'bar',
+      AGENT_RUNTIME_MODE: 'standby',
+    });
+    if (result.ok) expect(result.data.imageDigest).toBe('sha256:' + 'b'.repeat(64));
+  });
+
+  it('startCandidate refuses an image that is not digest-pinned', async () => {
+    const nomad = fakeNomad({});
+    const adapter = buildAdapter(nomad, localExecSeam({}));
+
+    const result = await adapter.startCandidate({
+      agentId: AGENT_ID,
+      sessionId: 'session-candidate',
+      image: 'registry.example/herobids-agent:latest',
+      env: {},
+      labels: {},
+      resources: { memoryLimitMb: 512, cpuShares: 256, maxProcesses: 50, tempStorageMb: 100 },
+      updateShortId: 'abcdef12',
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.LAUNCH_FAILED);
+    expect(nomad.calls.some((call) => call.method === 'PUT')).toBe(false);
+  });
+
+  it('discardCandidate refuses a non-candidate job so the live agent cannot be purged', async () => {
+    const nomad = fakeNomad({});
+    const adapter = buildAdapter(nomad, localExecSeam({}));
+
+    const result = await adapter.discardCandidate(SOURCE_JOB);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.STOP_FAILED);
+    expect(nomad.calls.some((call) => call.method === 'DELETE')).toBe(false);
+  });
+
+  it('discardCandidate purges a candidate job and treats 404 as already discarded', async () => {
+    const nomad = fakeNomad({});
+    nomad.request.mockImplementationOnce(async () => new Response(null, { status: 404 }));
+    const adapter = buildAdapter(nomad, localExecSeam({}));
+
+    const result = await adapter.discardCandidate(CANDIDATE_JOB);
+    expect(result.ok).toBe(true);
+  });
+
+  it('purges the replaced job on retire and lists the promoted candidate only after rename', async () => {
+    const nomad = fakeNomad(runningAllocations());
+    const jobs = [{ ID: CANDIDATE_JOB, Status: 'running', JobSummary: { Children: { Running: 1, Pending: 0, Dead: 0 } } }];
+    const request = vi.fn(async (path: string, options: { method: string; body?: string }) => {
+      if (options.method === 'GET' && path.startsWith('/v1/jobs')) return jsonResponse(jobs, 200);
+      return nomad.request(path, options);
+    });
+    const adapter = new NomadRuntimeAdapter({
+      ...adapterBase,
+      nomadClient: { request } as unknown as NomadClient,
+      execInAllocation: localExecSeam({}),
+    });
+
+    // A standby candidate is not the agent's live job.
+    expect(await adapter.list()).toEqual({ ok: true, data: [] });
+
+    const retired = await adapter.retire(SOURCE_JOB);
+    expect(retired.ok).toBe(true);
+    expect(nomad.calls.some((c) => c.method === 'DELETE' && c.path.startsWith(`/v1/job/${SOURCE_JOB}`) && c.path.includes('purge=true'))).toBe(true);
+
+    // Nomad jobs cannot be renamed, so the ref the row stores stays the candidate job ID.
+    const renamed = await adapter.rename(CANDIDATE_JOB, 'herobids-agent-agent-1');
+    expect(renamed).toEqual({ ok: true, data: CANDIDATE_JOB });
+    expect(await adapter.list()).toEqual({
+      ok: true,
+      data: [{ runtimeId: CANDIDATE_JOB, agentId: AGENT_ID, status: 'running' }],
+    });
+  });
+});
