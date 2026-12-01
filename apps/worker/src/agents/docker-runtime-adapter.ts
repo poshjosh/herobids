@@ -8,6 +8,7 @@ import type {
   RuntimeTerminationEvent,
   RuntimeTerminationHandler,
   RuntimeError,
+  RemoveAgentRuntimesResult,
   WorkspaceTransferResult,
   WorkspaceManifestEntry,
 } from '@herobids/domain';
@@ -238,6 +239,28 @@ export class DockerRuntimeAdapter implements RuntimePort {
         code: RUNTIME_ERROR_CODES.STOP_FAILED,
         message: error instanceof Error ? error.message : 'Docker candidate discard failed',
         context: { runtimeRef },
+      });
+    }
+  }
+
+  async removeAgentRuntimes(
+    agentId: string,
+  ): Promise<{ ok: true; data: RemoveAgentRuntimesResult } | { ok: false; error: RuntimeError }> {
+    try {
+      const { removed, failedContainerIds } = await this.manager.removeAgentContainers(agentId);
+      if (failedContainerIds.length > 0) {
+        return err({
+          code: RUNTIME_ERROR_CODES.STOP_FAILED,
+          message: `Failed to remove ${failedContainerIds.length} container(s) of agent ${agentId}`,
+          context: { agentId, failedRuntimeIds: failedContainerIds, removed },
+        });
+      }
+      return ok({ removed });
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.LIST_FAILED,
+        message: error instanceof Error ? error.message : 'Docker agent cleanup failed',
+        context: { agentId },
       });
     }
   }

@@ -11,6 +11,7 @@ import type {
   RuntimeStatus,
   RuntimeStopOptions,
   RuntimeCandidateLaunchConfig,
+  RemoveAgentRuntimesResult,
   WorkspaceManifestEntry,
   WorkspaceTransferResult,
 } from '@herobids/domain';
@@ -188,6 +189,15 @@ function candidateJobId(agentId: string, updateShortId: string): string {
 
 function isCandidateJobId(jobId: string): boolean {
   return CANDIDATE_JOB_PATTERN.test(jobId);
+}
+
+/** True for exactly `agent-<agentId>` or `agent-<agentId>-<8 hex>`. Never a prefix match on another agent. */
+function isJobOfAgent(jobId: string, agentId: string): boolean {
+  const liveJobId = agentJobId(agentId);
+  if (jobId === liveJobId) return true;
+  if (!jobId.startsWith(`${liveJobId}-`)) return false;
+  const suffix = jobId.slice(liveJobId.length + 1);
+  return suffix.length === UPDATE_SHORT_ID_LENGTH && UPDATE_SHORT_ID_PATTERN.test(suffix);
 }
 
 /** Task name used by the agent job spec. Exec and workspace reads target it. */
@@ -1173,6 +1183,74 @@ export class NomadRuntimeAdapter implements RuntimePort {
         message: error instanceof Error ? error.message : 'Candidate discard failed',
       });
     }
+  }
+
+  /**
+   * Purge every job of a deleted agent: `agent-<agentId>` and `agent-<agentId>-<8 hex>` (a promoted or
+   * standby candidate). The agent's sessions are gone, so jobs are found by listing, and no session check
+   * applies. One failing purge is logged and does not stop the others.
+   */
+  async removeAgentRuntimes(
+    agentId: string,
+  ): Promise<Result<RemoveAgentRuntimesResult, RuntimeError>> {
+    if (!agentId) return ok({ removed: 0 });
+
+    let jobs: NomadJobListEntry[];
+    try {
+      jobs = await this.fetchAgentJobs();
+    } catch (error) {
+      return err({
+        code: RUNTIME_ERROR_CODES.LIST_FAILED,
+        message: error instanceof Error ? error.message : 'Nomad list failed',
+        context: { agentId },
+      });
+    }
+
+    let removed = 0;
+    const failedRuntimeIds: string[] = [];
+    for (const { ID: jobId } of jobs) {
+      if (!isJobOfAgent(jobId, agentId)) continue;
+      const outcome = await this.purgeJobOfAgent(jobId, agentId);
+      if (outcome === 'removed') removed += 1;
+      else if (outcome === 'failed') failedRuntimeIds.push(jobId);
+    }
+
+    if (failedRuntimeIds.length > 0) {
+      return err({
+        code: RUNTIME_ERROR_CODES.STOP_FAILED,
+        message: `Failed to remove ${failedRuntimeIds.length} Nomad job(s) of agent ${agentId}`,
+        context: { agentId, failedRuntimeIds, removed },
+      });
+    }
+    logger.info({ agentId, removed }, 'Nomad jobs of deleted agent removed');
+    return ok({ removed });
+  }
+
+  /**
+   * Purges one job after a second check on its Meta: a job that names another agent is left alone.
+   * A job that vanished since the listing counts as already gone.
+   */
+  private async purgeJobOfAgent(jobId: string, agentId: string): Promise<'removed' | 'skipped' | 'failed'> {
+    try {
+      const job = await this.fetchJob(jobId);
+      if (!job) return 'skipped';
+      const metaAgentId = job.Meta?.['herobids.agentId'];
+      if (metaAgentId !== undefined && metaAgentId !== agentId) {
+        logger.warn({ agentId, jobId }, 'Skipped Nomad job whose Meta names a different agent');
+        return 'skipped';
+      }
+    } catch (error) {
+      logger.warn({ agentId, jobId, errorClass: error instanceof Error ? error.name : typeof error }, 'Failed to read Nomad job before purge');
+      return 'failed';
+    }
+
+    // No sessionId option: the session-mismatch guard does not apply to a deleted agent.
+    const stopped = await this.stop(jobId);
+    if (!stopped.ok) {
+      logger.warn({ agentId, jobId, code: stopped.error.code }, 'Failed to purge Nomad job of deleted agent');
+      return 'failed';
+    }
+    return 'removed';
   }
 
 

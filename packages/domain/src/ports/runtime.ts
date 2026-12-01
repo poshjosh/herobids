@@ -194,6 +194,12 @@ export interface RuntimeStopOptions {
   sessionId?: string;
 }
 
+/** Outcome of removing every runtime of one agent. */
+export interface RemoveAgentRuntimesResult {
+  /** Runtimes removed (a runtime that was already gone is not counted). */
+  removed: number;
+}
+
 // ── The Port ────────────────────────────────────────────────────────────────
 
 import type { Result } from '../result.js';
@@ -293,4 +299,13 @@ export interface RuntimePort {
 
   /** Stop and remove a candidate that never got promoted. */
   discardCandidate(runtimeRef: string): Promise<Result<void, RuntimeError>>;
+
+  /**
+   * Stop and remove every runtime of an agent that was deleted: the canonical runtime, a promoted or
+   * standby update candidate, and any held copy. The adapter discovers them itself, because the
+   * agent's sessions (and their stored runtime refs) are already gone. Matching is exact on the agent
+   * ID, so another agent's runtimes are never touched. A failure on one runtime does not stop the
+   * others. If any removal failed, the result is an error whose context lists the failed runtime IDs.
+   */
+  removeAgentRuntimes(agentId: string): Promise<Result<RemoveAgentRuntimesResult, RuntimeError>>;
 }

@@ -411,3 +411,47 @@ describe('AgentRuntimeLauncher — update candidate config', () => {
     expect(candidate.toolPolicy).toEqual(toolPolicy);
   });
 });
+
+describe('AgentRuntimeLauncher — stopByAgentId (agent deletion cleanup)', () => {
+  it('delegates to the port removal of every runtime of the agent, not to stop(agentId)', async () => {
+    const port = new StubRuntimeAdapter();
+    const removeSpy = vi.spyOn(port, 'removeAgentRuntimes');
+    const stopSpy = vi.spyOn(port, 'stop');
+    const launcher = new AgentRuntimeLauncher({ port });
+
+    await launcher.stopByAgentId('agent-1');
+
+    expect(removeSpy).toHaveBeenCalledExactlyOnceWith('agent-1');
+    expect(stopSpy).not.toHaveBeenCalled();
+  });
+
+  it('removes the agent runtimes held by the port and leaves another agent’s alone', async () => {
+    const port = new StubRuntimeAdapter();
+    const launcher = new AgentRuntimeLauncher({ port });
+    await port.launch({ ...BASE_LAUNCH_CONFIG, agentId: 'agent-1', sessionId: 'sess-1' });
+    await port.launch({ ...BASE_LAUNCH_CONFIG, agentId: 'agent-2', sessionId: 'sess-2' });
+
+    await launcher.stopByAgentId('agent-1');
+
+    const remaining = await port.list();
+    expect(remaining.ok && remaining.data.map((runtime) => runtime.agentId)).toEqual(['agent-2']);
+  });
+
+  it('does not throw when the port reports a removal failure', async () => {
+    const port = new StubRuntimeAdapter();
+    vi.spyOn(port, 'removeAgentRuntimes').mockResolvedValue({
+      ok: false,
+      error: { code: RUNTIME_ERROR_CODES.STOP_FAILED, message: 'one job failed', context: { failedRuntimeIds: ['x'] } },
+    });
+    const launcher = new AgentRuntimeLauncher({ port });
+
+    await expect(launcher.stopByAgentId('agent-1')).resolves.toBeUndefined();
+  });
+});
+
+const BASE_LAUNCH_CONFIG = {
+  image: 'herobids-agent:latest',
+  env: {},
+  labels: {},
+  resources: { memoryLimitMb: 512, cpuShares: 256, maxProcesses: 10, tempStorageMb: 100 },
+};

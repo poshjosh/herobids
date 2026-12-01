@@ -336,7 +336,7 @@ Nothing below has been implemented. Implementation starts only after the user gi
   - Config: remove `agentUpdate.rollbackWindowMs` from `packages/domain/src/config/schema.ts` (and the `agentUpdate` block if it becomes empty), `config/default.yaml`, the `AGENT_UPDATE_ROLLBACK_WINDOW_MS` mapping in `apps/worker/src/config.ts`, the wiring in `apps/worker/src/index.ts`, and the commented entry in `.env.example`.
   - Update the tests: orchestrator (drop the `rollbackUntil` assertion and window constant), handover, sweep, Docker manager and adapter, repository integration.
 - **R2 [DONE]. Sweep: superseded containers.** In `agent-container-sweep.ts`, replace the "retained until `rollbackUntil`" branch with the rule in section 7: discard a container whose session is not current while the agent has a different current session, and keep `update_failed`-held sessions. Tests: retire-fallback leftover is discarded, a user-stopped agent's canonical container is kept, an `update_failed` source is kept, and an agent with a non-terminal update is skipped.
-- **R3 [PENDING]. Candidate-aware `stopByAgentId`** (section 8.6). Implement discovery and removal for Docker and Nomad, with tests:
+- **R3 [DONE]. Candidate-aware `stopByAgentId`** (section 8.6). Implement discovery and removal for Docker and Nomad, with tests:
   - Nomad: purges `agent-<id>` and `agent-<id>-<8 hex>`, never a different agent's job, including an `abc` versus `abcd` case and a non-hex suffix.
   - Nomad: delete after promotion purges the live candidate job.
   - Docker: removes the canonical, candidate and held containers of the agent, and none of another agent's.
@@ -403,3 +403,10 @@ Non-blocking findings from code reviews. Grouped by item.
 - LOW: a live non-canonical leftover with no current session is force-removed without a graceful stop, unlike the superseded case.
 - LOW: no tests for a superseded container with status `crashed` or `unknown`, or a retained live superseded container.
 - LOW: `counts.stopped` and `counts.discarded` both increment for one stopped-then-discarded container. Note it in the `SweepCounts` comment.
+
+### R3 (candidate-aware `stopByAgentId`, section 8.6)
+- MEDIUM (owner decision): the cleanup is unconditional. Any `agent:cleanup:<id>` message now force-removes the agent's containers and purges its jobs, and `stopByAgentId` does not check that the agent row is gone (section 8.6 says no database). A stray or replayed publish would remove a live agent's runtime. Suggested guard: look up `getAgent(agentId)` first and skip with a warning if the row exists or the lookup fails. This needs a plan decision because it adds a DB read to a path the plan says is DB-free.
+- MEDIUM: a failed removal is logged once at `warn` and never retried. The comment at the cleanup publish in `apps/api/src/routes/agents.ts` claims reconciliation covers missed deliveries, which is not true today (the Docker sweep ignores containers whose agent row is gone, and the Nomad recovery sweep is N1). Log failures at `error`, reword the comment, and give the orphan sweep (agent row missing) to N1.
+- LOW: for the suffixed Nomad form (`agent-<id>-<8hex>`), require Meta `herobids.agentId === agentId`. Today an absent Meta passes on the name match alone.
+- LOW: add the empty-`agentId` guard to the Docker removal, as Nomad has.
+- LOW: add a Docker test where the fake daemon ignores the label filter and returns another agent's container, to exercise the client-side label check. Add a test for "delete wins a race with an in-flight update".

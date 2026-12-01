@@ -6,6 +6,7 @@ import type {
   RuntimeReconcileResult,
   RuntimeTerminationHandler,
   RuntimeError,
+  RemoveAgentRuntimesResult,
 } from '@herobids/domain';
 import { ok, err, type Result } from '@herobids/domain';
 import { RUNTIME_ERROR_CODES, notImplementedRuntimeError } from '@herobids/domain';
@@ -84,6 +85,16 @@ export class StubRuntimeAdapter implements RuntimePort {
     return () => {
       this.terminationHandlers.delete(handler);
     };
+  }
+
+  async removeAgentRuntimes(agentId: string): Promise<Result<RemoveAgentRuntimesResult, RuntimeError>> {
+    let removed = 0;
+    for (const [runtimeId, handle] of this.runtimes) {
+      if (handle.agentId !== agentId) continue;
+      this.runtimes.delete(runtimeId);
+      removed += 1;
+    }
+    return ok({ removed });
   }
 
   async startCandidate(): Promise<Result<never, RuntimeError>> {

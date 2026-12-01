@@ -144,6 +144,27 @@ describe('StubRuntimeAdapter', () => {
     expect(result.data.runningCount).toBe(1);
   });
 
+  it('removeAgentRuntimes removes every runtime of the agent and reports the count', async () => {
+    const adapter = new StubRuntimeAdapter();
+    await adapter.launch({ ...BASE_LAUNCH, agentId: 'agent-1', sessionId: 'sess-1' });
+    await adapter.launch({ ...BASE_LAUNCH, agentId: 'agent-1', sessionId: 'sess-1b' });
+    await adapter.launch({ ...BASE_LAUNCH, agentId: 'agent-2', sessionId: 'sess-2' });
+
+    const result = await adapter.removeAgentRuntimes('agent-1');
+
+    expect(result).toEqual({ ok: true, data: { removed: 2 } });
+    const list = await adapter.list();
+    expect(list.ok && list.data.map((runtime) => runtime.agentId)).toEqual(['agent-2']);
+  });
+
+  it('removeAgentRuntimes succeeds with a zero count for an agent with no runtimes', async () => {
+    const adapter = new StubRuntimeAdapter();
+
+    const result = await adapter.removeAgentRuntimes('agent-1');
+
+    expect(result).toEqual({ ok: true, data: { removed: 0 } });
+  });
+
   it('onTermination returns an unsubscribe function', () => {
     const adapter = new StubRuntimeAdapter();
     const unsub = adapter.onTermination(() => {});

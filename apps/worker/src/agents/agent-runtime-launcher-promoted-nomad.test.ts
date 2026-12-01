@@ -15,6 +15,7 @@ const AGENT_ID = '11111111-2222-3333-4444-555555555555';
 const SESSION_ID = 'sess-promoted';
 const RETIRED_JOB = `agent-${AGENT_ID}`;
 const PROMOTED_JOB = `agent-${AGENT_ID}-abcdef12`;
+const OTHER_AGENT_JOB = 'agent-99999999-2222-3333-4444-555555555555-abcdef12';
 
 interface Call { method: string; path: string }
 
@@ -24,6 +25,10 @@ function fakeNomadClient(calls: Call[]): NomadClient {
     calls.push({ method: options.method, path });
     const json = (body: unknown, status = 200): Response =>
       new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    if (options.method === 'GET' && path.split('?')[0] === '/v1/jobs') {
+      // The canonical job was purged at promotion. Another agent's job is still listed.
+      return json([PROMOTED_JOB, OTHER_AGENT_JOB].map((ID) => ({ ID, Name: ID, Status: 'running', Type: 'service' })));
+    }
     const isPromoted = path.startsWith(`/v1/job/${encodeURIComponent(PROMOTED_JOB)}`);
     if (options.method === 'GET' && path.includes('/allocations')) {
       return json(isPromoted ? [{ ID: 'alloc-1', ClientStatus: 'running' }] : []);
@@ -47,9 +52,9 @@ function buildLauncher(options: { gate: boolean; session?: { agentId: string; ru
     defaultResources: { memoryLimitMb: 512, cpuShares: 256, tempStorageMb: 100, maxProcesses: 50 },
     nomadClient: fakeNomadClient(calls),
   });
-  const agentRepo = { getSession: vi.fn(async () => options.session ?? null) } as never;
-  const launcher = new AgentRuntimeLauncher({ port, agentRepo, capacityAwareStartEnabled: options.gate });
-  return { launcher, calls };
+  const getSession = vi.fn(async () => options.session ?? null);
+  const launcher = new AgentRuntimeLauncher({ port, agentRepo: { getSession } as never, capacityAwareStartEnabled: options.gate });
+  return { launcher, calls, getSession };
 }
 
 const purges = (calls: Call[]): string[] =>
@@ -93,6 +98,24 @@ describe.each([
     await launcher.kill(SESSION_ID);
 
     expect(purges(calls)).toEqual([`/v1/job/${PROMOTED_JOB}`]);
+  });
+});
+
+describe('agent deletion after a Nomad update', () => {
+  it('stopByAgentId purges the promoted candidate job although agent-<id> is gone and no session exists', async () => {
+    const { launcher, calls } = buildLauncher({ gate: false });
+
+    await launcher.stopByAgentId(AGENT_ID);
+
+    expect(purges(calls)).toEqual([`/v1/job/${PROMOTED_JOB}`]);
+  });
+
+  it('stopByAgentId does not read the database', async () => {
+    const { launcher, getSession } = buildLauncher({ gate: false });
+
+    await launcher.stopByAgentId(AGENT_ID);
+
+    expect(getSession).not.toHaveBeenCalled();
   });
 });
 

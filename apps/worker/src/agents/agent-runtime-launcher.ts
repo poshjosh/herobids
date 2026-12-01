@@ -757,14 +757,15 @@ export class AgentRuntimeLauncher {
   }
 
   /**
-   * Stop and remove a runtime by agentId alone — no session handle required.
-   * Used when the agent has been deleted and there is no session to look up
-   * (e.g. Redis-triggered cleanup after API DELETE /agents/:id).
+   * Stop and remove every runtime of an agent by agentId alone — no session handle required.
+   * Used when the agent has been deleted and its sessions (and stored runtime refs) are gone
+   * (e.g. Redis-triggered cleanup after API DELETE /agents/:id). The port finds the runtimes
+   * itself: the canonical one and any update candidate, whatever its name.
    */
   async stopByAgentId(agentId: string): Promise<void> {
-    const result = await this.port.stop(agentId);
+    const result = await this.port.removeAgentRuntimes(agentId);
     if (!result.ok) {
-      logger.warn({ error: result.error, agentId }, 'Failed to stop runtime by agentId');
+      logger.warn({ error: result.error, agentId }, 'Failed to remove all runtimes by agentId');
     }
   }
 

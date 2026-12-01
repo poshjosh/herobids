@@ -1270,7 +1270,9 @@ await agentRuntimeLauncher.startEventStream();
 
 // Subscribe to API-originated agent cleanup signals (agent:cleanup:{agentId}).
 // The API publishes to this channel after DELETE /agents/:id so the worker can
-// stop and remove the Docker container that still has no corresponding DB row.
+// stop and remove every runtime of the deleted agent (Docker containers, or Nomad jobs
+// including a promoted update candidate), which have no corresponding DB row any more.
+// The runtimes are discovered from the scheduler, not from the DB or the message payload.
 //
 // Uses a separate Redis connection (not the main redisClient) to avoid
 // interfering with BullMQ's internal connection management.
@@ -1286,9 +1288,9 @@ agentCleanupSubscriber.on('pmessage', (_pattern: string, channel: string, _messa
   if (agentCleanupInFlight.has(agentId)) return;
   agentCleanupInFlight.add(agentId);
   setTimeout(() => agentCleanupInFlight.delete(agentId), 1_000);
-  logger.info({ agentId }, 'Received agent:cleanup signal — stopping container');
+  logger.info({ agentId }, 'Received agent:cleanup signal — removing agent runtimes');
   agentRuntimeLauncher.stopByAgentId(agentId).catch((err: unknown) => {
-    logger.error({ err, agentId }, 'Failed to stop agent container via cleanup signal');
+    logger.error({ err, agentId }, 'Failed to remove agent runtimes via cleanup signal');
   });
 });
 

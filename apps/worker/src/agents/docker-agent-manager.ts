@@ -1065,6 +1065,45 @@ export class DockerAgentManager {
     logger.info({ containerRef }, 'Update candidate discarded');
   }
 
+  /**
+   * Stop and force-remove every container labelled for a deleted agent, whatever its name: canonical,
+   * update candidate, or one held by an `update_failed` row. Discovery is by label, because the agent's
+   * sessions are gone. Does not touch the agent row (the agent no longer exists). One failing container
+   * does not stop the others. Throws on a failed listing; otherwise returns the removed count and the
+   * IDs that failed.
+   */
+  async removeAgentContainers(agentId: string): Promise<{ removed: number; failedContainerIds: string[] }> {
+    const filters = encodeURIComponent(JSON.stringify({
+      label: ['herobids.role=agent', `herobids.agentId=${agentId}`],
+    }));
+    const res = await this.dockerRequest('GET', `/containers/json?all=true&filters=${filters}`);
+    if (!res.ok) {
+      throw new Error(`Docker list containers failed for agent ${agentId}: HTTP ${res.status}`);
+    }
+    const containers = await res.json() as Array<{ Id: string; State?: string; Labels?: Record<string, string> }>;
+
+    let removed = 0;
+    const failedContainerIds: string[] = [];
+    for (const container of containers) {
+      // The label filter already scopes the list; the check below guards against a daemon that ignores it.
+      if (container.Labels?.['herobids.agentId'] !== agentId) continue;
+      try {
+        if (container.State === 'running' || container.State === 'paused' || container.State === 'restarting') {
+          // A failed stop is not fatal: the forced removal below kills the container anyway.
+          await this.stopByContainerId(container.Id).catch((error: unknown) => {
+            logger.warn({ agentId, containerId: container.Id, errorClass: error instanceof Error ? error.name : typeof error }, 'Graceful stop failed before removal; forcing removal');
+          });
+        }
+        await this.discardCandidate(container.Id);
+        removed += 1;
+      } catch (error) {
+        logger.warn({ agentId, containerId: container.Id, errorClass: error instanceof Error ? error.name : typeof error }, 'Failed to remove container of deleted agent');
+        failedContainerIds.push(container.Id);
+      }
+    }
+    return { removed, failedContainerIds };
+  }
+
   private archiveUrl(containerName: string, containerPath: string): URL {
     const url = new URL(`/containers/${encodeURIComponent(containerName)}/archive`, this.dockerApiBase);
     url.searchParams.set('path', containerPath);

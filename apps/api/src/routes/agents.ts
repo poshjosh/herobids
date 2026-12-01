@@ -2718,7 +2718,7 @@ export async function agentRoutes(
       throw error;
     }
 
-    // Signal the worker to stop and remove the Docker container for each deleted agent.
+    // Signal the worker to stop and remove every runtime (Docker container or Nomad job) of each deleted agent.
     // Best-effort — the 204 response does not guarantee the worker received or
     // processed this signal. The worker's periodic reconciliation is the safety net
     // for missed deliveries (Redis pub/sub has no delivery guarantees).
