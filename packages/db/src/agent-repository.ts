@@ -458,7 +458,6 @@ export interface AgentUpdatePatch {
   failureReason?: string | null;
   transferredBytes?: number | null;
   promotedAt?: Date | null;
-  rollbackUntil?: Date | null;
   /** Merged into the existing meta jsonb. */
   meta?: Record<string, unknown>;
 }
@@ -651,22 +650,20 @@ export class AgentRepository {
   }
 
   /**
-   * True when a session is still needed for an update: as the source or rollback target of an
-   * in-flight update, inside a rollback window, or held after an unresolved `update_failed`.
-   * The startup sweep uses this to avoid removing a container that a rollback may still need.
+   * True when a session is still needed for an update: as the source or rollback session of a
+   * non-terminal update, or held after an unresolved `update_failed`. Nothing else is retained.
+   * The sweep uses this to avoid removing a container an in-flight or failed update still needs.
    */
-  async isSessionRetainedByUpdate(sessionId: string, now: Date = new Date()): Promise<boolean> {
+  async isSessionRetainedByUpdate(sessionId: string): Promise<boolean> {
     const rows = await this.db.select({ id: agentUpdates.id }).from(agentUpdates).where(and(
       or(eq(agentUpdates.sourceSessionId, sessionId), eq(agentUpdates.rollbackSessionId, sessionId)),
       or(
         notInArray(agentUpdates.state, AGENT_UPDATE_TERMINAL_STATES),
         eq(agentUpdates.state, 'update_failed'),
-        gt(agentUpdates.rollbackUntil, now),
       ),
     )).limit(1);
     return rows.length > 0;
   }
-
   /**
    * Compare-and-set state transition. Moves the row only when it is still in `from`.
    * `patch.meta` is merged into the existing jsonb rather than replacing it.

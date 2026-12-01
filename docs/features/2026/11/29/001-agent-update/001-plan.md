@@ -111,7 +111,7 @@ Each state transition is recorded on the update record before the next side effe
 6. **retiring**: remove the old runtime on both backends (D6). Docker stops and force-removes the old container, then renames the candidate to the canonical name. Nomad purges the old job after promotion (section 8.2). The Nomad candidate is never renamed: it keeps its own job ID and the adapter reports the actual ref. Retire failure keeps today's behaviour: retry, then fall back to a plain stop. If the stop works, the update still completes, the candidate keeps its staged name, and `meta.sourceRetired` is `false`. If the stop also fails, `meta.sourceStillRunning` is `true` and the sweep stops it. In both cases the sweep then removes the leftover old container (section 7), because it is no longer the agent's current session.
 7. **done**: record the outcome, including the attempt count and the error code if any.
 
-Failures before promotion roll back by stopping the candidate. The source was never paused or stopped, so it keeps running on its current version. A failure during promotion leaves the database unchanged, because the promotion is one transaction. A failure after promotion goes to the reverse handover in D6 (a process crash after promotion is the v1 exception, see 5.1). If that also fails, the agent shows `update_failed` with the old runtime still available, and the operator is alerted. A refusal for a stopped or crashed agent (`agent.update_not_running`) happens at `requested`, before any side effect, so there is nothing to roll back.
+Failures before promotion roll back by stopping the candidate. The source was never paused or stopped, so it keeps running on its current version. A failure during promotion leaves the database unchanged, because the promotion is one transaction. A failure after promotion goes to the reverse handover in D6 (a process crash after promotion is the v1 exception, see 5.1). If that also fails, the agent shows `update_failed`, the promoted runtime keeps running with the workspace, the replaced runtime has usually already been removed at retirement (it is held only if retirement had not yet run), and the operator is alerted. A refusal for a stopped or crashed agent (`agent.update_not_running`) happens at `requested`, before any side effect, so there is nothing to roll back.
 
 The sweep never recovers a row that a live in-process execution still owns. Failure reasons and logs carry codes and stages only, never raw runtime error text.
 
@@ -329,7 +329,7 @@ Status: all decisions below are recommended defaults, approved for planning. Imp
 Nothing below has been implemented. Implementation starts only after the user gives the go-ahead. Items R1 to R3 change code and run in order. Each leaves `pnpm lint` green.
 
 - **R0 [DONE]. Baseline commit.** (Committed by the user as `ce440abb`; HIGH findings H1 to H3 from its review fixed in the follow-up commit, see Outstanding Issues for the rest.) Review and commit the existing uncommitted Phase 4 (Nomad) and Phase 6 (release script) work, so R1 to R3 start from a clean tree. No behaviour change.
-- **R1 [PENDING]. Drop the rollback window.**
+- **R1 [DONE]. Drop the rollback window.**
   - Docker retirement stops and force-removes the old container (reuse `discardCandidate`), then renames the candidate to the canonical name. Remove the rename-to-retired step and the `retiredName` generation in `apps/worker/src/agents/handover.ts`. Drop the `retiredName` parameter from the `retire` port in `packages/domain/src/ports/runtime.ts`, the Docker adapter and manager, and the stub. The Nomad adapter already ignores it.
   - `agent-update-orchestrator.ts`: remove `rollbackWindowMs` and both `rollbackUntil` writes (after promotion and after a reverse handover).
   - `agent-repository.ts`: `isSessionRetainedByUpdate` loses its `rollbackUntil` clause and keeps non-terminal and `update_failed` rows. Stop accepting `rollbackUntil` in the transition input. Leave the DB column (migration 0095 is on `main`) and note the later drop.
@@ -390,3 +390,9 @@ Non-blocking findings from code reviews. Grouped by item.
 - LOW: stale "previous digest" wording in plan D6 and section 5 and in comments in `nomad-runtime-adapter.ts`, `agent-update-orchestrator.ts` and the orchestrator test title. The meta key `reverseHandoverDigest` could become `reverseHandoverImage`.
 - LOW: add a Docker test that `registerRecoveredRuntime(agentId, sessionId, 'herobids-agent-x')` followed by `stop` calls `stop('herobids-agent-x')`. Recovered Docker handles used to hold the agent ID, so the stop was a no-op. They now act on the container.
 
+### R1 (drop the rollback window)
+- MEDIUM: the DB integration test `packages/db/src/agent-repository-updates.integration.test.ts` was not run (no Postgres). Run it on `postgres:16` in R5.
+- LOW: on the first sweep after deploy, retained `-retired-` containers still inside their old 24-hour window are discarded once. Mention it in the release note (item 7).
+- LOW: add a sweep test that an `update_failed` source with a canonical name is kept while stopped (R2 reworks this branch).
+- LOW: the `rollbackUntil` schema comment should reference the later cleanup migration that drops `rollback_until`.
+- LOW: re-flow an overlong comment at `docker-agent-manager.ts:538-540`, and restore two deleted blank lines (`agent-repository.ts` near the compare-and-set JSDoc, `handover.test.ts`).

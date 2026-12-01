@@ -68,8 +68,6 @@ export interface AgentUpdateOrchestratorDeps {
   /** Builds a candidate launch config. `image` overrides the default image (update target or previous digest). */
   buildCandidateConfig: (candidateSessionId: string, updateShortId: string, image?: string) =>
     RuntimeCandidateLaunchConfig | Promise<RuntimeCandidateLaunchConfig>;
-  /** How long a replaced runtime is kept for rollback after promotion (ms). */
-  rollbackWindowMs: number;
   /** Workspace size ceiling in bytes. Defaults to the AGENT_WORKSPACE_QUOTA_MB quota. */
   workspaceQuotaBytes?: () => number;
 }
@@ -263,7 +261,6 @@ export class AgentUpdateOrchestrator {
         candidateSessionId: result.candidateSessionId,
         promotedSessionId: result.candidateSessionId,
         promotedAt: now,
-        rollbackUntil: new Date(now.getTime() + this.deps.rollbackWindowMs),
         targetImageDigest: result.imageDigest,
         meta: { sourceRetired: result.sourceRetired, sourceStillRunning: result.sourceStillRunning },
       });
@@ -343,10 +340,8 @@ export class AgentUpdateOrchestrator {
 
     const latest = await repository.getAgentUpdate(id);
     if (reverse.ok) {
-      const reverseNow = new Date();
       await repository.transitionAgentUpdate(id, latest?.state ?? stateNow, 'failed', {
         rollbackSessionId: reverse.data.candidateSessionId,
-        rollbackUntil: new Date(reverseNow.getTime() + this.deps.rollbackWindowMs),
         failureReason: `rolled_back_after_${failure.stage}`,
         meta: { reverseHandoverImage: previousImage },
       });

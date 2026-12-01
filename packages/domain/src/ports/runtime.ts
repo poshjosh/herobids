@@ -282,8 +282,8 @@ export interface RuntimePort {
     runtimeRef: string,
   ): Promise<Result<WorkspaceManifestEntry[], RuntimeError>>;
 
-  /** Stop a runtime and keep it stopped under `retiredName` (rollback window). Does not delete it. */
-  retire(runtimeRef: string, retiredName: string): Promise<Result<void, RuntimeError>>;
+  /** Stop a replaced runtime and remove it. Nothing is kept, and the canonical name is free afterwards. */
+  retire(runtimeRef: string): Promise<Result<void, RuntimeError>>;
 
   /**
    * Rename a runtime to the canonical name. Resolves to the ref the runtime answers to afterwards.

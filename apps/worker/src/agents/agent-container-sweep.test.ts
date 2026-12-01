@@ -63,7 +63,7 @@ describe('sweepAgentContainers', () => {
       { containerId: 'c2', name: 'herobids-agent-agent-a-12345678', agentId: 'agent-a', sessionId: 'sess-cand', status: 'running' },
     ]);
 
-    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
 
     expect(counts.skippedInFlight).toBe(2);
     expect(stopped).toEqual([]);
@@ -76,21 +76,21 @@ describe('sweepAgentContainers', () => {
       { containerId: 'cur', name: 'herobids-agent-agent-b', agentId: 'agent-b', sessionId: 'sess-current', status: 'unknown' },
     ]);
 
-    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
 
     expect(stopped).toEqual([]);
     expect(discarded).toEqual([]);
     expect(counts.kept).toBe(1);
   });
 
-  it('stops a live source retained for rollback, and keeps an already-stopped one', async () => {
+  it('stops a live source held by an unresolved update, and keeps an already-stopped one', async () => {
     const repository = makeRepository({ currentSessionByAgent: { 'agent-c': 'sess-new' }, retainedSessions: ['sess-old'] });
     const { manager, stopped, discarded } = makeContainers([
-      { containerId: 'old', name: 'herobids-agent-agent-c-retired-abcd1234', agentId: 'agent-c', sessionId: 'sess-old', status: 'running' },
-      { containerId: 'oldStopped', name: 'herobids-agent-agent-c-retired-ffff0000', agentId: 'agent-c', sessionId: 'sess-old', status: 'stopped' },
+      { containerId: 'old', name: 'herobids-agent-agent-c', agentId: 'agent-c', sessionId: 'sess-old', status: 'running' },
+      { containerId: 'oldStopped', name: 'herobids-agent-agent-c', agentId: 'agent-c', sessionId: 'sess-old', status: 'stopped' },
     ]);
 
-    await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
+    await sweepAgentContainers({ repository: repository as never, manager: manager as never });
 
     expect(stopped).toEqual(['old']);
     expect(discarded).toEqual([]);
@@ -102,7 +102,7 @@ describe('sweepAgentContainers', () => {
       { containerId: 'canon', name: 'herobids-agent-agent-d', agentId: 'agent-d', sessionId: 'sess-d', status: 'stopped' },
     ]);
 
-    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
 
     expect(counts.kept).toBe(1);
     expect(discarded).toEqual([]);
@@ -115,7 +115,7 @@ describe('sweepAgentContainers', () => {
       { containerId: 'leftover', name: 'herobids-agent-agent-e-deadbeef', agentId: 'agent-e', sessionId: 'sess-crash', status: 'running' },
     ]);
 
-    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
 
     expect(discarded).toEqual(['leftover']);
     expect(stopped).toEqual([]);
@@ -128,7 +128,7 @@ describe('sweepAgentContainers', () => {
       { containerId: 'unlabelled', name: 'herobids-agent-agent-f', agentId: 'agent-f', sessionId: null, status: 'running' },
     ]);
 
-    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
 
     expect(counts.skippedNoSession).toBe(1);
     expect(stopped).toEqual([]);
@@ -143,7 +143,7 @@ describe('sweepAgentContainers', () => {
       { containerId: 'late', name: 'herobids-agent-agent-j-cafe0000', agentId: 'agent-j', sessionId: 'sess-j', status: 'running' },
     ]);
 
-    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
 
     expect(counts.skippedInFlight).toBe(1);
     expect(discarded).toEqual([]);
@@ -160,24 +160,24 @@ describe('sweepAgentContainers', () => {
       },
     });
     const { manager, stopped, discarded } = makeContainers([
-      { containerId: 'oldK', name: 'herobids-agent-agent-k-retired-aaaa1111', agentId: 'agent-k', sessionId: 'sess-old-k', status: 'running' },
-      { containerId: 'oldL', name: 'herobids-agent-agent-l-retired-bbbb2222', agentId: 'agent-l', sessionId: 'sess-old-l', status: 'running' },
+      { containerId: 'oldK', name: 'herobids-agent-agent-k', agentId: 'agent-k', sessionId: 'sess-old-k', status: 'running' },
+      { containerId: 'oldL', name: 'herobids-agent-agent-l', agentId: 'agent-l', sessionId: 'sess-old-l', status: 'running' },
     ]);
 
-    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
 
     expect(counts.skippedInFlight).toBe(2);
     expect(stopped).toEqual([]);
     expect(discarded).toEqual([]);
   });
 
-  it('discards a live non-current source whose rollback window has ended, without stopping it first', async () => {
+  it('discards a live non-current container no update holds (a pre-upgrade `-retired-` name), without stopping it first', async () => {
     const repository = makeRepository({ currentSessionByAgent: { 'agent-r': 'sess-new-r' } });
     const { manager, stopped, discarded } = makeContainers([
       { containerId: 'src', name: 'herobids-agent-agent-r-retired-cafe1234', agentId: 'agent-r', sessionId: 'sess-old-r', status: 'running' },
     ]);
 
-    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never, now: () => NOW });
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
 
     expect(discarded).toEqual(['src']);
     expect(stopped).toEqual([]);

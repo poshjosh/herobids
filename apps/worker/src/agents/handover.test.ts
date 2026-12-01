@@ -130,21 +130,20 @@ describe('handoverAgentRuntime', () => {
       imageDigest: DIGEST,
       runtimeRef: CANDIDATE_REF,
     });
-    expect(runtime.retire).toHaveBeenCalledWith(INPUT.sourceRuntimeRef, expect.stringMatching(new RegExp(`^${CANONICAL}-retired-[0-9a-f]{8}$`)));
+    expect(runtime.retire).toHaveBeenCalledWith(INPUT.sourceRuntimeRef);
     expect(repository.updateSession).toHaveBeenCalledWith(CANDIDATE_SESSION, { runtimeRef: CANONICAL });
     expect(redis.set).toHaveBeenCalledWith(restoreGateKey(CANDIDATE_SESSION), '1');
   });
 
-  it('uses a different retired name for each handover even when the update short id repeats', async () => {
-    const first = makeDeps([]);
-    const second = makeDeps([]);
-
-    await handoverAgentRuntime(first.deps, INPUT);
-    await handoverAgentRuntime(second.deps, INPUT);
-
-    expect(first.runtime.retire.mock.calls[0][1]).not.toEqual(second.runtime.retire.mock.calls[0][1]);
+  it('removes the source before renaming the candidate to the canonical name', async () => {
+    const { deps, runtime } = makeDeps(log);
+    const result = await handoverAgentRuntime(deps, INPUT);
+    expect(result).toEqual(SUCCESS);
+    expect(runtime.retire).toHaveBeenCalledTimes(1);
+    expect(runtime.retire).toHaveBeenCalledWith(INPUT.sourceRuntimeRef);
+    expect(runtime.rename).toHaveBeenCalledWith(CANDIDATE_REF, CANONICAL);
+    expect(log.indexOf('retire')).toBeLessThan(log.indexOf('rename'));
   });
-
   it('fails with the busy code and does not retry when the source manifest changes during the copy', async () => {
     const { deps, runtime, repository, redis } = makeDeps(log);
     runtime.computeWorkspaceManifest

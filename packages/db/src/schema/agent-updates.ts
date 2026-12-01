@@ -34,9 +34,9 @@ export const agentUpdates = pgTable('agent_updates', {
   failureReason: text('failure_reason'),
   /** Bytes copied during transfer, for operational visibility. */
   transferredBytes: integer('transferred_bytes'),
-  /** Set when the promotion commits. The rollback window runs from here. */
+  /** Set when the promotion commits. */
   promotedAt: timestamp('promoted_at', { withTimezone: true }),
-  /** Earliest time the old runtime may be removed. */
+  /** No longer written: the rollback window was dropped. Kept because migration 0095 is on main; drop it in a later cleanup migration. */
   rollbackUntil: timestamp('rollback_until', { withTimezone: true }),
   /** Stage timestamps and the requesting caller, kept for audit. */
   meta: jsonb('meta').$type<Record<string, unknown>>(),

@@ -429,7 +429,7 @@ const agentRuntimeLauncher = await (async () => {
     );
     const dockerAdapter = new DockerRuntimeAdapter(dockerManager, agentRepo);
     const dockerDocMaterializer = new DockerRuntimeDocumentMaterializer(dockerManager);
-    // Reclaims crash leftovers, frozen or live replaced sources, and containers past the rollback window.
+    // Reclaims crash leftovers, and replaced sources that a failed retire left behind.
     const runContainerSweep = async (): Promise<void> => {
       try {
         await recoverInterruptedUpdates(agentRepo);
@@ -447,7 +447,6 @@ const agentRuntimeLauncher = await (async () => {
       runtimeBackend,
       buildCandidateConfig: (candidateSessionId, updateShortId, image) =>
         sessionManager.buildUpdateCandidateConfig(candidateSessionId, updateShortId, image),
-      rollbackWindowMs: appConfig.agentUpdate.rollbackWindowMs,
     });
     return new AgentRuntimeLauncher({
       port: dockerAdapter,

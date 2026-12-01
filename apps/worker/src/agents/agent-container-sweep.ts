@@ -126,23 +126,21 @@ export async function recoverInterruptedUpdates(repository: SweepRepository, now
  * Rules per container, in order:
  * - Agent has a non-terminal update: skip (the orchestrator owns it).
  * - Current session of its agent: keep.
- * - Session retained by an update (rollback window, failed update): stop if still live, keep.
+ * - Session retained by an update (source or rollback session of a non-terminal or `update_failed` update): stop if still live, keep.
  * - Canonical stopped container with no update reference: keep, so Docker Start can restart a user-stopped
  *   agent (D4). Updates refuse stopped sources, so this keep is not for updates.
- * - Any other live container: stop (canonical) or discard (candidate or retired).
- * - Any other stopped container: discard (candidates and retired containers past the rollback window).
+ * - Any other live container: stop (canonical) or discard (candidate or replaced container).
+ * - Any other stopped container: discard (candidates and replaced containers).
  * - Unlabelled containers (no session label) are skipped and never reclaimed. They have no session to match
- *   against an update or rollback window, so a safe discard path is a documented gap (plan section 13).
+ *   against an update, so a safe discard path is a documented gap (plan section 13).
  *
  * Logs IDs and counts only, never workspace contents.
  */
 export async function sweepAgentContainers(deps: {
   repository: SweepRepository;
   manager: SweepManager;
-  now?: () => Date;
 }): Promise<SweepCounts> {
   const { repository, manager } = deps;
-  const now = deps.now ? deps.now() : new Date();
   const counts: SweepCounts = {
     scanned: 0, kept: 0, stopped: 0, discarded: 0, skippedInFlight: 0, skippedNoSession: 0, errors: 0,
   };
@@ -172,7 +170,7 @@ export async function sweepAgentContainers(deps: {
         continue;
       }
 
-      const retained = await repository.isSessionRetainedByUpdate(container.sessionId, now);
+      const retained = await repository.isSessionRetainedByUpdate(container.sessionId);
       if (retained) {
         if (!isStopped) {
           await manager.stopByContainerId(container.containerId);

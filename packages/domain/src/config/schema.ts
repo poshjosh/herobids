@@ -752,10 +752,6 @@ export const AgentApprovalsConfigSchema = z.object({
   resolveRateLimitPerMinute: z.number().int().min(1).default(20),
 }).default({});
 
-export const AgentUpdateConfigSchema = z.object({
-  /** How long a retired pre-update runtime is kept stopped for rollback before removal (ms). */
-  rollbackWindowMs: z.number().int().min(60_000).default(86_400_000),
-}).default({});
 
 /** Operator limits for agent-created agents (001-agent-creating-agents §3). */
 export const AgentCreationConfigSchema = z.object({
@@ -2045,7 +2041,6 @@ export const AppConfigSchema = z.object({
   }),
   agentDecisionHandler: AgentDecisionHandlerConfigSchema,
   agentApprovals: AgentApprovalsConfigSchema,
-  agentUpdate: AgentUpdateConfigSchema,
   agentCreation: AgentCreationConfigSchema,
   agentCostEstimates: AgentCostEstimatesSchema,
   evaluation: EvaluationConfigSchema.default({}),

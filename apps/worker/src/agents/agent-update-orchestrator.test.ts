@@ -12,7 +12,6 @@ const OLD_DIGEST = `sha256:${'a'.repeat(64)}`;
 const NEW_DIGEST = `sha256:${'b'.repeat(64)}`;
 const OLD_TAG_REF = 'ghcr.io/poshjosh/herobids-agent:sha-old1234';
 const NEW_TAG_REF = 'ghcr.io/poshjosh/herobids-agent:sha-new5678';
-const ROLLBACK_WINDOW_MS = 24 * 60 * 60_000;
 const ENTRY = { path: 'notes/plan.md', size: 10, sha256: 'c'.repeat(64) };
 
 type Session = {
@@ -32,7 +31,6 @@ type UpdateRow = {
   targetImageRef: string | null;
   rollbackSessionId: string | null;
   failureReason: string | null;
-  rollbackUntil: Date | null;
   updatedAt: Date;
   meta: Record<string, unknown>;
 };
@@ -75,7 +73,7 @@ function makeRepository() {
       if (active) return { update: active, created: false };
       const row: UpdateRow = {
         id: input.id, agentId: input.agentId, state: 'requested', sourceSessionId: input.sourceSessionId,
-        targetImageRef: input.targetImageRef, rollbackSessionId: null, failureReason: null, rollbackUntil: null,
+        targetImageRef: input.targetImageRef, rollbackSessionId: null, failureReason: null,
         updatedAt: new Date(0), meta: input.meta ?? {},
       };
       updates.set(row.id, row);
@@ -139,8 +137,7 @@ function makeRuntime(workspaces: Map<string, typeof ENTRY[]>) {
       return ok({ bytes: 10 });
     }),
     stop: vi.fn(async () => ok(undefined)),
-    retire: vi.fn(async (ref: string, name: string) => {
-      workspaces.set(name, workspaces.get(ref) ?? []);
+    retire: vi.fn(async (ref: string) => {
       workspaces.delete(ref);
       return ok(undefined);
     }),
@@ -170,7 +167,6 @@ function setup(options: { workspaceQuotaBytes?: number; runtimeBackend?: string 
     repository: repository as never,
     redis: redis as never,
     buildCandidateConfig,
-    rollbackWindowMs: ROLLBACK_WINDOW_MS,
     workspaceQuotaBytes: options.workspaceQuotaBytes !== undefined ? () => options.workspaceQuotaBytes! : undefined,
     runtimeBackend: options.runtimeBackend ?? 'docker',
   });
@@ -203,7 +199,7 @@ describe('AgentUpdateOrchestrator', () => {
     ctx = setup();
   });
 
-  it('runs an active-source update to done and records the rollback window', async () => {
+  it('runs an active-source update to done, removing the replaced runtime and no rollback deadline', async () => {
     const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
     expect(created.ok).toBe(true);
     if (!created.ok) return;
@@ -213,7 +209,9 @@ describe('AgentUpdateOrchestrator', () => {
     expect(final?.state).toBe('done');
     expect(final?.promotedSessionId).toBeTruthy();
     expect(final?.targetImageDigest).toBe(NEW_DIGEST);
-    expect(final?.rollbackUntil!.getTime()).toBeGreaterThan(Date.now() + ROLLBACK_WINDOW_MS - 60_000);
+    expect(final?.meta).toMatchObject({ sourceRetired: true });
+    expect(ctx.runtime.retire).toHaveBeenCalledWith(CANONICAL);
+    expect(ctx.runtime.retire.mock.invocationCallOrder[0]).toBeLessThan(ctx.runtime.rename.mock.invocationCallOrder[0]!);
   });
 
   it('refuses a second update while one is in flight for the same agent (single-flight)', async () => {

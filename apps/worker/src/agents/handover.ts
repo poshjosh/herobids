@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import type { AgentRepository } from '@herobids/db';
 import type {
@@ -59,7 +58,7 @@ export interface HandoverResult {
   imageRef: string | null;
   /** Docker image ID, or the digest a Nomad ref carries. Null for a Nomad tag pin, where `imageRef` is the identity. */
   imageDigest: string | null;
-  /** False when the source could not be retired after promotion; a reconcile sweep must finish it. */
+  /** False when the source could not be removed after promotion; the sweep must finish it. */
   sourceRetired: boolean;
   /** True when the source is still running after the stop retries. */
   sourceStillRunning: boolean;
@@ -156,9 +155,6 @@ export async function handoverAgentRuntime(
     }
   };
   const canonicalName = `herobids-agent-${agentId}`;
-  // Generated once per handover call and reused by every retry of the retire step,
-  // so a retried retire renames to the same name and stays idempotent.
-  const retiredName = `${canonicalName}-retired-${randomBytes(4).toString('hex')}`;
 
   let candidateSessionId: string | undefined;
   let candidateRef: string | undefined;
@@ -316,13 +312,14 @@ export async function handoverAgentRuntime(
     return err({ stage, promoted: true, message, candidateSessionId: stagedSessionId });
   };
 
-  // The old runtime is stopped and kept under the retired name for the rollback window. Its session is already
-  // 'stopped' in the database, so it cannot become current again. If the stop fails, the sweep stops it.
+  // The old runtime is stopped and removed, which frees the canonical name for the rename below. Its session is
+  // already 'stopped' in the database, so it cannot become current again. If retire fails, fall back to a plain
+  // stop; if that fails too, the sweep finishes the job.
   let sourceRetired = false;
   let sourceStillRunning = false;
   await gate('retire');
   const retireError = await attemptWithRetries(async () => {
-    expectOk(await runtime.retire(sourceRuntimeRef, retiredName));
+    expectOk(await runtime.retire(sourceRuntimeRef));
   });
   if (retireError === null) {
     sourceRetired = true;

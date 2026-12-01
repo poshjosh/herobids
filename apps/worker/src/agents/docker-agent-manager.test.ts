@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { DockerAgentManager } from './docker-agent-manager.js';
+import { DockerRuntimeAdapter } from './docker-runtime-adapter.js';
 
 // Records every log call so the putArchive tests can assert what reaches the log sink.
 const logOutput = vi.hoisted(() => ({ lines: [] as string[] }));
@@ -987,5 +988,82 @@ describe('DockerAgentManager — putArchive log redaction (M2)', () => {
     expect(logged).not.toContain('private-marker');
     expect(logged).not.toContain('path=');
     expect(logged).not.toContain('/archive');
+  });
+});
+/** Minimal Docker daemon: tracks container names, refuses a rename onto a taken name, and 404s unknown ones. */
+function makeNamedContainerDaemon(initial: string[], options: { failDeleteOf?: string } = {}) {
+  const names = new Set(initial);
+  const calls: string[] = [];
+  const fetchMock = vi.fn().mockImplementation(async (url: string, init: RequestInit = {}) => {
+    const parsed = new URL(url);
+    const method = init.method ?? 'GET';
+    const match = /^\/containers\/([^/]+)(?:\/(stop|rename|json))?$/.exec(parsed.pathname);
+    if (!match) return new Response(null, { status: 404 });
+    const name = decodeURIComponent(match[1]!);
+    const action = match[2];
+    calls.push(`${method} ${action ?? 'container'} ${name}`);
+    if (!names.has(name)) return new Response(null, { status: 404 });
+    if (method === 'POST' && action === 'stop') return new Response(null, { status: 204 });
+    if (method === 'DELETE' && !action) {
+      if (options.failDeleteOf === name) return new Response(null, { status: 500 });
+      names.delete(name);
+      return new Response(null, { status: 204 });
+    }
+    if (method === 'POST' && action === 'rename') {
+      const target = parsed.searchParams.get('name')!;
+      if (names.has(target)) return new Response('name in use', { status: 409 });
+      names.delete(name);
+      names.add(target);
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 404 });
+  });
+  return { names, calls, fetchMock };
+}
+describe('DockerAgentManager — retire', () => {
+  const CANONICAL = 'herobids-agent-agent-001';
+  const CANDIDATE = 'herobids-agent-agent-001-upd1234';
+  afterEach(() => { vi.unstubAllGlobals(); });
+  it('stops and removes the old container so the candidate can take the canonical name', async () => {
+    const daemon = makeNamedContainerDaemon([CANONICAL, CANDIDATE]);
+    vi.stubGlobal('fetch', daemon.fetchMock);
+    const manager = new DockerAgentManager(BASE_CONFIG as any, makeAgentRepo() as any);
+    await manager.retire(CANONICAL);
+    expect(daemon.names.has(CANONICAL)).toBe(false);
+    expect(daemon.calls.indexOf(`POST stop ${CANONICAL}`)).toBeLessThan(daemon.calls.indexOf(`DELETE container ${CANONICAL}`));
+    await manager.rename(CANDIDATE, CANONICAL);
+    expect([...daemon.names]).toEqual([CANONICAL]);
+  });
+  it('leaves the candidate rename blocked when the old container still holds the canonical name', async () => {
+    const daemon = makeNamedContainerDaemon([CANONICAL, CANDIDATE], { failDeleteOf: CANONICAL });
+    vi.stubGlobal('fetch', daemon.fetchMock);
+    const manager = new DockerAgentManager(BASE_CONFIG as any, makeAgentRepo() as any);
+    await expect(manager.retire(CANONICAL)).rejects.toThrow('Docker candidate discard failed: HTTP 500');
+    await expect(manager.rename(CANDIDATE, CANONICAL)).rejects.toThrow('HTTP 409');
+  });
+  it('treats an already-removed container as retired', async () => {
+    const daemon = makeNamedContainerDaemon([CANDIDATE]);
+    vi.stubGlobal('fetch', daemon.fetchMock);
+    const manager = new DockerAgentManager(BASE_CONFIG as any, makeAgentRepo() as any);
+    await expect(manager.retire(CANONICAL)).resolves.toBeUndefined();
+  });
+});
+describe('DockerRuntimeAdapter — retire', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+  it('retires through the manager with only the runtime ref', async () => {
+    const manager = { addTerminationListener: vi.fn(), retire: vi.fn().mockResolvedValue(undefined) };
+    const adapter = new DockerRuntimeAdapter(manager as any, makeAgentRepo() as any);
+    const result = await adapter.retire('herobids-agent-agent-001');
+    expect(result).toEqual({ ok: true, data: undefined });
+    expect(manager.retire).toHaveBeenCalledWith('herobids-agent-agent-001');
+  });
+  it('reports stop_failed with the runtime ref when the manager cannot remove the container', async () => {
+    const manager = { addTerminationListener: vi.fn(), retire: vi.fn().mockRejectedValue(new Error('daemon down')) };
+    const adapter = new DockerRuntimeAdapter(manager as any, makeAgentRepo() as any);
+    const result = await adapter.retire('herobids-agent-agent-001');
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: 'runtime.stop_failed', message: 'daemon down', context: { runtimeRef: 'herobids-agent-agent-001' } },
+    });
   });
 });

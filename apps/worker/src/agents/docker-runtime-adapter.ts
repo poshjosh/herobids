@@ -198,16 +198,15 @@ export class DockerRuntimeAdapter implements RuntimePort {
 
   async retire(
     runtimeRef: string,
-    retiredName: string,
   ): Promise<{ ok: true; data: void } | { ok: false; error: RuntimeError }> {
     try {
-      await this.manager.retire(runtimeRef, retiredName);
+      await this.manager.retire(runtimeRef);
       return ok(undefined);
     } catch (error) {
       return err({
         code: RUNTIME_ERROR_CODES.STOP_FAILED,
         message: error instanceof Error ? error.message : 'Docker retire failed',
-        context: { runtimeRef, retiredName },
+        context: { runtimeRef },
       });
     }
   }

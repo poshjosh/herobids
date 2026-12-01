@@ -535,8 +535,8 @@ export class DockerAgentManager {
         if (c.State === 'running' || c.State === 'paused') {
           runningAgentIds.add(agentId);
         } else if (c.State === 'exited' || c.State === 'dead') {
-          // Stopped container for an agent. Only the canonical name is removed. Candidates and retired
-          // rollback containers use other names and belong to the handover. An agent with an update in
+          // Stopped container for an agent. Only the canonical name is removed. Candidates and
+          // leftover replaced containers use other names and belong to the handover and the sweep. An agent with an update in
           // flight keeps its containers.
           const cname = c.Names[0]?.replace(/^\//, '');
           if (cname === `herobids-agent-${agentId}` && !agentIdsInUpdate.has(agentId)) {
@@ -1026,10 +1026,13 @@ export class DockerAgentManager {
     }
   }
 
-  /** Stop a container by reference and rename it so it can be kept for the rollback window. */
-  async retire(containerRef: string, retiredName: string): Promise<void> {
+  /**
+   * Stop a replaced container and force-remove it. Nothing is kept: removal frees the canonical
+   * name so the candidate can be renamed to it. A missing container counts as already removed.
+   */
+  async retire(containerRef: string): Promise<void> {
     await this.stopByContainerId(containerRef);
-    await this.rename(containerRef, retiredName);
+    await this.discardCandidate(containerRef);
   }
 
   /**
