@@ -39,6 +39,18 @@ Once set up, you have three options:
 
 3. **Plain message (single agent)** — If only one of your agents is running, just type your message normally. It will be delivered to that agent automatically.
 
+## How do I update my agent to the latest version?
+
+When a newer version of the agent software is available, open your agent's page (or its quick actions) and click **Check for updates**. If there is a newer version, the button becomes **Update**.
+
+- **Update keeps your agent's workspace files.** The new version starts next to the current one, your files are copied and checked, and then your agent switches over. It may be briefly unavailable at the switch. Larger workspaces take longer.
+- Your agent must be running. A stopped or crashed agent cannot be updated: start it first.
+- Your agent's prompt, settings, memory, trading state and history do not change.
+- Make sure your agent is idle before you update. Work it does during the copy may not be carried over. If files change while they are copied, the update stops with a "busy" message, nothing is changed, and you can try again.
+- A workspace over the size limit is refused before anything changes. The message shows your workspace size and the limit. Remove some files and try again.
+
+**Stop, Start and restart clear the workspace files** (the files your agent wrote while running). Pause and Resume do not touch them. Use Update when you want the newest version and your files.
+
 ## What is the scout-judge model, and how does escalation work?
 
 OpenAIdom uses a two-stage LLM routing system to balance cost and decision quality:

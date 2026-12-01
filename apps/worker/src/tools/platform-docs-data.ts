@@ -294,7 +294,7 @@ Agents operate on a tick-based lifecycle:
 3. Paused: Agent stops ticking but retains all state (positions, memory, bots). Can be resumed.
    While paused there are no scout/judge ticks and no market or watch wakes; trade decisions are rejected.
    Bots keep running. User messages received while paused are kept and answered on the first tick after resume.
-4. Stopped: Agent is fully stopped. All bots stopped. State preserved. Can be restarted.
+4. Stopped: Agent is fully stopped. All bots stopped. Memory, settings, trading state and history are preserved, but workspace files are cleared. Can be restarted.
 
 Agent states:
 - stopped: Not running (never started, or stopped by the user or platform). Bots stopped, agent doesn't tick
@@ -307,8 +307,9 @@ Lifecycle actions:
 - Start: Transitions from stopped → starting → active
 - Pause: Transitions to paused (takes effect by the next scheduled tick)
 - Resume: Transitions from paused → active (takes effect within the operator-configured pause poll interval)
-- Stop: Transitions from any running state → stopped
-- Restart: Stop then start
+- Stop: Transitions from any running state → stopped. Clears workspace files
+- Restart: Stop then start. Clears workspace files
+- Update: The user moves a running agent to the latest agent version from its page in the web app. Workspace files are kept. Stopped and crashed agents cannot be updated
 
 Bots share the agent's lifecycle but can be independently started/stopped while the agent runs.
 `,
@@ -1231,8 +1232,10 @@ Agent names with spaces must be wrapped in single or double quotes (e.g., \`"DCA
 | \`/start <agent>\` | Start a stopped agent |
 | \`/pause <agent>\` | Pause a running agent |
 | \`/resume <agent>\` | Resume a paused agent |
-| \`/stop <agent>\` | Stop an agent immediately |
-| \`/restart <agent>\` | Stop then start an agent |
+| \`/stop <agent>\` | Stop an agent immediately. Clears its workspace files |
+| \`/restart <agent>\` | Stop then start an agent. Clears its workspace files |
+
+Stop and restart clear the agent's workspace files (the files it wrote while running). Memory, settings, trading state and history are kept. To move a running agent to a new version without losing its files, use **Update** on the agent's page in the web app. There is no Telegram command for it.
 
 ### Configuration (agent must be stopped)
 
@@ -1399,6 +1402,18 @@ Once set up, you have three options:
 
 3. **Plain message (single agent)** — If only one of your agents is running, just type your message normally. It will be delivered to that agent automatically.
 
+## How do I update my agent to the latest version?
+
+When a newer version of the agent software is available, open your agent's page (or its quick actions) and click **Check for updates**. If there is a newer version, the button becomes **Update**.
+
+- **Update keeps your agent's workspace files.** The new version starts next to the current one, your files are copied and checked, and then your agent switches over. It may be briefly unavailable at the switch. Larger workspaces take longer.
+- Your agent must be running. A stopped or crashed agent cannot be updated: start it first.
+- Your agent's prompt, settings, memory, trading state and history do not change.
+- Make sure your agent is idle before you update. Work it does during the copy may not be carried over. If files change while they are copied, the update stops with a "busy" message, nothing is changed, and you can try again.
+- A workspace over the size limit is refused before anything changes. The message shows your workspace size and the limit. Remove some files and try again.
+
+**Stop, Start and restart clear the workspace files** (the files your agent wrote while running). Pause and Resume do not touch them. Use Update when you want the newest version and your files.
+
 ## What is the scout-judge model, and how does escalation work?
 
 OpenAIdom uses a two-stage LLM routing system to balance cost and decision quality:
@@ -1423,7 +1438,7 @@ OpenAIdom lets you set spending limits so you never get a surprise bill. There a
 You can set your own caps from the **Billing** page at any time. If you do not set any caps, no spending limits are enforced.
 
 See [Agent Billing Limits](/docs/agents/billing-limits) for the full explanation.`,
-    headings: ['How do approvals work?', 'How do I talk to my agent from Telegram?', 'What is the scout-judge model, and how does escalation work?', 'When does escalation happen?', 'What are billing limits, and what happens when I hit them?'],
+    headings: ['How do approvals work?', 'How do I talk to my agent from Telegram?', 'How do I update my agent to the latest version?', 'What is the scout-judge model, and how does escalation work?', 'When does escalation happen?', 'What are billing limits, and what happens when I hit them?'],
     tags: ['faqs', 'help'],
   },
   {

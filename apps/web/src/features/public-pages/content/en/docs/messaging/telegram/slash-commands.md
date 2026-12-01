@@ -30,8 +30,10 @@ Agent names with spaces must be wrapped in single or double quotes (e.g., `"DCA 
 | `/start <agent>` | Start a stopped agent |
 | `/pause <agent>` | Pause a running agent |
 | `/resume <agent>` | Resume a paused agent |
-| `/stop <agent>` | Stop an agent immediately |
-| `/restart <agent>` | Stop then start an agent |
+| `/stop <agent>` | Stop an agent immediately. Clears its workspace files |
+| `/restart <agent>` | Stop then start an agent. Clears its workspace files |
+
+Stop and restart clear the agent's workspace files (the files it wrote while running). Memory, settings, trading state and history are kept. To move a running agent to a new version without losing its files, use **Update** on the agent's page in the web app. There is no Telegram command for it.
 
 ### Configuration (agent must be stopped)
 

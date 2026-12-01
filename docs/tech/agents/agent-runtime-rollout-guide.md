@@ -87,6 +87,7 @@ Relaunch uses database state and Nomad jobs together. Doing one without the othe
 [maintenance-restart.sh](../../../infra/hetzner/scripts/maintenance-restart.sh) implements the same database steps, but its container stop is Docker-only. Do not use it for Nomad agents until it is made Nomad-aware.
 
 Skip live-mode agents unless the owner approves. Check `agents.unified_config.execution.mode` first.
+A relaunch discards the agent's workspace files. Update keeps them: see the [Agent updates operator guide](./agent-updates-operator-guide.md).
 
 ## 8. Verification checklist
 

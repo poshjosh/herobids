@@ -124,7 +124,7 @@ The walk counts regular files, including `web-cache/`. It skips `platformDirs` a
 
 Save order: `webCache.sizeMb: 0` skips saving; then the cache cap; then the workspace quota; then an atomic write. If the cap or quota is full, nothing is saved or deleted. The call still succeeds with the first page and a `saveError` that tells the agent to free space and call again. There is no in-memory fallback. When saving is skipped or fails, `nextOffset` is `null`, since it is an offset into the saved file. Other save failures (for example permissions) are logged and returned as `saveError` too.
 
-The cache is part of the ephemeral workspace: cached pages are lost when the runtime restarts.
+The cache is part of the ephemeral workspace: cached pages are lost when the runtime restarts, unless the user runs Update, which copies the workspace.
 
 The workspace quota still applies on top of `webCache.sizeMb`: with the free and starter quota of 100 MiB, the cache cannot grow past what the quota leaves free, whatever `sizeMb` says.
 
@@ -144,7 +144,7 @@ The workspace quota still applies on top of `webCache.sizeMb`: with the free and
 - The quota is soft. It is checked inside the container and does not stop a process that writes directly, such as `execute_code`. There is no hard disk limit for `/workspace`.
 - The web cache cap and the quota check are not atomic across concurrent calls, so two parallel saves can overshoot slightly.
 - `append_file` is not idempotent. A retry after a lost result appends twice. Use `edit_file` or `write_file` when the result must be repeatable.
-- The workspace is ephemeral: files do not survive a runtime restart.
+- The workspace is ephemeral: files do not survive a runtime restart, Stop, Start or relaunch. Only a user-run Update copies them to the new runtime ([operator guide](../agent-updates-operator-guide.md)), and only up to the worker's workspace quota.
 - Symlink swaps between the path check and the open are an existing race, unchanged here.
 - A crash can leave `.write-*.tmp` files, which count toward the quota until deleted.
 - `write_file` and `append_file` are not atomic (only `edit_file` is).

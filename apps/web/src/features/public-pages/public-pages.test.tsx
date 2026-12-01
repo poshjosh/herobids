@@ -1,5 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { IntlProvider } from 'react-intl';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { describe, expect, it } from 'vitest';
 import { messages } from '../../app/i18n/locales/en.js';
 import { PUBLIC_PAGE_REGISTRY, getSectionPages } from './contentRegistry.js';
@@ -41,5 +43,16 @@ describe('public pages docs groups', () => {
     expect(html).toContain('href="/docs/messaging"');
     expect(html).toContain('href="/docs/agents/agent-style"');
     expect(html).toContain('href="/docs/messaging/telegram/slash-commands"');
+  });
+});
+describe('help FAQ update entry', () => {
+  it.each(['en', 'ar', 'hi'])('renders the workspace warning outside the last list item (%s)', async (locale) => {
+    const loaded = await loadContent('help', 'faqs', locale);
+    const html = renderToStaticMarkup(<ReactMarkdown remarkPlugins={[remarkGfm]}>{loaded?.content ?? ''}</ReactMarkdown>);
+    const listItems = [...html.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((match) => match[1] ?? '');
+    const warningParagraph = html.match(/<p><strong>(?:Stop, Start and restart|الإيقاف والبدء|Stop, Start और)[^<]*<\/strong>/);
+    expect(warningParagraph).not.toBeNull();
+    // The bold line must be its own paragraph, not inside a bullet.
+    expect(listItems.some((item) => /Stop, Start and restart|الإيقاف والبدء|Stop, Start और/.test(item))).toBe(false);
   });
 });

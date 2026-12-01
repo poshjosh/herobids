@@ -1,0 +1,129 @@
+# Agent Updates: Operator Guide
+
+How an agent is moved to the latest agent version without losing its workspace, what limits apply, which settings exist, and what to do when an update ends in `update_failed`. You do not need the plan to operate this. The design and review history are in [the plan](../../features/2026/11/29/001-agent-update/001-plan.md).
+
+Related: [Agent runtime rollout guide](./agent-runtime-rollout-guide.md) (how to ship runtime changes), [Deploy](../../../infra/hetzner/docs/deploy.md) (the image pin and `release-agent-image.sh`), [File tools](./tools/file-tools.md) (workspace quota).
+
+## 1. How an update works
+
+A user (or an API client) clicks **Update** on a running agent. The API records an update and the worker starts a second runtime for the same agent on the latest image, next to the current one. The new runtime has its own session and API key and does no work. The worker copies `/workspace` from the current runtime into it (Docker: archive API, container to container; Nomad: `tar` through the Nomad exec API, because the two allocations may be on different nodes). It reads a manifest of the workspace (relative path, size, sha256) before and after the copy, and the new runtime's manifest must match. If the two source manifests differ, the agent wrote files during the copy and the update fails with `agent.update_agent_busy`. A copy error is retried once. The current runtime is never paused or stopped before the switch, so a failure before the switch changes nothing for the agent.
+
+When the copy is verified, one database transaction ends the old session and makes the new one current. The old runtime is then removed (Docker: stopped and force-removed, then the new container is renamed to `herobids-agent-<agentId>`; Nomad: the old job `agent-<agentId>` is purged, and the new job keeps its own ID `agent-<agentId>-<8 hex>` for good). If a step after the switch fails, the worker runs a reverse handover from the new runtime onto the previous image. Prompt, settings, model policy, skills, credentials, memory, trading state, reminders and conversation history live in Postgres and Redis and are not touched. Running processes, browser state and actions already taken outside the platform are not carried over.
+
+Stop, Start, restart and relaunch (including `release-agent-image.sh --relaunch`) still discard the workspace. Only Update keeps it. On Docker, Stop keeps the stopped container until the next Start or the reconcile removes it.
+
+Only a running agent (running, starting, paused or unhealthy, anything with a current session) can be updated. A stopped or crashed agent is refused with `agent.update_not_running`. Cancel is possible until the switch. Start, Stop and Resume are refused while an update is active, and Delete checks for one first (a small race remains, plan section 13).
+
+## 2. Image pin (required)
+
+An update needs a fixed version to move to. The API and the worker both refuse a floating ref.
+
+- Accepted: a tagged ref other than `latest` (for example `ghcr.io/poshjosh/herobids-agent:sha-<commit>`), or a digest ref (`name@sha256:...`).
+- Refused: no tag, or `:latest`. The API then reports no target (`agent.update_no_target`) and logs an error with `alert=operator_action_required` at startup.
+- Nomad: `NOMAD_AGENT_IMAGE`, falling back to `nomad.agentImage` in `config/default.yaml`. The default there is `...:latest`, so an environment that never set `NOMAD_AGENT_IMAGE` has no update target. Staging and production set it through `release-agent-image.sh` (see [Deploy](../../../infra/hetzner/docs/deploy.md)).
+- Docker: `AGENT_IMAGE`. If it is unset there is no target. The compose file sets `AGENT_IMAGE: herobids-agent:latest` in the worker's `environment:` block only, which is not a valid target. Compose gives `environment:` precedence over `env_file`, so an `AGENT_IMAGE` set in `.env` reaches the API but is overridden for the worker. On Docker, set the pin in a compose override that covers both services.
+- The API reads the variable at startup, as the worker does, so both processes must be recreated after the pin moves. `release-agent-image.sh` now recreates the worker and the API together (`up -d --force-recreate --no-deps worker api`) and checks that both report the new value. If the pin is moved any other way (a hand edit plus `setup-env.sh`, or a release made with a version of the script that recreated only the worker), recreate the API too. The deploy scripts (`deploy.sh`, `push.sh`) run `up -d --build`, which recreates a service whose configuration changed; that is reasoned from compose behaviour and was not run against a live server.
+- What a stale API pin does. The API compares by equality with the ref it holds. After a release with the API still on the old pin, an agent still on the old image shows "up to date", and an agent launched after the release (on the new image) is offered an update to the old pin, which would downgrade it. Fix it by recreating the API.
+- Manual recreate, on the server. Compose reads `NPM_TOKEN` for the build secret definition even when nothing is built, so export it first (the script does the same). A plain `restart` does not re-read the env file:
+
+```sh
+cd /opt/herobids
+export NPM_TOKEN="$(grep -E '^NPM_TOKEN=' .env | head -1 | cut -d= -f2- | tr -d '[:space:]')"
+docker compose -f docker-compose.yaml -f <overlay> up -d --force-recreate --no-deps worker api
+```
+
+- Nomad compares image refs. A tag pin records no digest, and the worker never resolves a digest from a registry. A tag must therefore be immutable (use `sha-<commit>`), or two different images share one identity.
+- An agent launched before this feature has no recorded image and shows "version unknown". It is offered the update.
+
+## 3. Limits
+
+| Limit | Value | Where it comes from |
+|---|---|---|
+| Workspace size (refused before copying) | In the worker process: `AGENT_WORKSPACE_QUOTA_MB` from the worker's own environment, else 100 MiB. YAML `agentRuntime.sandboxDefaults.workspaceDiskMb` is not read there | `getWorkspaceQuotaBytes` in `apps/worker/src/tools/file-limits.ts`. Sum of regular-file sizes in the source manifest. Refused with `agent.update_workspace_too_large` |
+| Nomad stream cap | quota + 64 MiB, never above 2,000,000,000 bytes | `workspaceTransferCapBytes` in `nomad-runtime-adapter.ts` |
+| Transfer deadline | 10 minutes per exec or archive transfer, Docker and Nomad | Hard-coded (`WORKSPACE_TRANSFER_TIMEOUT_MS`, `WORKSPACE_EXEC_TIMEOUT_MS`) |
+| Automatic retries | One transfer retry. A busy agent is never retried | Hard-coded |
+| Concurrent updates | One per agent (database unique index). No per-user or global cap | Not configurable |
+| Entry count and per-file limits | None | Not implemented |
+
+Nomad exec truncates a streamed `tar` silently at about 2.14 GB (2,147,483,648 bytes). Keep `AGENT_WORKSPACE_QUOTA_MB` below that. The worker's stream cap tops out at 2,000,000,000 bytes (a quota of about 1,843 MiB plus the 64 MiB overhead), so a quota above that adds nothing, and a workspace near it fails as a transfer error. The manifest check turns any truncation into a failed update, never a corrupted workspace.
+
+The limit is the worker's quota, not the agent's own tier quota. The fallback to `sandboxDefaults.workspaceDiskMb` in `getWorkspaceQuotaBytes` reads `AGENT_RUNTIME_CONFIG_JSON`, a variable the worker injects into agent containers and does not have itself. In the worker process the fallback is therefore the built-in 100 MiB, whatever the YAML says. Agents on the pro tier have a 500 MiB quota (`resourceProfiles.pro.workspaceDiskMb`), so a 150 MiB workspace is refused with a limit of 100 MB. To allow the largest tier, set `AGENT_WORKSPACE_QUOTA_MB=500` in the worker's environment: on the servers, in `infra/hetzner/.env.<env>` (uploaded as `/opt/herobids/.env` and read through the compose `env_file`), then recreate the worker. The worker process reads it for update limits only. Containers get their own per-tier value from the launcher. The size and limit shown to the user are this worker quota. Using each agent's own tier quota in the orchestrator and in the Nomad stream cap is a follow-up (plan, Outstanding Issues, Item 7).
+
+## 4. Settings
+
+Nomad only, in `config/default.yaml` under `nomad:`. YAML only: none has an environment override.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `nomad.candidateReadyTimeoutMs` | `180000` (min 5000) | How long the update waits for the new allocation to run and accept exec. On timeout, or if the allocation ends first, the launch fails and the candidate job is purged |
+| `nomad.candidateReadyPollIntervalMs` | `2000` (min 100) | How often readiness is checked |
+| `nomad.candidateSweep.purgeOrphans` | `false` | Also purge a candidate job whose agent row is missing from this worker's database. See the risk below |
+| `nomad.candidateSweep.maxOrphanPurgesPerRun` | `5` (min 1) | Most orphan purges per sweep run. Only applies with `purgeOrphans: true` |
+
+Risk of `purgeOrphans: true`: a worker whose database does not know an agent cannot tell "deleted" from "unknown". A fresh local database pointed at a shared cluster or namespace, or a restored or empty database, sees every live promoted job as an orphan and would purge it. Enable it only where this worker's database is the sole authority for `nomad.namespace`. With it off, such a job is logged at `warn` with its IDs and left alone. With it on, a run that finds more orphans than `maxOrphanPurgesPerRun` skips the rest and logs `alert=operator_action_required` at `error`, because a mass of orphans means the database is probably wrong. Treat that line as "stop and check which database this worker uses".
+
+There is no `agentUpdate` block and no rollback window. Docker has no update settings.
+
+Not configurable (constants in the code): the sweep interval (60 minutes), the stale-row age (15 minutes), the candidate purge attempts (2), the update poll cadence.
+
+## 5. Sweeps and recovery
+
+The worker runs these at start and then every 60 minutes. They read the database, so they hold across restarts. A row that a live in-process update still owns is skipped.
+
+- Stale update rows (not touched for 15 minutes): a pre-promotion row is failed as `interrupted` and its `standby` candidate session is ended. A `promoting` row whose source is still current is failed. A `promoting` row whose candidate is already current is held as `update_failed` (`promoted_before_crash`), a `promoting` row whose agent has no current session at all is held as `promotion_state_unknown`, and a stale `retiring` row is held as `update_failed` (`crashed_after_promotion`). Both log `alert=operator_action_required`. A stale `transferring` row is left alone (a long copy does not refresh the row, so it may be live on another replica) and logs the same alert. Use section 7 for all of them.
+- Docker container sweep. Keeps the current session's container, whatever its name. Skips an agent with an active update. Stops a container held by an `update_failed` row and keeps it. Stops and removes a container whose session is not current while the agent has a different current session (for example the old container when retirement could only stop it). Keeps a stopped canonical container of an agent with no current session, so Start works. Removes other leftovers (candidates). Containers without a session label are never touched. Remove them by hand after checking the container (section 7, step f). Development and staging environments deployed from `main` before this release may hold `herobids-agent-<id>-retired-...` containers, a 24-hour rollback copy that never shipped in a tagged release. The first sweep removes them.
+- Nomad candidate job sweep. Looks only at `agent-<id>-<8 hex>` jobs, never the canonical `agent-<id>`. It purges one only if its Meta `herobids.agentId` matches the name, it is older than 15 minutes, nothing references it (no active update, no non-terminal session, no session or update row that records it as `runtime_ref`), and this database shows it abandoned (its Meta session exists, belongs to the agent, and is `stopped`, `crashed` or `standby`). A job whose Meta session is unknown is skipped and counted, so a stale or restored database cannot purge a live promoted job. Missing-agent jobs follow `purgeOrphans` (section 4).
+- Deleting an agent: the cleanup signal removes every runtime of the agent. Docker: every container labelled for the agent (canonical, candidate, held), stopped if live, then removed. Nomad: every job named exactly `agent-<id>` or `agent-<id>-<8 hex>`. A failure on one runtime is logged and does not stop the others. If the signal is lost, nothing reclaims a canonical Nomad job or a Docker container later. Only the `purgeOrphans` sweep covers candidate jobs. Find leftovers with the commands in section 7 and remove them by hand.
+
+## 6. Capacity
+
+During an update the host (Docker) or the Nomad node holds two runtimes of one agent: the old one and the new one, each with its own workspace copy. Before running updates for many agents at once, check spare CPU, memory and disk. Nothing limits how many agents update at the same time, so a large batch needs room for as many extra runtimes. On Nomad, a candidate that cannot be placed stays pending until `candidateReadyTimeoutMs`, then the update fails with nothing changed (`infra/hetzner/scripts/check-nomad-capacity.sh` shows free slots). After a successful update no extra copy remains.
+
+## 7. Failed update runbook (`update_failed`)
+
+An update that failed before the switch needs no action: the agent kept running on its current version, and the user sees a message with a code (`agent.update_workspace_too_large`, `agent.update_agent_busy`, `agent.update_workspace_transfer_failed`, `agent.update_handover_failed`, `agent.update_source_unreadable`, `agent.update_not_running`). The sweep removes any leftover candidate.
+
+This runbook is for `update_failed`: a process crash after the switch committed, or a reverse handover that also failed. No automatic recovery exists for these, and the agent is not auto-resumed. Search worker logs for `operator_action_required` (the log field is `alert`), for example `docker compose logs worker | grep operator_action_required`. The same alert is also logged by the API at startup for a bad image pin and by the Nomad sweep for too many orphans, so read the message.
+
+Steps (a) to (c) are read-only.
+
+(a) Find the update row:
+
+```sql
+SELECT id, agent_id, state, failure_reason, source_session_id, candidate_session_id,
+       promoted_session_id, rollback_session_id, promoted_at, target_image_ref
+FROM agent_updates
+WHERE agent_id = '<agent-id>' AND state = 'update_failed'
+ORDER BY created_at DESC;
+```
+
+`failure_reason` is usually `crashed_after_promotion` or `promoted_before_crash`. `promotion_state_unknown` is also possible: the sweep sets it when a stale `promoting` row finds the agent with no current session, and the orchestrator sets it when a post-promotion failure has no candidate or source session. Read the worker log line for it before going on.
+
+(b) Confirm the current session. Expect exactly one row. Its `id` should equal `COALESCE(promoted_session_id, candidate_session_id)` from step (a): `promoted_session_id` and `promoted_at` are written only when the update reaches `done` or when a reverse handover starts, so a row held as `crashed_after_promotion` or `promoted_before_crash` has them NULL, while `candidate_session_id` is recorded when the candidate starts. Its `image_ref` should equal `target_image_ref` (`image_digest` is NULL for a Nomad tag pin, so do not use it). If there are zero or two rows, or the `id` matches neither value, stop and escalate. Change nothing. Expect zero rows for `promotion_state_unknown`, so escalate.
+
+```sql
+SELECT id, status, runtime_ref, image_ref, image_digest
+FROM agent_runtime_sessions
+WHERE agent_id = '<agent-id>' AND status NOT IN ('stopped', 'crashed', 'standby');
+```
+
+(c) Confirm the workspace is present in the current runtime, with a read-only listing. Docker: `docker exec <runtime_ref> ls -la /workspace`. Nomad: `nomad alloc exec -namespace herobids-agents -job <runtime_ref> -task agent ls -la /workspace`. No manifest is stored on the update row (its `meta` holds sizes and stage names only), so there is nothing to compare with; judge the listing by what the agent should hold. Do not copy, edit or delete files.
+
+(d) If the current runtime is healthy and its workspace is intact, no action is needed. Resume works only on a paused agent. A stopped or crashed agent can only be Started, and Start discards its workspace. If anything in it is needed, copy it out first (Docker: `docker cp <runtime_ref>:/workspace <dir>`, which also works on a stopped container; Nomad: `nomad alloc fs` or `nomad alloc exec` on the allocation, while it still exists), and only then Start the agent.
+
+(e) The replaced runtime (`rollback_session_id`, or `source_session_id` if that is null) and its `runtime_ref` are held for you while the row is `update_failed`. The sweep will not remove it, and there is no timer. It is usually already gone, because retirement removes it, and it is held only if retirement had not run.
+
+(f) Remove leftover runtimes by `runtime_ref`, only after a human confirms. Remove a held replaced runtime only after step (c) shows the current workspace intact. Never remove the current session's `runtime_ref`. Docker: `docker rm -f <runtime_ref>`. Nomad: `nomad job stop -purge -namespace herobids-agents <runtime_ref>`. This applies equally to unlabelled Docker containers and to canonical Nomad jobs or Docker containers left by a missed delete cleanup.
+
+Never delete `agent_updates` or `agent_runtime_sessions` rows, never delete workspace data, and do not hand-edit the update `state`. Shared infrastructure (a staging or production cluster) is changed only with the owner's approval.
+
+## 8. No rollback window
+
+The replaced runtime is removed at retirement on both backends. There is no rollback window, no setting for one, and no user or operator command to roll an agent back after an update completes. A bad new image is handled by shipping a new pin and running another update. The only retention is a runtime held for an `update_failed` row (section 7), and it has no timer.
+
+`AGENT_UPDATE_ROLLBACK_WINDOW_MS` and `AGENT_UPDATE_QUIESCE_TIMEOUT_MS` never appeared in a tagged release. If a development environment still sets either, delete it: the worker ignores it. The `agent_updates.rollback_until` column (migration 0095) is no longer written and is dropped by a later migration.
+
+## 9. Relaunch scripts
+
+`release-agent-image.sh --relaunch` and `maintenance-restart*.sh` stop and restart agents, which discards every workspace. `release-agent-image.sh --relaunch` refuses unless `--discard-workspaces` is also given. To move agents to a new image without losing files, release with `--no-relaunch` and have users (or an API client) run Update per agent. Moving the update path into the script is a separate follow-up.

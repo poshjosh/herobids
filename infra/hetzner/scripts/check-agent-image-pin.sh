@@ -67,7 +67,8 @@ It does everything, and changes nothing unless every check passes:
   1. takes the commit deployed on ${ENV_NAME} and checks CI published its image
   2. probes that image on a live agent node (sandbox checks K0 to K7)
   3. sets NOMAD_AGENT_IMAGE in infra/hetzner/.env.${ENV_NAME}, uploads it, and
-     recreates the worker (new agent launches use the image)
+     recreates the worker and the API (new agent launches use the image; the API
+     offers it as the Update target)
   4. asks whether to relaunch running agents (they keep the old image until then)
 Add --dry-run to only verify and probe. If the probe fails it stops and the pin stays.
 More: infra/hetzner/docs/deploy.md, "Agent image pin".

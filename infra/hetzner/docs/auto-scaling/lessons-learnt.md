@@ -485,6 +485,10 @@ controller at that size. See `deploy.md`, "Agent image pin".
   exact command, backed by a script that runs the probe, is.
 - `docker compose restart <service>` does not re-read `env_file`. After changing `.env`,
   use `up -d --force-recreate --no-deps <service>`. (Earlier docs said `restart`.)
+- Every process that reads a pin at startup must be recreated when it moves. The API reads
+  `NOMAD_AGENT_IMAGE` too (the target of the agent Update action, compared by equality), so
+  `release-agent-image.sh` recreates the worker and the API together (2026-12-01). A worker-only
+  recreate left agents on the new image offered a downgrade to the old pin.
 - Agents on an older image than the worker is by design (agents change image only on
   relaunch). It must be visible, and the protocol must tolerate it.
 **Files changed:** `scripts/check-agent-image-pin.sh`, `scripts/release-agent-image.sh`,

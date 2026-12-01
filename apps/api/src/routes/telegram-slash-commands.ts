@@ -240,7 +240,8 @@ const DETAILED_HELP: Record<string, string> = {
   stop: [
     '/stop <agent>',
     '',
-    'Stops a running agent immediately.',
+    'Stops a running agent immediately. Its workspace files are cleared;',
+    'memory, settings, trading state and history are kept.',
     'Example: /stop Momentum',
   ].join('\n'),
 
@@ -250,6 +251,7 @@ const DETAILED_HELP: Record<string, string> = {
     'Convenience command: stops the agent, waits for it to settle,',
     'then starts it again. If the agent does not reach "stopped" status',
     'quickly enough, you will be prompted to check /status and try /start.',
+    'Workspace files are cleared. To keep them, use Update in the web app.',
     'Example: /restart Momentum',
   ].join('\n'),
 

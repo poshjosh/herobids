@@ -11,6 +11,7 @@ Which doc do you actually want? Start here.
 | Destroy and rebuild an environment, or recover from a broken Nomad cluster/stale ACL token/crash loop | `runbooks/reprovision-runbook.md` | The one doc with the full ordered teardown→provision→verify→deploy→start→smoke-test sequence. Covers both staging and production. |
 | Operate a running Nomad cluster day-to-day (check status, scale, troubleshoot drain timeouts/403s/backend errors) | `auto-scaling/useful-commands.md` | Command reference, not a setup guide. |
 | Know what's genuinely different about production (not just different values) | `runbooks/production-notes.md` | Private IPs, SSH keys, scaling floor, confirmation prompts, the Traderton-production dependency, stale-DB reprovisioning. **Read before running any staging-oriented doc against production.** |
+| Move running agents to a new agent image without losing their workspace, or fix an `update_failed` agent update | `../../../docs/tech/agents/agent-updates-operator-guide.md` | Image pin (API and worker), size limits, settings, sweeps, capacity, and the `update_failed` runbook. |
 | Check if a problem you're hitting is a known, already-diagnosed issue | `auto-scaling/lessons-learnt.md` | Numbered, append-only bug/pitfall log. Check here before deep-diving a new investigation. |
 | See the dated evidence record for the herobids↔Traderton Phase 1 integration proof | `runbooks/phase1-operational-readiness.md` | Historical point-in-time record, not a living how-to. |
 

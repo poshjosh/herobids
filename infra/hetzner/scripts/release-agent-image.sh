@@ -10,15 +10,18 @@
 #   2. Check CI published the image (docker manifest inspect, from the control plane).
 #   3. Probe the image on an agent node (probe-agent-image.sh, sandbox rows K0 to K7).
 #   4. Set NOMAD_AGENT_IMAGE in infra/hetzner/.env.<env>, upload it (setup-env.sh), and
-#      recreate the worker so it reads the new value. New agent launches use the image.
+#      recreate the worker AND the API so both read the new value. The worker launches new
+#      agents on the image. The API reads the same pin at startup as the target of the agent
+#      "Update" action, so an API left on the old pin would call agents on the new image
+#      "up to date" less often than it should, and offer them a downgrade to the old image.
 #   5. Optionally relaunch the running agents so they move to it too. Relaunch discards each
 #      agent's workspace, so it needs --discard-workspaces. Live-mode agents are skipped (they
 #      may hold positions); include them with maintenance-restart-from-local.sh --include-live.
 # Staging and production use the same steps.
 #
 # Safe to re-run. If the pin is already set to the commit's image (for example an earlier run
-# stopped after step 4), steps 2 to 4 are skipped, the worker is checked (and recreated if it
-# does not report the pin), and it carries on to step 5.
+# stopped after step 4), steps 2 to 4 are skipped, the worker and API are checked (and both
+# recreated if either does not report the pin), and it carries on to step 5.
 #
 # Usage:
 #   infra/hetzner/scripts/release-agent-image.sh --env <staging|production> [options] [<server-ip>]
@@ -102,8 +105,8 @@ env_value() { { grep -E "^$1=" "$2" 2>/dev/null || true; } | tail -n 1 | cut -d=
 # per environment), so it is written into the command here. Do not pass it as a
 # `VAR=value cd ... && cmd` prefix: the assignment would apply to `cd` only.
 SERVER_COMPOSE="cd /opt/herobids && docker compose -f docker-compose.yaml -f ${COMPOSE_OVERLAY}"
-# worker_pin: the NOMAD_AGENT_IMAGE the running worker container reports (empty if it cannot be read).
-worker_pin() { ssh_cp "${SERVER_COMPOSE} exec -T worker printenv NOMAD_AGENT_IMAGE" 2>/dev/null | tr -d '[:space:]' || true; }
+# service_pin <service>: the NOMAD_AGENT_IMAGE the running container reports (empty if it cannot be read).
+service_pin() { ssh_cp "${SERVER_COMPOSE} exec -T $1 printenv NOMAD_AGENT_IMAGE" 2>/dev/null | tr -d '[:space:]' || true; }
 echo "${BOLD}Release agent image: ${HEROBIDS_ENV} (${SERVER_IP})${RESET}"
 [[ "${DRY_RUN}" == "true" ]] && echo "DRY RUN: verify and probe only, nothing will change."
 # ─── 1. Pick the commit ──────────────────────────────────────────────────────
@@ -125,30 +128,37 @@ if [[ "${OLD_IMAGE}" == "${IMAGE}" && "${SERVER_IMAGE}" == "${IMAGE}" ]]; then
 elif [[ "${SERVER_IMAGE}" != "${OLD_IMAGE}" ]]; then
   echo "${RED}WARNING:${RESET} the server's /opt/herobids/.env has a different pin (${SERVER_IMAGE:-<unset>}). The upload in step 4 replaces it with ${ENV_FILE##*/}."
 fi
-# verify_worker: wait until the running worker reports the pin; die with the reason if it never does.
-verify_worker() {
-  local actual=""
+# verify_service <service> <what it does with the pin>: wait until the running container reports the pin; die with the reason if it never does.
+verify_service() {
+  local service="$1" purpose="$2" actual=""
   for _ in $(seq 1 20); do
-    actual="$(worker_pin)"
-    [[ "${actual}" == "${IMAGE}" ]] && { echo "${GREEN}Worker is running with ${IMAGE}.${RESET} New agent launches use it."; return 0; }
+    actual="$(service_pin "${service}")"
+    [[ "${actual}" == "${IMAGE}" ]] && { echo "${GREEN}The ${service} is running with ${IMAGE}.${RESET} ${purpose}"; return 0; }
     sleep 2
   done
   echo "Last compose output:" >&2
-  ssh_cp "${SERVER_COMPOSE} exec -T worker printenv NOMAD_AGENT_IMAGE" 2>&1 | tail -n 5 >&2 || true
-  die "The worker reports NOMAD_AGENT_IMAGE='${actual}', expected ${IMAGE}. Check: docker compose logs worker (on the server)."
+  ssh_cp "${SERVER_COMPOSE} exec -T ${service} printenv NOMAD_AGENT_IMAGE" 2>&1 | tail -n 5 >&2 || true
+  die "The ${service} reports NOMAD_AGENT_IMAGE='${actual}', expected ${IMAGE}. The server's env file already holds the pin and this machine's env file is not restored; re-run this command to retry (it goes straight to recreate and verify). Check: docker compose logs ${service} (on the server)."
 }
-# recreate_worker: same NPM_TOKEN handling as push.sh (compose reads it for the build secret definition).
-recreate_worker() {
-  echo "Recreating the worker so it reads the new value..."
+# verify_pin: both services must carry the pin. The API compares agents against it for Update.
+verify_pin() {
+  verify_service worker "New agent launches use it."
+  verify_service api "Agent updates target it."
+}
+# recreate_worker_and_api: same NPM_TOKEN handling as push.sh (compose reads it for the build secret definition).
+# The API reads the pin at startup, like the worker; recreating only the worker leaves the API offering
+# a downgrade to the old pin (docs/bug-reports/2026/10/07/001-* recreates both after an env change too).
+recreate_worker_and_api() {
+  echo "Recreating the worker and API so they read the new value..."
   # shellcheck disable=SC2086
-  ssh ${SSH_OPTS} "root@${SERVER_IP}" "COMPOSE_OVERLAY='${COMPOSE_OVERLAY}' bash -s" <<'REMOTE' || die "Could not recreate the worker. The server's env file already has the pin; re-run this command to retry, or run on the server: ${SERVER_COMPOSE} up -d --force-recreate --no-deps worker"
+  ssh ${SSH_OPTS} "root@${SERVER_IP}" "COMPOSE_OVERLAY='${COMPOSE_OVERLAY}' bash -s" <<'REMOTE' || die "Could not recreate the worker and API. The server's env file already has the pin; re-run this command to retry, or run on the server: ${SERVER_COMPOSE} up -d --force-recreate --no-deps worker api (export NPM_TOKEN from /opt/herobids/.env first)"
 set -euo pipefail
 cd /opt/herobids
 if [[ -z "${NPM_TOKEN:-}" ]]; then
   NPM_TOKEN="$(grep -E '^NPM_TOKEN=' .env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '[:space:]' || true)"
 fi
 export NPM_TOKEN
-docker compose -f docker-compose.yaml -f "${COMPOSE_OVERLAY}" up -d --force-recreate --no-deps worker
+docker compose -f docker-compose.yaml -f "${COMPOSE_OVERLAY}" up -d --force-recreate --no-deps worker api
 REMOTE
 }
 if [[ "${ALREADY_PINNED}" == "true" ]]; then
@@ -157,11 +167,11 @@ if [[ "${ALREADY_PINNED}" == "true" ]]; then
     echo "DRY RUN complete. Nothing to change."
     exit 0
   fi
-  step "4/5 Confirm the worker uses the pin"
-  if [[ "$(worker_pin)" != "${IMAGE}" ]]; then
-    recreate_worker
+  step "4/5 Confirm the worker and API use the pin"
+  if [[ "$(service_pin worker)" != "${IMAGE}" || "$(service_pin api)" != "${IMAGE}" ]]; then
+    recreate_worker_and_api
   fi
-  verify_worker
+  verify_pin
 else
   # ─── 2. CI image exists ────────────────────────────────────────────────────
   step "2/5 Check the image is published"
@@ -213,14 +223,14 @@ REMOTE
   fi
   if [[ "${DRY_RUN}" == "true" ]]; then
     echo ""
-    echo "${GREEN}DRY RUN complete.${RESET} A real run would set NOMAD_AGENT_IMAGE=${IMAGE} in ${ENV_FILE##*/}, upload it, and recreate the worker."
+    echo "${GREEN}DRY RUN complete.${RESET} A real run would set NOMAD_AGENT_IMAGE=${IMAGE} in ${ENV_FILE##*/}, upload it, and recreate the worker and API."
     exit 0
   fi
   # ─── 4. Move the pin ───────────────────────────────────────────────────────
   step "4/5 Move the pin"
   echo "  from: ${OLD_IMAGE:-<unset>}"
   echo "    to: ${IMAGE}"
-  echo "This uploads ${ENV_FILE##*/} to ${SERVER_IP} and recreates the worker container (a few seconds)."
+  echo "This uploads ${ENV_FILE##*/} to ${SERVER_IP} and recreates the worker and API containers (a few seconds; the API is briefly unavailable)."
   if [[ "${SKIP_CONFIRM}" != "true" ]]; then
     read -rp "Continue? [y/N] " CONFIRM
     [[ "${CONFIRM}" =~ ^[Yy] ]] || { echo "Aborted. Nothing was changed."; exit 0; }
@@ -241,8 +251,8 @@ REMOTE
     restore_env_file
     die "Upload failed. The server's env file was not changed."
   fi
-  recreate_worker
-  verify_worker
+  recreate_worker_and_api
+  verify_pin
 fi
 # ─── 5. Relaunch running agents ──────────────────────────────────────────────
 step "5/5 Move running agents to the new image"
