@@ -174,19 +174,35 @@ export function checkOutcome(status: AgentUpdateStatus): UpdateCheckOutcome {
   return status.updateAvailable === false ? 'up_to_date' : 'unavailable';
 }
 
-/** Agent statuses that have a runtime. Anything else (stopped, crashed, or a status this list does not know) gets no update action (plan section 9). */
+/**
+ * Agent statuses that have a runtime. These show an update action (plan section 9): usable for an `active`
+ * agent, blocked with a reason for the others. Anything else (stopped, crashed, or a status this list does not
+ * know) gets none. A paused agent is listed so a reload in the middle of an update, when the update's own pause
+ * holds the agent, can still find and follow that update.
+ */
 const STATUSES_WITH_RUNTIME: ReadonlySet<string> = new Set(['active', 'paused', 'unhealthy', 'starting']);
 
-export function agentCanBeUpdated(agentStatus: string): boolean {
+export function agentHasUpdateAction(agentStatus: string): boolean {
   return STATUSES_WITH_RUNTIME.has(agentStatus);
 }
 
 /**
+ * Only an `active` agent can be updated: the update pauses the agent itself, so a user's pause is never taken
+ * over. A paused agent must be resumed first.
+ */
+export function agentCanBeUpdated(agentStatus: string): boolean {
+  return agentStatus === 'active';
+}
+
+/**
  * Why the update action is blocked. A starting agent may not have a runtime session yet, and "start it first"
- * would be wrong advice for it.
+ * would be wrong advice for it. A paused agent is told to resume, not to start, and an unhealthy one is
+ * running but not ready, so it is told to wait.
  */
 export function blockedMessageId(agentStatus: string): string {
-  return agentStatus === 'starting' ? 'agents.update.notReadyYet' : 'agents.update.notRunning';
+  if (agentStatus === 'starting') return 'agents.update.notReadyYet';
+  if (agentStatus === 'unhealthy') return 'agents.update.notHealthy';
+  return agentStatus === 'paused' ? 'agents.update.paused' : 'agents.update.notRunning';
 }
 
 export type UpdateAction = 'hidden' | 'check' | 'update' | 'in_progress' | 'blocked';
@@ -196,8 +212,10 @@ export function resolveUpdateAction(input: {
   status: AgentUpdateStatus | undefined;
   updateActive: boolean;
 }): UpdateAction {
-  if (!agentCanBeUpdated(input.agentStatus)) return 'hidden';
+  if (!agentHasUpdateAction(input.agentStatus)) return 'hidden';
   if (input.updateActive) return 'in_progress';
+  // Not active: say why, with no check to run. The server refuses it too (`updateAllowed: false`).
+  if (!agentCanBeUpdated(input.agentStatus)) return 'blocked';
   if (!input.status) return 'check';
   if (!input.status.updateAllowed) return 'blocked';
   return offersUpdate(input.status) ? 'update' : 'check';

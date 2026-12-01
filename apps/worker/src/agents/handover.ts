@@ -42,6 +42,11 @@ export interface HandoverError {
   code?: string;
   /** Set once a candidate was promoted, so a caller can run a reverse handover from it. */
   candidateSessionId?: string;
+  /**
+   * True when the replaced runtime may still be running at the time of a post-promotion failure (it was not
+   * stopped yet, or its stop failed). The caller must not resume the agent while this is set.
+   */
+  sourceStillRunning?: boolean;
 }
 
 export interface HandoverInput {
@@ -151,8 +156,10 @@ async function attemptWithRetries(step: () => Promise<void>): Promise<string | n
 /**
  * Swaps an agent's runtime to a candidate built from the source's workspace.
  * The candidate starts in standby with its restore gate closed, so it does nothing
- * until the gate opens after promotion. The source agent keeps running throughout:
- * the workspace is copied once, then a busy check (M1 versus M2) decides whether the copy is trustworthy.
+ * until the gate opens after promotion. The caller has paused the agent, so the source takes no new work, but
+ * its runtime is not stopped and a task already in flight can still write: the workspace is copied once, then a
+ * busy check (M1 versus M2) decides whether the copy is trustworthy. This function never pauses or resumes
+ * the agent; the caller does.
  */
 export async function handoverAgentRuntime(
   deps: HandoverDeps,
@@ -180,7 +187,7 @@ export async function handoverAgentRuntime(
     code?: string,
   ): Promise<Result<never, HandoverError>> => {
     logger.warn({ agentId, sourceSessionId, candidateSessionId, stage, code: code ?? null }, 'handover aborted before promotion');
-    // The source was never paused or stopped, so an abort only discards the candidate.
+    // The source runtime was never stopped, so an abort only discards the candidate. The caller lifts the agent's pause.
     if (candidateRef) {
       const discarded = await runtime.discardCandidate(candidateRef);
       if (!discarded.ok) {
@@ -225,8 +232,9 @@ export async function handoverAgentRuntime(
   let imageRef = started.data.imageRef ?? null;
   let imageDigest = started.data.imageDigest ?? null;
 
-  // Copy once while the source keeps running. A copy or candidate-check error gets one retry with a clean
-  // candidate. Busy is never retried: the source wrote during the copy, so the copy may be incomplete.
+  // Copy once while the source runtime is still up (the agent is paused, but in-flight work may write).
+  // A copy or candidate-check error gets one retry with a clean candidate. Busy is never retried: the source
+  // wrote during the copy, so the copy may be incomplete.
   if (!(await gate('transfer'))) return abortBeforePromotion('transfer', 'update stage refused');
   let copied = false;
   let lastTransferError = 'workspace transfer did not complete';
@@ -328,20 +336,27 @@ export async function handoverAgentRuntime(
       { agentId, sourceSessionId, candidateSessionId: stagedSessionId, status: outcome.row?.status ?? null },
       'promotion committed although the call threw; stopping handover',
     );
-    return err({ stage: 'promote', promoted: true, message: describeError(cause), candidateSessionId: stagedSessionId });
+    // The old runtime was never touched, so it may still be running.
+    return err({
+      stage: 'promote',
+      promoted: true,
+      message: describeError(cause),
+      candidateSessionId: stagedSessionId,
+      sourceStillRunning: true,
+    });
   }
 
   // Past this point the candidate is the agent's current session. Failures are reported with promoted: true.
+  let sourceStillRunning = false;
   const failAfterPromotion = (stage: HandoverStage, message: string): Result<never, HandoverError> => {
     logger.error({ agentId, sourceSessionId, candidateSessionId: stagedSessionId, stage }, 'handover failed after promotion');
-    return err({ stage, promoted: true, message, candidateSessionId: stagedSessionId });
+    return err({ stage, promoted: true, message, candidateSessionId: stagedSessionId, sourceStillRunning });
   };
 
   // The old runtime is stopped and removed, which frees the canonical name for the rename below. Its session is
   // already 'stopped' in the database, so it cannot become current again. If retire fails, fall back to a plain
   // stop; if that fails too, the sweep finishes the job.
   let sourceRetired = false;
-  let sourceStillRunning = false;
   await gate('retire');
   const retireError = await attemptWithRetries(async () => {
     expectOk(await runtime.retire(sourceRuntimeRef));

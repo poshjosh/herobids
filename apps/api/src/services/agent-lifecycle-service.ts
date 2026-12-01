@@ -24,7 +24,7 @@ export type AgentLifecycleError =
   | { code: 'agent.update_not_found'; message: string }
   | { code: 'agent.internal_error'; message: string };
 
-// Start, stop and resume are refused while an update holds the agent. Each guarded transaction locks the
+// Start, stop, pause and resume are refused while an update holds the agent. Each guarded transaction locks the
 // agent row (SELECT ... FOR UPDATE) before this read, and so does update creation, so the check and the write
 // cannot interleave. Delete is not covered by that lock: its guard in routes/agents.ts runs outside any
 // transaction (see plan section 13). The partial unique index on agent_updates stays as the backstop.
@@ -242,10 +242,18 @@ export async function pauseAgent(
       const [agent] = await tx
         .select({ status: agents.status })
         .from(agents)
-        .where(and(eq(agents.id, agentId), eq(agents.userId, userId)));
+        .where(and(eq(agents.id, agentId), eq(agents.userId, userId)))
+        .for('update');
 
       if (!agent) {
         return { kind: 'not_found' as const };
+      }
+
+      // An update owns the agent's pause while it runs (D7). A user pause now would be indistinguishable from it
+      // and would be overwritten or lifted by the update's resume.
+      const activeUpdateId = await findActiveUpdateId(tx, agentId);
+      if (activeUpdateId) {
+        return { kind: 'update_in_progress' as const, updateId: activeUpdateId };
       }
 
       // Idempotent — already paused
@@ -271,6 +279,10 @@ export async function pauseAgent(
 
     if (result.kind === 'not_found') {
       return err({ code: 'agent.not_found', message: 'Agent not found' });
+    }
+
+    if (result.kind === 'update_in_progress') {
+      return err({ code: 'agent.update_in_progress', message: UPDATE_IN_PROGRESS_MESSAGE, updateId: result.updateId });
     }
 
     return ok({ status: result.kind === 'already_paused' ? 'paused' : 'paused' });
@@ -442,9 +454,10 @@ export function validateAgentUpdatePin(ref: string | null | undefined): string |
 }
 
 /**
- * Creates an update for a running agent. Idempotent: when an update is already in flight, returns it with
- * `created: false`. The agent row lock makes the checks and the insert atomic against Start, Stop, Resume and Delete.
- * A stopped or crashed agent has no current session, so it is refused with `agent.update_not_running`.
+ * Creates an update for an active agent. Idempotent: when an update is already in flight, returns it with
+ * `created: false`. The agent row lock makes the checks and the insert atomic against Start, Stop, Pause and Resume.
+ * An agent that is not `active` (stopped, crashed, or paused by the user) or has no current session is refused
+ * with `agent.update_not_running`: the update pauses the agent itself and never takes over a user's pause.
  */
 export async function requestAgentUpdate(
   db: Database,
@@ -469,9 +482,11 @@ export async function requestAgentUpdate(
         return ok({ update: active, created: false });
       }
 
+      // The update pauses the agent itself, so only an active agent can start one. A paused agent is a user
+      // pause (the update's own pause belongs to an active update, returned above) and is never taken over.
       const current = await repo.getCurrentSession(agentId);
-      if (!current) {
-        return err({ code: 'agent.update_not_running', message: 'update is available only while the agent is running' });
+      if (agent.status !== 'active' || !current) {
+        return err({ code: 'agent.update_not_running', message: 'update is available only while the agent is active' });
       }
       if (!target.latestImageRef) {
         return err({ code: 'agent.update_no_target', message: 'no operator image pin is configured for this backend' });

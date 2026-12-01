@@ -564,6 +564,40 @@ export class AgentRepository {
   }
 
   /**
+   * Compare-and-set pause for a software update: moves an `active` agent to `paused` with the
+   * `software_update` pause record. Returns false (nothing changed) when the agent is not `active`,
+   * so a stopped, already-paused or missing agent never gets an update pause.
+   */
+  async pauseAgentForUpdate(id: string): Promise<boolean> {
+    const updated = await this.db.update(agents).set({
+      status: 'paused',
+      pauseState: { reason: 'software_update', requestedBy: 'system', pausedAt: new Date().toISOString() },
+      updatedAt: new Date(),
+    }).where(and(eq(agents.id, id), eq(agents.status, 'active')))
+      .returning({ id: agents.id });
+    return updated.length > 0;
+  }
+
+  /**
+   * Compare-and-set resume for a pause placed by `pauseAgentForUpdate`: reason `software_update` AND
+   * requested by `system`. A user pause (even one that copies the reason text) is never resumed.
+   * Returns false when nothing changed.
+   */
+  async resumeAgentAfterUpdate(id: string): Promise<boolean> {
+    const updated = await this.db.update(agents).set({
+      status: 'active',
+      pauseState: null,
+      updatedAt: new Date(),
+    }).where(and(
+      eq(agents.id, id),
+      eq(agents.status, 'paused'),
+      sql`${agents.pauseState}->>'reason' = 'software_update'`,
+      sql`${agents.pauseState}->>'requestedBy' = 'system'`,
+    )).returning({ id: agents.id });
+    return updated.length > 0;
+  }
+
+  /**
    * Runs `fn` in one transaction that holds the agent's row lock (SELECT ... FOR UPDATE). Start, Stop, Resume and
    * update creation all take this lock, so a guard check and the write it protects cannot interleave.
    */

@@ -344,7 +344,7 @@ describe('handoverAgentRuntime', () => {
 
     expect(result).toEqual({
       ok: false,
-      error: { stage: 'promote', promoted: true, message: 'connection reset after commit', candidateSessionId: CANDIDATE_SESSION },
+      error: { stage: 'promote', promoted: true, message: 'connection reset after commit', candidateSessionId: CANDIDATE_SESSION, sourceStillRunning: true },
     });
     expect(runtime.discardCandidate).not.toHaveBeenCalled();
     expect(redis.set).not.toHaveBeenCalled();
@@ -447,7 +447,7 @@ describe('handoverAgentRuntime', () => {
 
     const result = await handoverAgentRuntime(deps, INPUT);
 
-    expect(result).toEqual({ ok: false, error: { stage: 'rename', promoted: true, message: 'daemon down', candidateSessionId: CANDIDATE_SESSION } });
+    expect(result).toEqual({ ok: false, error: { stage: 'rename', promoted: true, message: 'daemon down', candidateSessionId: CANDIDATE_SESSION, sourceStillRunning: false } });
     expect(runtime.rename).toHaveBeenCalledTimes(3);
     expect(runtime.discardCandidate).not.toHaveBeenCalled();
     expect(repository.updateSession).not.toHaveBeenCalledWith(CANDIDATE_SESSION, { runtimeRef: CANONICAL });
@@ -482,6 +482,14 @@ describe('handoverAgentRuntime', () => {
     expect(result).toMatchObject({ ok: true, data: { sourceRetired: false, sourceStillRunning: true } });
   });
 
+  it('reports sourceStillRunning on a post-promotion failure when the source could not be stopped', async () => {
+    const { deps, runtime, redis } = makeDeps(log);
+    runtime.retire.mockResolvedValue({ ok: false, error: { code: 'runtime.stop_failed', message: 'docker down' } } as any);
+    runtime.stop.mockResolvedValue({ ok: false, error: { code: 'runtime.stop_failed', message: 'docker down' } } as any);
+    redis.set.mockRejectedValue(new Error('redis down'));
+    const result = await handoverAgentRuntime(deps, INPUT);
+    expect(result).toMatchObject({ ok: false, error: { stage: 'open_gate', promoted: true, sourceStillRunning: true } });
+  });
   it('rolls the container back to the staged name when the row update keeps failing after the rename', async () => {
     const { deps, runtime, repository, redis } = makeDeps(log);
     repository.updateSession.mockImplementation(async (_id: string, update: { runtimeRef?: string }) => {
@@ -490,7 +498,7 @@ describe('handoverAgentRuntime', () => {
 
     const result = await handoverAgentRuntime(deps, INPUT);
 
-    expect(result).toEqual({ ok: false, error: { stage: 'rename', promoted: true, message: 'row write failed', candidateSessionId: CANDIDATE_SESSION } });
+    expect(result).toEqual({ ok: false, error: { stage: 'rename', promoted: true, message: 'row write failed', candidateSessionId: CANDIDATE_SESSION, sourceStillRunning: false } });
     expect(runtime.rename).toHaveBeenNthCalledWith(1, CANDIDATE_REF, CANONICAL);
     expect(runtime.rename).toHaveBeenLastCalledWith(CANONICAL, CANDIDATE_REF);
     expect(repository.updateSession).toHaveBeenCalledTimes(3);

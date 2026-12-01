@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import crypto from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { eq, and, inArray } from 'drizzle-orm';
@@ -17,6 +17,13 @@ import { getProviderIdsForRuntimeFamily, getRuntimeFamiliesForProvider } from '@
 import type { ExternalBackendClient, ExternalBackendSubject } from '@herobids/domain/external-backend';
 import { z } from 'zod';
 import { errorPayload } from '../../error-payload.js';
+import {
+  findActiveUpdateId,
+  pauseAgent,
+  resumeAgent,
+  stopAgent,
+  type AgentLifecycleError,
+} from '../../services/agent-lifecycle-service.js';
 import {
   createTradertonReadBoundary,
   loadAgentEvidence,
@@ -229,6 +236,18 @@ function accountSummaryOf(record: Record<string, unknown>): AccountSummary {
 
 /** Fallback read deadline when the operator boundary timeout is not supplied. */
 const DEFAULT_READ_TIMEOUT_MS = 10_000;
+
+/** Maps a lifecycle-service refusal to this route's error replies. The update guard answers 409, as on the agents routes. */
+function sendLifecycleError(reply: FastifyReply, error: AgentLifecycleError) {
+  switch (error.code) {
+    case 'agent.not_found':
+      return reply.status(404).send({ error: 'agent.not_found' });
+    case 'agent.update_in_progress':
+      return reply.status(409).send(errorPayload(error.code, error.message, { updateId: error.updateId }));
+    default:
+      return reply.status(500).send({ error: error.code, message: error.message });
+  }
+}
 
 export async function tradingCapabilityRoutes(
   app: FastifyInstance,
@@ -1274,7 +1293,23 @@ export async function tradingCapabilityRoutes(
         const now = new Date();
 
         const result = await db.transaction(async (tx) => {
-          if (agent.status !== 'stopped') {
+          // Lock the row, then read the update guard and the status under the lock (D7): an update can neither
+          // be created between the check and the claim, nor be missed because `agent` was read earlier.
+          const [locked] = await tx
+            .select({ status: agents.status })
+            .from(agents)
+            .where(and(eq(agents.id, agentId), eq(agents.userId, request.userId)))
+            .for('update');
+          if (!locked) {
+            return { kind: 'not_found' as const };
+          }
+
+          const activeUpdateId = await findActiveUpdateId(tx, agentId);
+          if (activeUpdateId) {
+            return { kind: 'update_in_progress' as const, updateId: activeUpdateId };
+          }
+
+          if (locked.status !== 'stopped') {
             return { kind: 'not_stopped' as const };
           }
 
@@ -1307,6 +1342,18 @@ export async function tradingCapabilityRoutes(
           return { kind: 'started' as const };
         });
 
+        if (result.kind === 'not_found') {
+          return reply.status(404).send({ error: 'agent.not_found' });
+        }
+
+        if (result.kind === 'update_in_progress') {
+          return sendLifecycleError(reply, {
+            code: 'agent.update_in_progress',
+            message: 'An update is in progress for this agent. Wait for it to finish or cancel it.',
+            updateId: result.updateId,
+          });
+        }
+
         if (result.kind === 'not_stopped') {
           return reply.status(409).send({ error: 'agent.not_stopped', message: 'Agent is not stopped' });
         }
@@ -1315,19 +1362,8 @@ export async function tradingCapabilityRoutes(
       }
 
       if (action === 'stop') {
-        const now = new Date();
-        await db.transaction(async (tx) => {
-          await tx.update(agents).set({ status: 'stopped', pauseState: null, updatedAt: now }).where(eq(agents.id, agentId));
-          await tx
-            .update(agentRuntimeSessions)
-            .set({ status: 'stopped', stoppedAt: now })
-            .where(
-              and(
-                eq(agentRuntimeSessions.agentId, agentId),
-                inArray(agentRuntimeSessions.status, ['starting', 'launching', 'running', 'unhealthy']),
-              ),
-            );
-        });
+        const stopped = await stopAgent(db, agentId, request.userId, tradertonReadClient, tradertonReadTimeoutMs);
+        if (!stopped.ok) return sendLifecycleError(reply, stopped.error);
 
         return reply.send({ action: 'stop', agentId, status: 'stopped' });
       }
@@ -1338,28 +1374,21 @@ export async function tradingCapabilityRoutes(
           return reply.status(400).send({ error: 'validation_error', details: parsed.error.issues });
         }
 
-        if (agent.status === 'paused') {
-          return reply.send({ action: 'pause', agentId, status: 'paused' });
-        }
-
-        await db
-          .update(agents)
-          .set({
-            status: 'paused',
-            pauseState: { reason: parsed.data.reason, requestedBy: 'user', pausedAt: new Date().toISOString() },
-            updatedAt: new Date(),
-          })
-          .where(eq(agents.id, agentId));
+        const paused = await pauseAgent(db, agentId, request.userId, parsed.data.reason, 'user');
+        if (!paused.ok) return sendLifecycleError(reply, paused.error);
 
         return reply.send({ action: 'pause', agentId, status: 'paused' });
       }
 
       if (action === 'resume') {
-        if (agent.status !== 'paused') {
-          return reply.status(409).send({ error: 'agent.not_paused', message: 'Agent is not paused' });
+        const resumed = await resumeAgent(db, agentId, request.userId);
+        if (!resumed.ok) {
+          if (resumed.error.code === 'agent.invalid_status') {
+            return reply.status(409).send({ error: 'agent.not_paused', message: 'Agent is not paused' });
+          }
+          return sendLifecycleError(reply, resumed.error);
         }
 
-        await db.update(agents).set({ status: 'active', pauseState: null, updatedAt: new Date() }).where(eq(agents.id, agentId));
         return reply.send({ action: 'resume', agentId, status: 'active' });
       }
 

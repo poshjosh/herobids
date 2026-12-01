@@ -3,7 +3,7 @@ import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/reac
 import { agents as agentsApi, type AgentUpdateRecord, type AgentUpdateStatus } from '../../lib/api-client.js';
 import {
   UPDATE_POLL_CEILING_MS,
-  agentCanBeUpdated,
+  agentHasUpdateAction,
   blockedMessageId,
   isRestorableFailure,
   isUpdateActive,
@@ -37,7 +37,7 @@ interface UseAgentUpdateOptions {
  */
 export function useAgentUpdate(agentId: string, { agentStatus, checkOnMount = true }: UseAgentUpdateOptions) {
   const qc = useQueryClient();
-  const canUpdate = agentCanBeUpdated(agentStatus);
+  const canUpdate = agentHasUpdateAction(agentStatus);
   // Both are kept with their agent, so a hook that is reused for another agent does not follow the old one's update.
   const [started, setStarted] = useState<{ agentId: string; updateId: string } | null>(null);
   const [dismissed, setDismissed] = useState<{ agentId: string; updateId: string | null }>(

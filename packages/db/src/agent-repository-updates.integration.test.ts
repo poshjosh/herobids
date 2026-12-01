@@ -232,3 +232,134 @@ describe.skipIf(!BASE_URL)('AgentRepository.getActiveOrLatestAgentUpdate (integr
     expect(await repo.getActiveOrLatestAgentUpdate('agent-a')).toBeNull();
   });
 });
+
+describe.skipIf(!BASE_URL)('AgentRepository update pause and resume (integration)', () => {
+  let scratch: ScratchDatabase;
+  let pool: postgres.Sql;
+  let repo: AgentRepository;
+
+  beforeAll(async () => {
+    scratch = await createScratchDatabase(BASE_URL!, ALL_MIGRATIONS);
+    const { host, port, user, pass, database } = scratch.sql.options;
+    pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
+    repo = new AgentRepository(drizzle(pool, { schema }));
+  }, 120_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await scratch?.drop();
+  });
+
+  beforeEach(async () => {
+    await truncate(scratch.sql, 'agents', 'users');
+    await scratch.sql`INSERT INTO users (id, username, display_name, email) VALUES
+      ('user-1', 'owner', 'Owner', 'owner@example.test')`;
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status) VALUES
+      ('agent-1', 'user-1', 'Momo', 'p', 'active')`;
+  });
+
+  async function readAgent() {
+    const [row] = await scratch.sql`SELECT status, pause_state FROM agents WHERE id = 'agent-1'`;
+    return { status: row!.status as string, pauseState: row!.pause_state as Record<string, string> | null };
+  }
+
+  async function setAgent(status: string, pauseState: Record<string, string> | null) {
+    await scratch.sql`UPDATE agents SET status = ${status},
+      pause_state = ${pauseState === null ? null : scratch.sql.json(pauseState)} WHERE id = 'agent-1'`;
+  }
+
+  const userPause = { reason: 'user', requestedBy: 'user-1', pausedAt: '2026-12-01T10:00:00.000Z' };
+
+  it('pauses an active agent with the software_update reason requested by system', async () => {
+    expect(await repo.pauseAgentForUpdate('agent-1')).toBe(true);
+
+    const agent = await readAgent();
+    expect(agent.status).toBe('paused');
+    expect(agent.pauseState).toMatchObject({ reason: 'software_update', requestedBy: 'system' });
+    expect(typeof agent.pauseState?.pausedAt).toBe('string');
+  });
+
+  it.each(['stopped', 'paused', 'error'])('does not pause a %s agent', async (status) => {
+    await setAgent(status, status === 'paused' ? userPause : null);
+
+    expect(await repo.pauseAgentForUpdate('agent-1')).toBe(false);
+
+    const agent = await readAgent();
+    expect(agent.status).toBe(status);
+    expect(agent.pauseState?.reason).toBe(status === 'paused' ? 'user' : undefined);
+  });
+
+  it('does not pause a missing agent', async () => {
+    expect(await repo.pauseAgentForUpdate('no-such-agent')).toBe(false);
+  });
+
+  it('a second pause does not change the first pause record', async () => {
+    expect(await repo.pauseAgentForUpdate('agent-1')).toBe(true);
+    const first = await readAgent();
+
+    expect(await repo.pauseAgentForUpdate('agent-1')).toBe(false);
+    expect(await readAgent()).toEqual(first);
+  });
+
+  it('resumes the pause it placed and clears the pause record', async () => {
+    await repo.pauseAgentForUpdate('agent-1');
+
+    expect(await repo.resumeAgentAfterUpdate('agent-1')).toBe(true);
+    expect(await readAgent()).toEqual({ status: 'active', pauseState: null });
+  });
+
+  it('a second resume changes nothing', async () => {
+    await repo.pauseAgentForUpdate('agent-1');
+    expect(await repo.resumeAgentAfterUpdate('agent-1')).toBe(true);
+
+    expect(await repo.resumeAgentAfterUpdate('agent-1')).toBe(false);
+    expect(await readAgent()).toEqual({ status: 'active', pauseState: null });
+  });
+
+  it('does not resume a user pause', async () => {
+    await setAgent('paused', userPause);
+
+    expect(await repo.resumeAgentAfterUpdate('agent-1')).toBe(false);
+    const agent = await readAgent();
+    expect(agent.status).toBe('paused');
+    expect(agent.pauseState?.reason).toBe('user');
+  });
+
+  it('does not resume a user pause that copies the software_update reason', async () => {
+    await setAgent('paused', { ...userPause, reason: 'software_update' });
+
+    expect(await repo.resumeAgentAfterUpdate('agent-1')).toBe(false);
+    expect((await readAgent()).status).toBe('paused');
+  });
+
+  it('does not resume a paused agent that has no pause record', async () => {
+    await setAgent('paused', null);
+
+    expect(await repo.resumeAgentAfterUpdate('agent-1')).toBe(false);
+    expect((await readAgent()).status).toBe('paused');
+  });
+
+  it('does not resurrect a stopped agent', async () => {
+    await setAgent('stopped', null);
+
+    expect(await repo.resumeAgentAfterUpdate('agent-1')).toBe(false);
+    expect((await readAgent()).status).toBe('stopped');
+  });
+
+  const staleUpdatePause = { reason: 'software_update', requestedBy: 'system', pausedAt: '2026-12-01T10:00:00.000Z' };
+
+  it.each(['crashed', 'stopped'])('does not resurrect a %s agent whose pause record is the stale update pause', async (status) => {
+    await setAgent(status, staleUpdatePause);
+
+    expect(await repo.resumeAgentAfterUpdate('agent-1')).toBe(false);
+    expect(await readAgent()).toEqual({ status, pauseState: staleUpdatePause });
+  });
+
+  it('does not resume a system pause with another reason', async () => {
+    const guardrailPause = { reason: 'guardrail_triggered', requestedBy: 'system', pausedAt: '2026-12-01T10:00:00.000Z' };
+    await setAgent('paused', guardrailPause);
+
+    expect(await repo.resumeAgentAfterUpdate('agent-1')).toBe(false);
+    expect(await readAgent()).toEqual({ status: 'paused', pauseState: guardrailPause });
+  });
+});

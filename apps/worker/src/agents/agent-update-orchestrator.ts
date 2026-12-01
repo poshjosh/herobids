@@ -57,6 +57,8 @@ type OrchestratorRepository = HandoverDeps['repository'] & Pick<
   | 'getSession'
   | 'updateSession'
   | 'withAgentLock'
+  | 'pauseAgentForUpdate'
+  | 'resumeAgentAfterUpdate'
 >;
 
 export interface AgentUpdateOrchestratorDeps {
@@ -82,6 +84,11 @@ const STAGE_TRANSITIONS: Partial<Record<HandoverStage, { from: AgentUpdateState;
   // Post-promotion stages ignore cancel: the promotion has already committed.
   retire: { from: 'promoting', to: 'retiring', refuseIfCancelRequested: false },
 };
+
+/** Update states from which the source runtime is still the current one (nothing has been promoted yet). */
+const PRE_PROMOTION_STATES: ReadonlySet<AgentUpdateState> = new Set([
+  'requested', 'starting_candidate', 'transferring', 'verifying', 'promoting',
+]);
 
 /** Short, collision-resistant suffix for candidate container names. */
 function updateShortId(updateId: string): string {
@@ -199,9 +206,19 @@ export class AgentUpdateOrchestrator {
     const current = await repository.getAgentUpdate(row.id);
     if (!current) return null;
     const currentSession = await repository.getCurrentSession(row.agentId);
+    // The passed row predates the first stage gate, which records the source resolved at execute time.
+    const sourceSessionId = current.sourceSessionId;
     const promoted = current.state === 'retiring'
-      || (current.state === 'promoting' && currentSession !== null && currentSession.id !== row.sourceSessionId);
-    if (!promoted) return current;
+      || (current.state === 'promoting' && currentSession !== null && currentSession.id !== sourceSessionId);
+    if (!promoted) {
+      // A terminal row already settled the pause (the agent is resumed before the terminal transition).
+      if (PRE_PROMOTION_STATES.has(current.state)) {
+        // 'promoting' without the source as current session means the promotion outcome cannot be proven.
+        const sourceCurrent = current.state !== 'promoting' || currentSession?.id === sourceSessionId;
+        await this.settlePause(row, sourceCurrent, sourceCurrent ? 'crashed_before_promotion' : 'promotion_outcome_unknown');
+      }
+      return current;
+    }
     logger.error(
       { alert: 'operator_action_required', updateId: row.id, agentId: row.agentId, state: current.state, error: errorKind(cause) },
       'agent update crashed after promotion; held for operator',
@@ -212,6 +229,16 @@ export class AgentUpdateOrchestrator {
   private async run(row: AgentUpdateRow): Promise<AgentUpdateRow | null> {
     const { repository } = this.deps;
     const id = row.id;
+
+    // A cancel recorded before the run starts ends the update without pausing the agent.
+    if (row.meta?.['cancelRequestedAt']) return this.recordTerminal(id, row, 'cancelled', 'cancelled');
+
+    // The pause comes first so the old runtime stops taking work before anything else happens. A pause that
+    // changed no row means the agent is not active (stopped, crashed or paused by the user): refuse with no side
+    // effect, and never resume (there is no pause of ours to lift).
+    if (!(await repository.pauseAgentForUpdate(row.agentId))) {
+      return this.failBeforePromotion(id, 'agent.update_not_running', {}, undefined, false);
+    }
 
     const source = await this.deps.repository.getCurrentSession(row.agentId);
     if (!source) return this.failBeforePromotion(id, 'agent.update_not_running');
@@ -258,6 +285,13 @@ export class AgentUpdateOrchestrator {
 
     if (handover.ok) {
       const result = handover.data;
+      // Resume while the single-flight lock is still held (the row is not terminal yet), so a new update cannot
+      // pause the agent between this resume and the terminal transition.
+      await this.settlePause(
+        row,
+        !result.sourceStillRunning,
+        result.sourceStillRunning ? 'source_still_running' : 'handover_done',
+      );
       const current = await repository.getAgentUpdate(id);
       if (!current) {
         // The stage transitions only reach 'retiring' when the update row exists, so a missing row here is unexpected.
@@ -286,6 +320,8 @@ export class AgentUpdateOrchestrator {
     const failure = handover.error;
     const current = await repository.getAgentUpdate(id);
     if (failure.stage === 'promote_unknown') {
+      // Outcome unproven: either runtime may be the current one.
+      await this.settlePause(row, false, 'promote_unknown');
       return this.recordTerminal(id, current, 'update_failed', 'promote_unknown');
     }
     if (!failure.promoted) {
@@ -315,6 +351,7 @@ export class AgentUpdateOrchestrator {
         { alert: 'operator_action_required', updateId: id, stage: failure.stage },
         'post-promotion failure without candidate; update held for operator',
       );
+      await this.settlePause(row, false, 'promotion_state_unknown');
       return this.recordTerminal(id, current, 'update_failed', 'promotion_state_unknown');
     }
     const now = new Date();
@@ -332,6 +369,7 @@ export class AgentUpdateOrchestrator {
         { alert: 'operator_action_required', updateId: id, stage: failure.stage },
         'reverse handover unavailable: missing candidate ref or previous image',
       );
+      await this.settlePause(row, false, 'reverse_unavailable');
       return this.recordTerminal(id, await repository.getAgentUpdate(id), 'update_failed', 'reverse_unavailable');
     }
 
@@ -350,6 +388,17 @@ export class AgentUpdateOrchestrator {
 
     const latest = await repository.getAgentUpdate(id);
     if (reverse.ok) {
+      // The previous image is current again. Resume only when the replaced runtime (forward failure) and the
+      // promoted one (reverse source) are both known to be gone.
+      const oldRuntimeMayRun = failure.sourceStillRunning === true || reverse.data.sourceStillRunning;
+      await this.settlePause(row, !oldRuntimeMayRun, oldRuntimeMayRun ? 'source_still_running' : 'reverse_done');
+      if (oldRuntimeMayRun) {
+        // The agent stays paused, so "returned to its previous version" would mislead: the operator must act.
+        return this.recordTerminal(id, latest, 'update_failed', 'reverse_done_source_still_running', {
+          rollbackSessionId: reverse.data.candidateSessionId,
+          meta: { reverseHandoverImage: previousImage, forwardStage: failure.stage },
+        });
+      }
       await repository.transitionAgentUpdate(id, latest?.state ?? stateNow, 'failed', {
         rollbackSessionId: reverse.data.candidateSessionId,
         failureReason: `rolled_back_after_${failure.stage}`,
@@ -369,6 +418,8 @@ export class AgentUpdateOrchestrator {
       },
       'reverse handover failed; update held for operator, old container kept for manual recovery',
     );
+    // No runtime is safely current, so the agent stays paused for the operator.
+    await this.settlePause(row, false, 'reverse_failed');
     return this.recordTerminal(id, latest, 'update_failed', 'reverse_failed', {
       ...(reverse.error.candidateSessionId ? { rollbackSessionId: reverse.error.candidateSessionId } : {}),
       meta: {
@@ -429,15 +480,43 @@ export class AgentUpdateOrchestrator {
     detail: Record<string, string | number | undefined> = {},
     /** Merged into the update row's meta when the update fails (not when a cancel wins). */
     meta?: Record<string, unknown>,
+    /** False only when this update never paused the agent (the pause itself was refused). */
+    resumeAgent = true,
   ): Promise<AgentUpdateRow | null> {
     const row = await this.deps.repository.getAgentUpdate(updateId);
     logger.warn({ updateId, code, ...detail }, 'agent update ended before promotion');
     if (!row) return null;
+    // The source was never stopped, so it is the one current runtime: lift our pause, then close the row.
+    if (resumeAgent) await this.settlePause(row, true, code);
     const cancelled = Boolean(row.meta?.['cancelRequestedAt']);
     return this.recordTerminal(
       updateId, row, cancelled ? 'cancelled' : 'failed', cancelled ? 'cancelled' : code,
       cancelled || !meta ? {} : { meta },
     );
+  }
+
+  /**
+   * The one place that decides whether the update's pause is lifted. `resume` is true only when exactly one
+   * runtime is safely current; otherwise the agent stays paused and the operator is alerted. The repository
+   * resumes only a pause with reason `software_update` requested by `system`, so a user's pause is never lifted.
+   * Never throws: a failed resume is logged and leaves the agent paused.
+   */
+  private async settlePause(
+    row: Pick<AgentUpdateRow, 'id' | 'agentId'>,
+    resume: boolean,
+    reason: string,
+  ): Promise<void> {
+    const ids = { updateId: row.id, agentId: row.agentId, reason };
+    if (!resume) {
+      logger.error({ alert: 'operator_action_required', ...ids }, 'agent left paused after update; no runtime is safely current');
+      return;
+    }
+    try {
+      const resumed = await this.deps.repository.resumeAgentAfterUpdate(row.agentId);
+      if (!resumed) logger.warn(ids, 'agent not resumed: it is not paused by this update');
+    } catch (cause) {
+      logger.error({ alert: 'operator_action_required', ...ids, error: errorKind(cause) }, 'agent resume failed; agent left paused');
+    }
   }
 
   private async recordTerminal(

@@ -62,8 +62,9 @@ async function recoverStalePromotion(repository: SweepRepository, row: AgentUpda
 
 /**
  * A `promote_unknown` failure has no recorded outcome. Fail it only when the source is still current, which
- * proves the promotion did not commit. The source was never paused, so nothing else needs undoing except the
- * candidate session, which is ended if it is still `standby`.
+ * proves the promotion did not commit. The source runtime was never stopped, so nothing else needs undoing except
+ * the candidate session, which is ended if it is still `standby`. The agent's update pause is not lifted here:
+ * recovering a pause left by a crashed worker is a separate item (P4).
  */
 async function recoverPromoteUnknown(repository: SweepRepository): Promise<number> {
   let recovered = 0;

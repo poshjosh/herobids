@@ -4281,7 +4281,7 @@ describe('GET /agents/:id/update', () => {
   it('returns the current image of the active session', async () => {
     const { agentRoutes } = await import('./agents.js');
     const { db } = buildDb({
-      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'active' }],
       sessionRows: [{
         id: 'session-1',
         agentId: 'agent-1',
@@ -4331,6 +4331,19 @@ describe('GET /agents/:id/update', () => {
     });
   });
 
+  it.each(['paused', 'stopped', 'starting'])('reports updateAllowed false for a %s agent even when a session is live', async (status) => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: 'herobids-agent:old', imageDigest: null }],
+    });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ updateAllowed: false, updateBlockedReason: 'agent.update_not_running' });
+  });
   it('reports an update when the operator pin carries a different digest on the same backend', async () => {
     const { agentRoutes } = await import('./agents.js');
     const { db } = buildDb({
@@ -4614,6 +4627,7 @@ describe('agent update guards and update routes', () => {
     ['start', 'POST', '/agents/agent-1/start', { status: 'stopped' }],
     ['stop', 'POST', '/agents/agent-1/stop', { status: 'active' }],
     ['resume', 'POST', '/agents/agent-1/resume', { status: 'paused' }],
+    ['pause', 'POST', '/agents/agent-1/pause', { status: 'active' }],
     ['delete', 'DELETE', '/agents/agent-1', { status: 'stopped' }],
   ])('refuses to %s an agent while an update is active', async (_action, method, url, agent) => {
     const { agentRoutes } = await import('./agents.js');
@@ -4750,6 +4764,37 @@ describe('agent update guards and update routes', () => {
     expect(res.body).not.toMatch(/sess-|secret|targetImage|herobids-agent|requestedBy|candidate/);
   });
 
+  it.each(['paused', 'starting', 'crashed'])('refuses to start an update for a %s agent with agent.update_not_running and creates no update', async (status) => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, insertedValues, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status }],
+      // A paused agent still has a current session, so the status alone must refuse it.
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: 'herobids-agent:old', imageDigest: null }],
+    });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, updateTarget);
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update' });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.update_not_running' });
+    expect(insertedValues).toHaveLength(0);
+    expect(updateSets).toEqual([]);
+  });
+  it('returns the active update for a paused agent, because the update pauses the agent itself', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, insertedValues } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'paused' }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: 'herobids-agent:old', imageDigest: null }],
+      agentUpdateRows: [{ ...activeUpdate, state: 'transferring' }],
+    });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, updateTarget);
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().update).toMatchObject({ id: 'update-1', state: 'transferring' });
+    expect(insertedValues).toHaveLength(0);
+  });
   it('refuses a stopped Nomad agent with agent.update_not_running and creates no update', async () => {
     const { agentRoutes } = await import('./agents.js');
     const { db, updateSets } = buildDb({

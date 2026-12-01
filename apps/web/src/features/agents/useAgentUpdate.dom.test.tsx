@@ -382,6 +382,25 @@ describe('useAgentUpdate after a reload', () => {
     expect(api.startUpdate).not.toHaveBeenCalled();
   });
 
+  it('follows an update that holds the agent paused, so a reload mid-update still shows its progress', async () => {
+    api.updateStatus.mockResolvedValue(updateStatus({
+      updateAllowed: false,
+      updateBlockedReason: 'agent.update_not_running',
+      update: record('transferring', null, 'update-7'),
+    }));
+    api.getUpdate.mockResolvedValue({ update: record('transferring', null, 'update-7') });
+    const { result } = renderUpdate({ agentStatus: 'paused' });
+    await settle(50);
+    expect(api.getUpdate).toHaveBeenCalledWith(AGENT_ID, 'update-7');
+    expect(result.current.action).toBe('in_progress');
+  });
+  it('blocks a paused agent that has no update running, telling the user to resume it', async () => {
+    api.updateStatus.mockResolvedValue(updateStatus({ updateAllowed: false, updateBlockedReason: 'agent.update_not_running' }));
+    const { result } = renderUpdate({ agentStatus: 'paused' });
+    await settle();
+    expect(result.current.action).toBe('blocked');
+    expect(result.current.blockedMessageId).toBe('agents.update.paused');
+  });
   it('follows the update through to its end and then refreshes the agent', async () => {
     api.updateStatus.mockResolvedValue(updateStatus({ update: record('transferring', null, 'update-7') }));
     api.getUpdate.mockResolvedValue({ update: record('done', null, 'update-7') });

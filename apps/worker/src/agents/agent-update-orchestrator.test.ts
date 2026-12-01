@@ -43,10 +43,26 @@ const CURRENT = ['starting', 'launching', 'running', 'unhealthy'];
 function makeRepository() {
   const sessions = new Map<string, Session>();
   const updates = new Map<string, UpdateRow>();
+  /** The agent row's pause facts. Pause and resume mirror the repository's compare-and-set rules. */
+  const agent: { status: string; pauseState: { reason: string; requestedBy: string } | null } = {
+    status: 'active', pauseState: null,
+  };
   let seq = 0;
 
   const repo = {
-    sessions, updates,
+    sessions, updates, agent,
+    pauseAgentForUpdate: vi.fn(async () => {
+      if (agent.status !== 'active') return false;
+      agent.status = 'paused';
+      agent.pauseState = { reason: 'software_update', requestedBy: 'system' };
+      return true;
+    }),
+    resumeAgentAfterUpdate: vi.fn(async () => {
+      if (agent.status !== 'paused' || agent.pauseState?.reason !== 'software_update' || agent.pauseState.requestedBy !== 'system') return false;
+      agent.status = 'active';
+      agent.pauseState = null;
+      return true;
+    }),
     createSession: vi.fn(async (input: { agentId: string; status: string }) => {
       const id = `sess-${++seq}`;
       sessions.set(id, { id, agentId: input.agentId, status: input.status, runtimeRef: null, imageRef: null, imageDigest: null });
@@ -697,3 +713,371 @@ describe('AgentUpdateOrchestrator', () => {
   });
 });
 
+
+describe('AgentUpdateOrchestrator pause during an update', () => {
+  let ctx: ReturnType<typeof setup>;
+
+  beforeEach(() => {
+    logError.mockClear();
+    ctx = setup();
+  });
+
+  async function request(targetImageRef?: string): Promise<string> {
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1', targetImageRef });
+    if (!created.ok) throw new Error('setup failed');
+    return created.data.id;
+  }
+
+  const expectResumed = () => expect(ctx.repository.agent).toEqual({ status: 'active', pauseState: null });
+  const expectStillPausedByUpdate = () => {
+    expect(ctx.repository.agent.status).toBe('paused');
+    expect(ctx.repository.agent.pauseState).toEqual({ reason: 'software_update', requestedBy: 'system' });
+  };
+  const expectOperatorAlert = (updateId: string, reason: string) =>
+    expect(logError).toHaveBeenCalledWith(
+      expect.objectContaining({ alert: 'operator_action_required', updateId, agentId: AGENT, reason }),
+      expect.any(String),
+    );
+
+  it('pauses the agent before the size pre-check and before any candidate starts', async () => {
+    const statusAt: Record<string, string> = {};
+    const realManifest = ctx.runtime.computeWorkspaceManifest.getMockImplementation()!;
+    ctx.runtime.computeWorkspaceManifest.mockImplementationOnce(async (...args: Parameters<typeof realManifest>) => {
+      statusAt['preCheck'] = ctx.repository.agent.status;
+      return realManifest(...args);
+    });
+    const realStart = ctx.runtime.startCandidate.getMockImplementation()!;
+    ctx.runtime.startCandidate.mockImplementationOnce(async (...args: Parameters<typeof realStart>) => {
+      statusAt['startCandidate'] = ctx.repository.agent.status;
+      return realStart(...args);
+    });
+
+    await ctx.orchestrator.executeUpdate(await request());
+
+    expect(statusAt).toEqual({ preCheck: 'paused', startCandidate: 'paused' });
+    expect(ctx.repository.pauseAgentForUpdate).toHaveBeenCalledTimes(1);
+    expect(ctx.repository.pauseAgentForUpdate).toHaveBeenCalledWith(AGENT);
+  });
+
+  it.each([
+    ['stopped', null],
+    ['paused', { reason: 'user', requestedBy: 'user-1' }],
+  ])('fails with agent.update_not_running before any side effect when the agent is %s, leaving it untouched', async (status, pauseState) => {
+    ctx.repository.agent.status = status;
+    ctx.repository.agent.pauseState = pauseState;
+    const updateId = await request();
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.state).toBe('failed');
+    expect(final?.failureReason).toBe('agent.update_not_running');
+    expect(ctx.repository.agent).toEqual({ status, pauseState });
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+    expect(ctx.repository.createSession).not.toHaveBeenCalled();
+    for (const call of Object.values(ctx.runtime)) {
+      if (vi.isMockFunction(call)) expect(call).not.toHaveBeenCalled();
+    }
+  });
+
+  it('resumes the agent after the old runtime is retired when the update succeeds', async () => {
+    const updateId = await request();
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.state).toBe('done');
+    expectResumed();
+    const [resumeOrder] = ctx.repository.resumeAgentAfterUpdate.mock.invocationCallOrder;
+    expect(resumeOrder).toBeGreaterThan(ctx.runtime.retire.mock.invocationCallOrder[0]!);
+    expect(ctx.repository.resumeAgentAfterUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('resumes the agent when the update fails before promotion', async () => {
+    ctx.runtime.transferWorkspace.mockImplementation((async () => ({
+      ok: false as const, error: { code: 'docker.copy_failed', message: 'copy refused' },
+    })) as never);
+
+    const final = await ctx.orchestrator.executeUpdate(await request());
+
+    expect(final?.failureReason).toBe('agent.update_workspace_transfer_failed');
+    expectResumed();
+  });
+
+  it('resumes the agent when an oversized workspace is refused', async () => {
+    ctx = setup({ workspaceQuotaBytes: 5 });
+
+    const final = await ctx.orchestrator.executeUpdate(await request());
+
+    expect(final?.failureReason).toBe('agent.update_workspace_too_large');
+    expectResumed();
+  });
+
+  it('resumes the agent when the agent was busy during the copy', async () => {
+    ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
+      ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);
+      ctx.workspaces.set(src, [...(ctx.workspaces.get(src) ?? []), { ...ENTRY, path: 'notes/written-mid-copy.md' }]);
+      return { ok: true as const, data: { bytes: 10 } };
+    });
+
+    const final = await ctx.orchestrator.executeUpdate(await request());
+
+    expect(final?.failureReason).toBe('agent.update_agent_busy');
+    expectResumed();
+  });
+
+  it('resumes the agent when the update is cancelled mid-run', async () => {
+    const updateId = await request();
+    ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
+      ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);
+      await ctx.orchestrator.cancelUpdate(updateId, 'user-1');
+      return { ok: true as const, data: { bytes: 10 } };
+    });
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.state).toBe('cancelled');
+    expectResumed();
+  });
+
+  it('resumes the agent when the run throws before promotion', async () => {
+    ctx.runtime.computeWorkspaceManifest.mockRejectedValueOnce(new Error('docker socket closed'));
+
+    const updateId = await request();
+    await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(ctx.repository.updates.get(updateId)?.state).toBe('requested');
+    expectResumed();
+  });
+
+  it('resumes the agent when a failed handover is rolled back to the previous image', async () => {
+    failForwardRename(ctx);
+
+    const final = await ctx.orchestrator.executeUpdate(await request());
+
+    expect(final?.state).toBe('failed');
+    expect(final?.failureReason).toBe('rolled_back_after_rename');
+    expectResumed();
+  });
+
+  it('keeps the agent paused and alerts the operator when the reverse handover fails', async () => {
+    ctx.runtime.rename.mockImplementation((async () => ({ ok: false as const, error: { code: 'docker.rename_failed', message: 'rename refused' } })) as never);
+    const updateId = await request();
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.failureReason).toBe('reverse_failed');
+    expectStillPausedByUpdate();
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+    expectOperatorAlert(updateId, 'reverse_failed');
+  });
+
+  it('keeps the agent paused and alerts the operator when no reverse handover is possible', async () => {
+    const source = ctx.repository.sessions.get('sess-old')!;
+    source.imageDigest = null;
+    source.imageRef = null;
+    failForwardRename(ctx);
+    const updateId = await request();
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.failureReason).toBe('reverse_unavailable');
+    expectStillPausedByUpdate();
+    expectOperatorAlert(updateId, 'reverse_unavailable');
+  });
+
+  it('keeps the agent paused and alerts the operator when the promotion outcome is unknown', async () => {
+    ctx.repository.promoteStandbySession.mockRejectedValue(new Error('connection lost'));
+    ctx.repository.getSession.mockRejectedValue(new Error('connection lost'));
+    const updateId = await request();
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.failureReason).toBe('promote_unknown');
+    expectStillPausedByUpdate();
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+    expectOperatorAlert(updateId, 'promote_unknown');
+  });
+
+  it('keeps the agent paused and alerts the operator when the replaced runtime may still be running', async () => {
+    ctx.runtime.retire.mockImplementation((async () => ({ ok: false as const, error: { code: 'docker.retire_failed', message: 'docker down' } })) as never);
+    ctx.runtime.stop.mockImplementation((async () => ({ ok: false as const, error: { code: 'docker.stop_failed', message: 'docker down' } })) as never);
+    const updateId = await request();
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.state).toBe('done');
+    expect(final?.meta?.['sourceStillRunning']).toBe(true);
+    expectStillPausedByUpdate();
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+    expectOperatorAlert(updateId, 'source_still_running');
+  });
+
+  it('resumes the agent when the old runtime was stopped though it could not be removed', async () => {
+    ctx.runtime.retire.mockImplementation((async () => ({ ok: false as const, error: { code: 'docker.retire_failed', message: 'docker down' } })) as never);
+
+    const final = await ctx.orchestrator.executeUpdate(await request());
+
+    expect(final?.state).toBe('done');
+    expect(final?.meta?.['sourceRetired']).toBe(false);
+    expectResumed();
+  });
+
+  it('never resumes a user pause that replaced the update pause', async () => {
+    ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
+      ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);
+      ctx.repository.agent.pauseState = { reason: 'user', requestedBy: 'user-1' };
+      return { ok: true as const, data: { bytes: 10 } };
+    });
+
+    const final = await ctx.orchestrator.executeUpdate(await request());
+
+    expect(final?.state).toBe('done');
+    expect(ctx.repository.agent).toEqual({ status: 'paused', pauseState: { reason: 'user', requestedBy: 'user-1' } });
+  });
+
+  /** Call order of the first transition into `to`, to compare against the resume. */
+  const transitionOrder = (to: string): number => {
+    const index = ctx.repository.transitionAgentUpdate.mock.calls.findIndex((call) => call[2] === to);
+    expect(index, `no transition to ${to}`).toBeGreaterThanOrEqual(0);
+    return ctx.repository.transitionAgentUpdate.mock.invocationCallOrder[index]!;
+  };
+  const expectResumedBeforeTerminal = (to: string) => {
+    expect(ctx.repository.resumeAgentAfterUpdate).toHaveBeenCalledTimes(1);
+    const [resumeOrder] = ctx.repository.resumeAgentAfterUpdate.mock.invocationCallOrder;
+    expect(resumeOrder).toBeLessThan(transitionOrder(to));
+  };
+
+  it('resumes the agent before the row goes failed when the update fails before promotion', async () => {
+    ctx.runtime.transferWorkspace.mockImplementation((async () => ({
+      ok: false as const, error: { code: 'docker.copy_failed', message: 'copy refused' },
+    })) as never);
+
+    const final = await ctx.orchestrator.executeUpdate(await request());
+
+    expect(final?.state).toBe('failed');
+    expectResumedBeforeTerminal('failed');
+  });
+
+  it('resumes the agent before the row goes done when the update succeeds', async () => {
+    const final = await ctx.orchestrator.executeUpdate(await request());
+
+    expect(final?.state).toBe('done');
+    expectResumedBeforeTerminal('done');
+  });
+
+  it('resumes the agent before the row goes failed when the update is rolled back', async () => {
+    failForwardRename(ctx);
+
+    const final = await ctx.orchestrator.executeUpdate(await request());
+
+    expect(final?.failureReason).toBe('rolled_back_after_rename');
+    expectResumedBeforeTerminal('failed');
+  });
+
+  /** The promotion commits but the call throws, so the old runtime was never touched and may still run. */
+  const commitThenThrowOnForwardPromotion = () => {
+    const realPromote = ctx.repository.promoteStandbySession.getMockImplementation()!;
+    ctx.repository.promoteStandbySession.mockImplementationOnce(async (...args: Parameters<typeof realPromote>) => {
+      await realPromote(...args);
+      throw new Error('connection lost after commit');
+    });
+  };
+
+  it('keeps the agent paused and alerts when the forward promotion committed with the old runtime possibly running, though the reverse handover succeeded', async () => {
+    commitThenThrowOnForwardPromotion();
+    const updateId = await request();
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.meta?.['forwardFailedStage']).toBe('promote');
+    expect(final?.rollbackSessionId).toBeTruthy();
+    expect(ctx.repository.sessions.get(final!.rollbackSessionId!)?.status).toBe('running');
+    expectStillPausedByUpdate();
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+    expectOperatorAlert(updateId, 'source_still_running');
+  });
+
+  it('records a held update_failed, not a rollback, when the reverse handover succeeded but the old runtime may still run', async () => {
+    commitThenThrowOnForwardPromotion();
+
+    const final = await ctx.orchestrator.executeUpdate(await request());
+
+    expect(final?.state).toBe('update_failed');
+    expect(final?.failureReason).toBe('reverse_done_source_still_running');
+    expect(final?.failureReason).not.toMatch(/^rolled_back_after_/);
+    expect(final?.rollbackSessionId).toBeTruthy();
+    expectStillPausedByUpdate();
+  });
+
+  it('records a held update_failed when the reverse handover leaves the promoted runtime running', async () => {
+    failForwardRename(ctx);
+    // Retire works for the forward source, then fails for the promoted runtime the reverse handover replaces.
+    const realRetire = ctx.runtime.retire.getMockImplementation()!;
+    ctx.runtime.retire.mockImplementationOnce(realRetire);
+    ctx.runtime.retire.mockImplementation((async () => ({ ok: false as const, error: { code: 'docker.retire_failed', message: 'docker down' } })) as never);
+    ctx.runtime.stop.mockImplementation((async () => ({ ok: false as const, error: { code: 'docker.stop_failed', message: 'docker down' } })) as never);
+    const updateId = await request();
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.state).toBe('update_failed');
+    expect(final?.failureReason).toBe('reverse_done_source_still_running');
+    expectStillPausedByUpdate();
+    expectOperatorAlert(updateId, 'source_still_running');
+  });
+
+  it('ends an update cancelled before it started without pausing the agent', async () => {
+    const updateId = await request();
+    await ctx.orchestrator.cancelUpdate(updateId, 'user-1');
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.state).toBe('cancelled');
+    expect(ctx.repository.pauseAgentForUpdate).not.toHaveBeenCalled();
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+    expect(ctx.repository.agent).toEqual({ status: 'active', pauseState: null });
+    expect(ctx.runtime.computeWorkspaceManifest).not.toHaveBeenCalled();
+    expect(ctx.runtime.startCandidate).not.toHaveBeenCalled();
+  });
+
+  it('judges a crash during promotion against the source resolved at execute time, not the one at request time', async () => {
+    const updateId = await request();
+    // The agent was relaunched after the request, so the source resolved at execute time is a different session.
+    ctx.repository.sessions.get('sess-old')!.status = 'stopped';
+    ctx.repository.sessions.set('sess-new', {
+      id: 'sess-new', agentId: AGENT, status: 'running', runtimeRef: CANONICAL, imageRef: OLD_TAG_REF, imageDigest: OLD_DIGEST,
+    });
+    // The promotion is refused (nothing commits), then the run crashes while the row is still `promoting`.
+    ctx.repository.promoteStandbySession.mockResolvedValueOnce({ ok: false as const, reason: 'stale_from_session' });
+    const realGet = ctx.repository.getAgentUpdate.getMockImplementation()!;
+    let crashOnce = true;
+    ctx.repository.getAgentUpdate.mockImplementation(async (id: string) => {
+      const row = await realGet(id);
+      if (row?.state === 'promoting' && crashOnce) {
+        crashOnce = false;
+        throw new Error('connection reset');
+      }
+      return row;
+    });
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.sourceSessionId).toBe('sess-new');
+    expect(final?.state).toBe('promoting');
+    expect(final?.failureReason).not.toBe('crashed_after_promotion');
+    expectResumed();
+  });
+
+  it('still closes the update when the resume itself fails, leaving the agent paused with an alert', async () => {
+    ctx.repository.resumeAgentAfterUpdate.mockRejectedValue(new Error('db down'));
+    const updateId = await request();
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.state).toBe('done');
+    expectStillPausedByUpdate();
+    expect(logError).toHaveBeenCalledWith(
+      expect.objectContaining({ alert: 'operator_action_required', updateId }),
+      'agent resume failed; agent left paused',
+    );
+  });
+});

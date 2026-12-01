@@ -14,6 +14,7 @@ import {
   UPDATE_POLL_MEDIUM_WINDOW_MS,
   UPDATE_POLL_SLOW_INTERVAL_MS,
   agentCanBeUpdated,
+  agentHasUpdateAction,
   blockedMessageId,
   checkOutcome,
   formatImageVersion,
@@ -108,8 +109,19 @@ describe('update action', () => {
     expect(resolveUpdateAction({ agentStatus, status: status(), updateActive: false })).toBe('hidden');
   });
 
-  it.each(['active', 'starting', 'paused', 'unhealthy'])('can update a %s agent', (agentStatus) => {
-    expect(agentCanBeUpdated(agentStatus)).toBe(true);
+  it('can update only an active agent', () => {
+    expect(agentCanBeUpdated('active')).toBe(true);
+    for (const agentStatus of ['starting', 'paused', 'unhealthy', 'stopped', 'crashed', 'stopping', '']) {
+      expect(agentCanBeUpdated(agentStatus)).toBe(false);
+    }
+  });
+  it.each(['starting', 'paused', 'unhealthy'])('shows a blocked action for a %s agent, with no check to run', (agentStatus) => {
+    expect(agentHasUpdateAction(agentStatus)).toBe(true);
+    expect(resolveUpdateAction({ agentStatus, status: undefined, updateActive: false })).toBe('blocked');
+    expect(resolveUpdateAction({ agentStatus, status: status(), updateActive: false })).toBe('blocked');
+  });
+  it('shows progress for a paused agent while its update runs, because the update holds the pause', () => {
+    expect(resolveUpdateAction({ agentStatus: 'paused', status: status({ updateAllowed: false }), updateActive: true })).toBe('in_progress');
   });
 
   it.each(['stopping', 'deleting', 'archived', ''])('offers no update to an agent in the unknown status "%s"', (agentStatus) => {
@@ -117,13 +129,18 @@ describe('update action', () => {
     expect(resolveUpdateAction({ agentStatus, status: status(), updateActive: false })).toBe('hidden');
   });
 
-  it('tells a starting agent to wait, and any other blocked agent to start it first', () => {
+  it('tells a starting or unhealthy agent to wait, a paused agent to resume, and any other blocked agent to start it first', () => {
     expect(blockedMessageId('starting')).toBe('agents.update.notReadyYet');
     expect(enMessages['agents.update.notReadyYet']).toMatch(/still starting/);
-    for (const agentStatus of ['active', 'paused', 'unhealthy']) {
-      expect(blockedMessageId(agentStatus)).toBe('agents.update.notRunning');
+    expect(blockedMessageId('unhealthy')).toBe('agents.update.notHealthy');
+    expect(enMessages['agents.update.notHealthy']).toMatch(/not healthy yet/);
+    expect(enMessages['agents.update.notHealthy']).not.toMatch(/Start it first/);
+    expect(blockedMessageId('paused')).toBe('agents.update.paused');
+    expect(enMessages['agents.update.paused']).toMatch(/Resume your agent first/);
+    expect(blockedMessageId('active')).toBe('agents.update.notRunning');
+    for (const id of ['agents.update.notReadyYet', 'agents.update.notHealthy', 'agents.update.paused']) {
+      for (const catalog of [enMessages, arMessages, hiMessages]) expect(catalog[id]).toBeTruthy();
     }
-    for (const catalog of [enMessages, arMessages, hiMessages]) expect(catalog['agents.update.notReadyYet']).toBeTruthy();
   });
 
   it('asks to check until a status is known', () => {
@@ -182,7 +199,7 @@ describe('failure messages', () => {
     ['agent.update_workspace_too_large', 'Your workspace is over the size limit for updates. Remove some files and try again.'],
     ['agent.update_agent_busy', 'Your agent was busy while we copied its workspace, so the copy may be incomplete. Nothing was changed and your agent is still running on its current version. Make sure your agent is idle, then try the update again.'],
     ['agent.update_workspace_transfer_failed', "We couldn't copy your workspace to the new version. Nothing was changed and your agent is still running on its current version. Try again in a few minutes."],
-    ['agent.update_not_running', "Your agent isn't running, so it couldn't be updated. Nothing was changed. Start it, then update."],
+    ['agent.update_not_running', "Your agent isn't active, so it couldn't be updated. Nothing was changed. Start or resume it, then update."],
   ])('shows the fixed message for %s when the record carries no numbers', (code, text) => {
     const id = updateFailureMessageId(failed(code));
     expect(id).toBe(code);
@@ -196,6 +213,7 @@ describe('failure messages', () => {
       'agent.update_no_target', 'agent.update_not_available', 'agent.update_in_progress',
       'agents.update.cancelled', 'agents.update.failed.rolledBack', 'agents.update.failed.attention',
       'agents.update.failed.workspaceTooLarge', 'agents.update.takingLonger', 'agents.update.notFound', 'agents.update.notReadyYet',
+      'agents.update.paused', 'agents.update.notHealthy',
     ];
     for (const id of ids) {
       for (const catalog of [enMessages, arMessages, hiMessages]) expect(catalog[id], id).toBeTruthy();
@@ -215,6 +233,10 @@ describe('failure messages', () => {
 
   it('asks the user to contact support when the update needs the team', () => {
     expect(updateFailureMessageId(failed('promote_unknown', 'update_failed'))).toBe('agents.update.failed.attention');
+  });
+
+  it('asks for support, not "returned to its previous version", when a rollback left the old runtime possibly running', () => {
+    expect(updateFailureMessageId(failed('reverse_done_source_still_running', 'update_failed'))).toBe('agents.update.failed.attention');
   });
 
   it('says a cancelled update changed nothing', () => {

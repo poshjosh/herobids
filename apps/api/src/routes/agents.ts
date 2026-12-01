@@ -2807,6 +2807,9 @@ export async function agentRoutes(
       if (result.error.code === 'agent.not_found') {
         return reply.status(404).send({ error: 'not_found' });
       }
+      if (result.error.code === 'agent.update_in_progress') {
+        return reply.status(409).send(errorPayload('agent.update_in_progress', result.error.message, { updateId: result.error.updateId }));
+      }
       return reply.status(500).send({ error: result.error.code, message: result.error.message });
     }
 
@@ -3215,7 +3218,7 @@ export async function agentRoutes(
   // The latest image is the operator pin (see agentUpdateTarget in index.ts).
   app.get<{ Params: { id: string } }>('/agents/:id/update', { preHandler: requireUserCaller }, async (request, reply) => {
     const { id } = request.params;
-    const [agent] = await db.select({ id: agents.id }).from(agents)
+    const [agent] = await db.select({ id: agents.id, status: agents.status }).from(agents)
       .where(and(eq(agents.id, id), eq(agents.userId, request.userId)));
     if (!agent) {
       return reply.status(404).send({ error: 'not_found' });
@@ -3246,8 +3249,9 @@ export async function agentRoutes(
       current: { ref: currentImageRef, digest: currentImageDigest },
       latest: { ref: latestImageRef, digest: latestImageDigest },
     });
-    // Only a running agent (a current session) can be updated. The reason matches the POST refusal code.
-    const updateAllowed = Boolean(session);
+    // Only an active agent with a current session can be updated: the update pauses the agent itself, so a
+    // paused one (the user's, or the update's own while it runs) is refused. The reason matches the POST refusal code.
+    const updateAllowed = agent.status === 'active' && Boolean(session);
     // The in-flight update, else the latest one, so a reload (or a failure that ended while the page was
     // closed) still shows progress or the outcome. Plan section 6.2.
     const lastUpdate = await new AgentRepository(db).getActiveOrLatestAgentUpdate(id);
