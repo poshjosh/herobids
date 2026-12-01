@@ -1968,6 +1968,14 @@ export const NomadConfigSchema = z.object({
   /** Nomad API request timeout in ms. Default: 10_000 (10 seconds). */
   requestTimeoutMs: z.number().int().min(1_000).default(10_000),
   /**
+   * How long an agent update waits for its candidate allocation to be running and accepting exec
+   * before the candidate launch fails. Covers placement, image pull and exec readiness.
+   * Default: 180_000 (3 minutes).
+   */
+  candidateReadyTimeoutMs: z.number().int().min(5_000).default(180_000),
+  /** Interval (ms) between candidate readiness checks. Default: 2_000. */
+  candidateReadyPollIntervalMs: z.number().int().min(100).default(2_000),
+  /**
    * Scale-out ceiling for agent nodes, surfaced to the admin dashboard as the "max" the
    * cluster can grow to. Mirror the infra autoscaler's `max_agent_nodes` (staging/production
    * tfvars) — the dashboard shows this value, but the real ceiling is enforced by Terraform,

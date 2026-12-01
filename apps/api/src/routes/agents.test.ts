@@ -38,7 +38,7 @@ import {
 } from '../agents/trading-profile-reconciliation.js';
 import type { TradingProfilePlannerInput, TradingProfileReconciliationSaga } from '../agents/trading-profile-reconciliation-saga.js';
 import { registerBackendRefFamilies } from './agent-config-helpers.js';
-import { compareImageDigests } from './agents.js';
+import { compareImageDigests, isUpdateAvailable } from './agents.js';
 import { validateAgentUpdatePin } from '../services/agent-lifecycle-service.js';
 import { seedTestPresetCatalog } from '../__tests__/helpers/preset-catalog.js';
 
@@ -4367,6 +4367,31 @@ describe('GET /agents/:id/update', () => {
     expect(res.json()).toMatchObject({ latestImageRef: 'herobids-agent:v2', latestImageDigest: null, updateAvailable: true });
   });
 
+  it.each([
+    ['a different tag pin', 'ghcr.io/poshjosh/herobids-agent:sha-new', true],
+    ['the same tag pin', 'ghcr.io/poshjosh/herobids-agent:sha-old', false],
+  ])('on Nomad reports update availability by ref for %s, with no digest recorded', async (_name, latestImageRef, expected) => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      sessionRows: [{
+        id: 'session-1',
+        agentId: 'agent-1',
+        status: 'running',
+        imageRef: 'ghcr.io/poshjosh/herobids-agent:sha-old',
+        imageDigest: null,
+      }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { runtimeBackend: 'nomad', latestImageRef });
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.json()).toMatchObject({ latestImageRef, latestImageDigest: null, updateAvailable: expected });
+  });
+
   it('refuses to start an update for a stopped agent before any side effect', async () => {
     const { agentRoutes } = await import('./agents.js');
     const { db } = buildDb({ agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'stopped' }] });
@@ -5870,5 +5895,38 @@ describe('compareImageDigests', () => {
       { digest: sameHex, backend: 'nomad' },
       { digest: sameHex, backend: 'nomad' },
     )).toBe(false);
+  });
+});
+describe('isUpdateAvailable', () => {
+  const tagA = 'ghcr.io/poshjosh/herobids-agent:sha-aaa';
+  const tagB = 'ghcr.io/poshjosh/herobids-agent:sha-bbb';
+  const none = { ref: null, digest: null };
+
+  it('on Nomad compares tag pins by ref even though neither side has a digest', () => {
+    const backend = 'nomad';
+    expect(isUpdateAvailable({ backend, current: { ref: tagA, digest: null }, latest: { ref: tagB, digest: null } })).toBe(true);
+    expect(isUpdateAvailable({ backend, current: { ref: tagA, digest: null }, latest: { ref: tagA, digest: null } })).toBe(false);
+  });
+
+  it('on Nomad compares by ref when digests are recorded, so ref identity decides', () => {
+    const backend = 'nomad';
+    const digest = 'sha256:' + 'a'.repeat(64);
+    const digestRef = `ghcr.io/poshjosh/herobids-agent@${digest}`;
+    expect(isUpdateAvailable({ backend, current: { ref: digestRef, digest }, latest: { ref: digestRef, digest } })).toBe(false);
+    expect(isUpdateAvailable({ backend, current: { ref: tagA, digest: null }, latest: { ref: digestRef, digest } })).toBe(true);
+    // Same digest under a different ref string is a different pin: the operator changed the pin.
+    expect(isUpdateAvailable({ backend, current: { ref: tagA, digest }, latest: { ref: digestRef, digest } })).toBe(true);
+  });
+
+  it('on Nomad is unknown when the current ref was never recorded', () => {
+    expect(isUpdateAvailable({ backend: 'nomad', current: none, latest: { ref: tagB, digest: null } })).toBeNull();
+  });
+
+  it('on Docker prefers the image ID when both sides carry one, else falls back to the ref', () => {
+    const idOld = 'sha256:' + 'a'.repeat(64);
+    const idNew = 'sha256:' + 'b'.repeat(64);
+    expect(isUpdateAvailable({ backend: 'docker', current: { ref: tagA, digest: idOld }, latest: { ref: tagA, digest: idNew } })).toBe(true);
+    expect(isUpdateAvailable({ backend: 'docker', current: { ref: tagA, digest: idOld }, latest: { ref: tagB, digest: null } })).toBe(true);
+    expect(isUpdateAvailable({ backend: 'docker', current: none, latest: { ref: tagB, digest: null } })).toBeNull();
   });
 });

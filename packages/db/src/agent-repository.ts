@@ -163,7 +163,10 @@ export interface PromoteStandbySessionInput {
   agentId: string;
   fromSessionId: string;
   toSessionId: string;
-  imageDigest: string;
+  /** Image the candidate runs. Nomad compares versions by this ref. */
+  imageRef: string | null;
+  /** Docker image ID, or the digest a Nomad ref carries. Null for a Nomad tag pin. */
+  imageDigest: string | null;
   runtimeRef: string;
 }
 
@@ -925,6 +928,7 @@ export class AgentRepository {
 
         const promoted = await tx.update(agentRuntimeSessions).set({
           status: 'starting',
+          imageRef: input.imageRef,
           imageDigest: input.imageDigest,
           runtimeRef: input.runtimeRef,
         }).where(and(

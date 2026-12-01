@@ -33,10 +33,42 @@ const adapterBase: NomadRuntimeAdapterConfig = {
   datacenters: ['dc1'],
   namespace: 'herobids-agents',
   agentImage: 'registry.example/herobids-agent@sha256:' + 'a'.repeat(64),
+  candidateReadyTimeoutMs: 10_000,
+  candidateReadyPollIntervalMs: 1_000,
   defaultResources: { memoryLimitMb: 512, cpuShares: 256, tempStorageMb: 100, maxProcesses: 50 },
 };
 
 const DIGEST_IMAGE = 'registry.example/herobids-agent@sha256:' + 'b'.repeat(64);
+const TAG_IMAGE = 'registry.example/herobids-agent:sha-0123abc';
+
+function candidateConfig(image: string) {
+  return {
+    agentId: AGENT_ID,
+    sessionId: 'session-candidate',
+    image,
+    env: {},
+    labels: {},
+    resources: { memoryLimitMb: 512, cpuShares: 256, maxProcesses: 50, tempStorageMb: 100 },
+    updateShortId: 'abcdef12',
+  };
+}
+
+/** Exec session that exits at once with the given code, as an accepted no-op command does. */
+function exitingSession(exitCode: number): NomadExecSession {
+  return {
+    stdout: (async function* (): AsyncGenerator<Uint8Array> {})(),
+    exitCode: Promise.resolve(exitCode),
+    write: async () => undefined,
+    closeStdin: async () => undefined,
+    discardStdout: () => undefined,
+    close: () => undefined,
+  };
+}
+
+/** Exec seam that accepts every command, standing in for an allocation that is ready for exec. */
+function execProbeSeam(): ReturnType<typeof vi.fn> {
+  return vi.fn(async () => exitingSession(0));
+}
 
 let tempRoot: string;
 let sourceRoot: string;
@@ -313,18 +345,10 @@ describe('NomadRuntimeAdapter workspace transfer (T2)', () => {
 
 describe('NomadRuntimeAdapter candidate lifecycle', () => {
   it('startCandidate submits agent-<agentId>-<shortId> in standby with Attempts 0', async () => {
-    const nomad = fakeNomad({});
-    const adapter = buildAdapter(nomad, localExecSeam({}));
+    const nomad = fakeNomad({ [CANDIDATE_JOB]: [{ ID: CANDIDATE_ALLOC, ClientStatus: 'running' }] });
+    const adapter = buildAdapter(nomad, execProbeSeam());
 
-    const result = await adapter.startCandidate({
-      agentId: AGENT_ID,
-      sessionId: 'session-candidate',
-      image: DIGEST_IMAGE,
-      env: { FOO: 'bar' },
-      labels: {},
-      resources: { memoryLimitMb: 512, cpuShares: 256, maxProcesses: 50, tempStorageMb: 100 },
-      updateShortId: 'abcdef12',
-    });
+    const result = await adapter.startCandidate({ ...candidateConfig(DIGEST_IMAGE), env: { FOO: 'bar' } });
 
     expect(result.ok).toBe(true);
     const put = nomad.calls.find((call) => call.method === 'PUT');
@@ -341,22 +365,43 @@ describe('NomadRuntimeAdapter candidate lifecycle', () => {
       FOO: 'bar',
       AGENT_RUNTIME_MODE: 'standby',
     });
-    if (result.ok) expect(result.data.imageDigest).toBe('sha256:' + 'b'.repeat(64));
   });
 
-  it('startCandidate refuses an image that is not digest-pinned', async () => {
-    const nomad = fakeNomad({});
-    const adapter = buildAdapter(nomad, localExecSeam({}));
+  it('startCandidate records the digest of a digest-pinned ref as the image identity', async () => {
+    const nomad = fakeNomad({ [CANDIDATE_JOB]: [{ ID: CANDIDATE_ALLOC, ClientStatus: 'running' }] });
+    const adapter = buildAdapter(nomad, execProbeSeam());
 
-    const result = await adapter.startCandidate({
-      agentId: AGENT_ID,
-      sessionId: 'session-candidate',
-      image: 'registry.example/herobids-agent:latest',
-      env: {},
-      labels: {},
-      resources: { memoryLimitMb: 512, cpuShares: 256, maxProcesses: 50, tempStorageMb: 100 },
-      updateShortId: 'abcdef12',
-    });
+    const result = await adapter.startCandidate(candidateConfig(DIGEST_IMAGE));
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data).toMatchObject({ imageRef: DIGEST_IMAGE, imageDigest: 'sha256:' + 'b'.repeat(64), runtimeRef: CANDIDATE_JOB });
+    }
+  });
+
+  it('startCandidate accepts the operator tag pin and uses the ref as identity, with no digest', async () => {
+    const nomad = fakeNomad({ [CANDIDATE_JOB]: [{ ID: CANDIDATE_ALLOC, ClientStatus: 'running' }] });
+    const adapter = buildAdapter(nomad, execProbeSeam());
+
+    const result = await adapter.startCandidate(candidateConfig(TAG_IMAGE));
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data).toMatchObject({ imageRef: TAG_IMAGE, imageDigest: null, runtimeRef: CANDIDATE_JOB });
+    }
+    const put = nomad.calls.find((call) => call.method === 'PUT');
+    const body = JSON.parse(put!.body!) as { Job: { TaskGroups: Array<{ Tasks: Array<{ Config: { image: string } }> }> } };
+    expect(body.Job.TaskGroups[0]!.Tasks[0]!.Config.image).toBe(TAG_IMAGE);
+  });
+
+  it.each([
+    ['a latest tag', 'registry.example/herobids-agent:latest'],
+    ['an untagged ref', 'registry.example/herobids-agent'],
+  ])('startCandidate refuses %s without submitting a job', async (_name, image) => {
+    const nomad = fakeNomad({});
+    const adapter = buildAdapter(nomad, execProbeSeam());
+
+    const result = await adapter.startCandidate(candidateConfig(image));
 
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.LAUNCH_FAILED);
@@ -409,5 +454,122 @@ describe('NomadRuntimeAdapter candidate lifecycle', () => {
       ok: true,
       data: [{ runtimeId: CANDIDATE_JOB, agentId: AGENT_ID, status: 'running' }],
     });
+  });
+});
+
+describe('NomadRuntimeAdapter candidate readiness', () => {
+  const TIMEOUT_MS = adapterBase.candidateReadyTimeoutMs;
+  const POLL_MS = adapterBase.candidateReadyPollIntervalMs;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Fake Nomad whose candidate allocation reports the given client statuses, one per poll, then repeats the last. */
+  function nomadWithCandidateStatuses(statuses: string[]): FakeNomad & { allocationPolls: () => number } {
+    let polls = 0;
+    const calls: FakeNomad['calls'] = [];
+    const request = vi.fn(async (path: string, options: { method: string; body?: string }) => {
+      calls.push({ path, method: options.method, body: options.body });
+      if (options.method === 'GET' && path.includes('/allocations')) {
+        const status = statuses[Math.min(polls, statuses.length - 1)]!;
+        polls += 1;
+        return jsonResponse([{ ID: CANDIDATE_ALLOC, ClientStatus: status }], 200);
+      }
+      return jsonResponse({}, 200);
+    });
+    return { request, calls, allocationPolls: () => polls };
+  }
+
+  it('waits through a pending allocation and resolves once it is running', async () => {
+    const nomad = nomadWithCandidateStatuses(['pending', 'pending', 'running']);
+    const adapter = buildAdapter(nomad, execProbeSeam());
+
+    const started = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    let settled = false;
+    void started.then(() => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    const result = await started;
+
+    expect(result.ok).toBe(true);
+    expect(nomad.allocationPolls()).toBe(3);
+  });
+
+  it('retries exec on a running allocation that does not accept it yet', async () => {
+    const nomad = nomadWithCandidateStatuses(['running']);
+    const exec = vi.fn()
+      .mockRejectedValueOnce(new Error('websocket closed before open'))
+      .mockImplementation(async () => exitingSession(0));
+    const adapter = buildAdapter(nomad, exec);
+
+    const started = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    const result = await started;
+
+    expect(result.ok).toBe(true);
+    expect(exec).toHaveBeenCalledTimes(2);
+  });
+
+  it('fails with LAUNCH_FAILED and purges the candidate job when it is not ready in time', async () => {
+    const nomad = nomadWithCandidateStatuses(['pending']);
+    const adapter = buildAdapter(nomad, execProbeSeam());
+
+    const started = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS + POLL_MS);
+    const result = await started;
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe(RUNTIME_ERROR_CODES.LAUNCH_FAILED);
+      expect(result.error.message).toContain(`${TIMEOUT_MS}ms`);
+    }
+    // Bounded: the wait does not poll past the deadline.
+    expect(nomad.allocationPolls()).toBeLessThanOrEqual(TIMEOUT_MS / POLL_MS + 1);
+    const purge = nomad.calls.find((call) => call.method === 'DELETE');
+    expect(purge?.path).toContain(`/v1/job/${encodeURIComponent(CANDIDATE_JOB)}`);
+    expect(purge?.path).toContain('purge=true');
+  });
+
+  it('fails when exec never becomes available on a running allocation', async () => {
+    const nomad = nomadWithCandidateStatuses(['running']);
+    const exec = vi.fn(async () => {
+      throw new Error('exec refused');
+    });
+    const adapter = buildAdapter(nomad, exec);
+
+    const started = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS + POLL_MS);
+    const result = await started;
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe(RUNTIME_ERROR_CODES.LAUNCH_FAILED);
+      expect(result.error.message).toContain('exec refused');
+    }
+  });
+
+  it('waits again when the retry path discards the candidate and starts it afresh', async () => {
+    const nomad = nomadWithCandidateStatuses(['pending', 'running', 'pending', 'running']);
+    const adapter = buildAdapter(nomad, execProbeSeam());
+
+    const first = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect((await first).ok).toBe(true);
+
+    expect((await adapter.discardCandidate(CANDIDATE_JOB)).ok).toBe(true);
+
+    const second = adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect((await second).ok).toBe(true);
+
+    expect(nomad.calls.filter((call) => call.method === 'PUT')).toHaveLength(2);
+    expect(nomad.allocationPolls()).toBe(4);
   });
 });

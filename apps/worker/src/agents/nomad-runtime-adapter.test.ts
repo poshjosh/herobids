@@ -36,6 +36,8 @@ const baseAdapter: NomadRuntimeAdapterConfig = {
   datacenters: ['dc1'],
   namespace: 'herobids-agents',
   agentImage: 'ghcr.io/poshjosh/herobids-agent:latest',
+  candidateReadyTimeoutMs: 30_000,
+  candidateReadyPollIntervalMs: 1_000,
   defaultResources: {
     memoryLimitMb: 512,
     cpuShares: 256,

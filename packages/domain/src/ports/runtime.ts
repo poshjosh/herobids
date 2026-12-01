@@ -81,7 +81,10 @@ export interface RuntimeHandle {
   startedAt: string;
   /** Image reference the runtime was launched from. Optional for adapters that cannot report it. */
   imageRef?: string;
-  /** Resolved image digest (`sha256:...`), or null when it cannot be determined. */
+  /**
+   * Image digest (`sha256:...`). Docker reports the local image ID. Nomad reports the digest only when the
+   * image ref carries one (`@sha256:`), and null for a tag pin, where `imageRef` is the version identity.
+   */
   imageDigest?: string | null;
   /** Scheduler-side name for the runtime (Docker container name or Nomad job ID). */
   runtimeRef?: string;

@@ -332,7 +332,7 @@ export class AgentSessionManager {
     // (stopSession awaits this.readyPromise).
     for (const session of sessions) {
       if (!this.runtimeLauncher.hasRuntime(session.id)) {
-        this.runtimeLauncher.registerRecoveredRuntime(session.agentId, session.id);
+        this.runtimeLauncher.registerRecoveredRuntime(session.agentId, session.id, session.runtimeRef);
       }
     }
 
@@ -976,7 +976,7 @@ export class AgentSessionManager {
       // Re-register the runtime handle so that stop() and health-monitor cleanup
       // can find this container on the new worker after a restart. Without this,
       // runtimeLauncher.stop(sessionId) is a no-op and the container escapes control.
-      this.runtimeLauncher.registerRecoveredRuntime(session.agentId, payload.sessionId);
+      this.runtimeLauncher.registerRecoveredRuntime(session.agentId, payload.sessionId, session.runtimeRef);
       // Create and register the AgentTradingActor for direct agent trading
       let activationEstablished = true;
       if (this.config.onSessionActive) {

@@ -483,6 +483,8 @@ const agentRuntimeLauncher = await (async () => {
       },
       terminationPollIntervalMs: appConfig.nomad.terminationPollIntervalMs,
       requestTimeoutMs: appConfig.nomad.requestTimeoutMs,
+      candidateReadyTimeoutMs: appConfig.nomad.candidateReadyTimeoutMs,
+      candidateReadyPollIntervalMs: appConfig.nomad.candidateReadyPollIntervalMs,
       nomadClient,
     });
     return new AgentRuntimeLauncher({

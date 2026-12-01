@@ -10,6 +10,8 @@ const AGENT = 'agent-001';
 const CANONICAL = 'herobids-agent-agent-001';
 const OLD_DIGEST = `sha256:${'a'.repeat(64)}`;
 const NEW_DIGEST = `sha256:${'b'.repeat(64)}`;
+const OLD_TAG_REF = 'ghcr.io/poshjosh/herobids-agent:sha-old1234';
+const NEW_TAG_REF = 'ghcr.io/poshjosh/herobids-agent:sha-new5678';
 const ROLLBACK_WINDOW_MS = 24 * 60 * 60_000;
 const ENTRY = { path: 'notes/plan.md', size: 10, sha256: 'c'.repeat(64) };
 
@@ -18,6 +20,7 @@ type Session = {
   agentId: string;
   status: string;
   runtimeRef: string | null;
+  imageRef: string | null;
   imageDigest: string | null;
 };
 
@@ -48,7 +51,7 @@ function makeRepository() {
     sessions, updates,
     createSession: vi.fn(async (input: { agentId: string; status: string }) => {
       const id = `sess-${++seq}`;
-      sessions.set(id, { id, agentId: input.agentId, status: input.status, runtimeRef: null, imageDigest: null });
+      sessions.set(id, { id, agentId: input.agentId, status: input.status, runtimeRef: null, imageRef: null, imageDigest: null });
       return id;
     }),
     updateSession: vi.fn(async (id: string, patch: Partial<Session>) => {
@@ -58,13 +61,13 @@ function makeRepository() {
     getSession: vi.fn(async (id: string) => sessions.get(id) ?? null),
     getCurrentSession: vi.fn(async (agentId: string) =>
       [...sessions.values()].find((s) => s.agentId === agentId && CURRENT.includes(s.status)) ?? null),
-    promoteStandbySession: vi.fn(async (input: { fromSessionId: string; toSessionId: string; imageDigest: string; runtimeRef: string }) => {
+    promoteStandbySession: vi.fn(async (input: { fromSessionId: string; toSessionId: string; imageRef: string | null; imageDigest: string | null; runtimeRef: string }) => {
       const from = sessions.get(input.fromSessionId);
       if (!from) return { ok: false as const, reason: 'stale_from_session' };
       if (!CURRENT.includes(from.status)) return { ok: false as const, reason: 'stale_from_session' };
       from.status = 'stopped';
       const to = sessions.get(input.toSessionId);
-      if (to) Object.assign(to, { status: 'running', imageDigest: input.imageDigest, runtimeRef: input.runtimeRef });
+      if (to) Object.assign(to, { status: 'running', imageRef: input.imageRef, imageDigest: input.imageDigest, runtimeRef: input.runtimeRef });
       return { ok: true as const };
     }),
     createAgentUpdate: vi.fn(async (input: { id: string; agentId: string; sourceSessionId: string; targetImageRef: string | null; meta?: Record<string, unknown> }) => {
@@ -124,7 +127,10 @@ function makeRuntime(workspaces: Map<string, typeof ENTRY[]>) {
       seq += 1;
       return ok({
         runtimeId: runtimeRef, agentId: AGENT, sessionId: config.sessionId ?? '', startedAt: new Date(),
-        imageDigest: config.image ?? NEW_DIGEST, runtimeRef,
+        // Docker reports an image ID. A Nomad tag or digest ref reports no bare digest here.
+        imageRef: config.image ?? NEW_DIGEST,
+        imageDigest: (config.image ?? NEW_DIGEST).startsWith('sha256:') ? (config.image ?? NEW_DIGEST) : null,
+        runtimeRef,
       });
     }),
     computeWorkspaceManifest: vi.fn(async (ref: string) => ok(workspaces.get(ref) ?? [])),
@@ -170,10 +176,24 @@ function setup(options: { workspaceQuotaBytes?: number; runtimeBackend?: string 
   });
 
   repository.sessions.set('sess-old', {
-    id: 'sess-old', agentId: AGENT, status: 'running', runtimeRef: CANONICAL, imageDigest: OLD_DIGEST,
+    id: 'sess-old', agentId: AGENT, status: 'running', runtimeRef: CANONICAL, imageRef: OLD_TAG_REF, imageDigest: OLD_DIGEST,
   });
   workspaces.set(CANONICAL, [ENTRY]);
   return { orchestrator, repository, runtime, redis, buildCandidateConfig, workspaces };
+}
+
+/** Makes the forward rename fail on every attempt, so the candidate is promoted but the update must reverse. */
+function failForwardRename(ctx: ReturnType<typeof setup>): void {
+  let forwardRenameFailures = 3;
+  ctx.runtime.rename.mockImplementation(async (ref: string, name: string) => {
+    if (name === CANONICAL && forwardRenameFailures > 0) {
+      forwardRenameFailures -= 1;
+      return { ok: false as const, error: { code: 'rename_failed', message: 'rename refused' } };
+    }
+    ctx.workspaces.set(name, ctx.workspaces.get(ref) ?? []);
+    ctx.workspaces.delete(ref);
+    return { ok: true as const, data: name };
+  });
 }
 
 describe('AgentUpdateOrchestrator', () => {
@@ -389,8 +409,9 @@ describe('AgentUpdateOrchestrator', () => {
     );
   });
 
-  it('holds the update for the operator when the reverse handover has no previous digest to roll back to', async () => {
+  it('holds the update for the operator when the reverse handover has no previous image to roll back to', async () => {
     ctx.repository.sessions.get('sess-old')!.imageDigest = null;
+    ctx.repository.sessions.get('sess-old')!.imageRef = null;
     ctx.runtime.rename.mockImplementation(async () => ({ ok: false as const, error: { code: 'docker.rename_failed', message: 'rename refused' } }));
     const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
     if (!created.ok) throw new Error('setup failed');
@@ -403,6 +424,76 @@ describe('AgentUpdateOrchestrator', () => {
       expect.objectContaining({ alert: 'operator_action_required', updateId: created.data.id }),
       expect.any(String),
     );
+  });
+
+  it('reverse-hands over on Docker by the image ref when the previous session recorded no digest', async () => {
+    ctx.repository.sessions.get('sess-old')!.imageDigest = null;
+    failForwardRename(ctx);
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(final?.failureReason).toBe('rolled_back_after_rename');
+    expect(ctx.buildCandidateConfig).toHaveBeenLastCalledWith(final!.rollbackSessionId, expect.any(String), OLD_TAG_REF);
+  });
+
+  describe('on Nomad, where the image ref is the version identity', () => {
+    beforeEach(() => {
+      ctx = setup({ runtimeBackend: 'nomad' });
+    });
+
+    it('promotes a tag-pinned update, recording the ref on the session and no digest', async () => {
+      const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1', targetImageRef: NEW_TAG_REF });
+      if (!created.ok) throw new Error('setup failed');
+
+      const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+      expect(final?.state).toBe('done');
+      const promoted = ctx.repository.sessions.get(final!.promotedSessionId!);
+      expect(promoted).toMatchObject({ status: 'running', imageRef: NEW_TAG_REF, imageDigest: null });
+    });
+
+    it('reverts a tag-pinned source to its recorded ref when the forward update fails after promotion', async () => {
+      const source = ctx.repository.sessions.get('sess-old')!;
+      source.imageDigest = null;
+      failForwardRename(ctx);
+      const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1', targetImageRef: NEW_TAG_REF });
+      if (!created.ok) throw new Error('setup failed');
+
+      const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+      expect(final?.state).toBe('failed');
+      expect(final?.failureReason).toBe('rolled_back_after_rename');
+      expect(ctx.buildCandidateConfig).toHaveBeenLastCalledWith(final!.rollbackSessionId, expect.any(String), OLD_TAG_REF);
+      expect(ctx.repository.sessions.get(final!.rollbackSessionId!)).toMatchObject({ status: 'running', imageRef: OLD_TAG_REF });
+    });
+
+    it('reverts a digest-pinned source to its ref, never to the bare digest', async () => {
+      const digestRef = `ghcr.io/poshjosh/herobids-agent@${OLD_DIGEST}`;
+      const source = ctx.repository.sessions.get('sess-old')!;
+      source.imageRef = digestRef;
+      failForwardRename(ctx);
+      const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1', targetImageRef: NEW_TAG_REF });
+      if (!created.ok) throw new Error('setup failed');
+
+      const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+      expect(final?.failureReason).toBe('rolled_back_after_rename');
+      expect(ctx.buildCandidateConfig).toHaveBeenLastCalledWith(final!.rollbackSessionId, expect.any(String), digestRef);
+    });
+
+    it('holds the update for the operator when the source session recorded no ref', async () => {
+      ctx.repository.sessions.get('sess-old')!.imageRef = null;
+      failForwardRename(ctx);
+      const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1', targetImageRef: NEW_TAG_REF });
+      if (!created.ok) throw new Error('setup failed');
+
+      const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+      expect(final?.state).toBe('update_failed');
+      expect(final?.failureReason).toBe('reverse_unavailable');
+    });
   });
 
   it('records update_failed as crashed_after_promotion and alerts when the run throws after promotion', async () => {

@@ -14,7 +14,7 @@ import type {
   WorkspaceManifestEntry,
   WorkspaceTransferResult,
 } from '@herobids/domain';
-import { ok, err, type Result } from '@herobids/domain';
+import { ok, err, isPinnedImageRef, type Result } from '@herobids/domain';
 import { RUNTIME_ERROR_CODES } from '@herobids/domain';
 import { NomadClient as NomadClientImpl } from './nomad-client.js';
 import {
@@ -88,6 +88,10 @@ export interface NomadRuntimeAdapterConfig {
   execInAllocation?: (options: NomadExecOptions) => Promise<NomadExecSession>;
   /** Nomad API request timeout in ms. */
   requestTimeoutMs?: number;
+  /** How long an update candidate may take to have a running allocation that accepts exec (ms). */
+  candidateReadyTimeoutMs: number;
+  /** Interval between candidate readiness checks (ms). */
+  candidateReadyPollIntervalMs: number;
   /**
    * Shared Nomad HTTP client. When provided, the adapter delegates all Nomad
    * API calls through this client instead of building its own fetch logic.
@@ -153,7 +157,14 @@ function agentJobId(agentId: string): string {
   return `${AGENT_JOB_PREFIX}${agentId}`;
 }
 
-/** Digest only when the ref is pinned by digest. Operator tag pins (`:sha-<commit>`) yield null. */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Digest only when the ref is pinned by digest. Operator tag pins (`:sha-<commit>`) yield null:
+ * on Nomad the image ref is the version identity, and no registry lookup resolves a digest.
+ */
 function digestFromImageRef(imageRef: string): string | null {
   const match = /@(sha256:[0-9a-f]{64})$/.exec(imageRef);
   return match ? match[1]! : null;
@@ -865,8 +876,9 @@ export class NomadRuntimeAdapter implements RuntimePort {
   }
 
   /**
-   * Launch an update candidate as `agent-<agentId>-<updateShortId>`. It runs in standby with
-   * the resolved digest image and is never tracked as the live agent. Attempts stay at 0.
+   * Launch an update candidate as `agent-<agentId>-<updateShortId>`. It runs in standby on the pinned image
+   * (a tag or a digest ref) and is never tracked as the live agent. Attempts stay at 0. Resolves once the
+   * allocation is running and accepts exec, so the workspace transfer can start right away.
    */
   async startCandidate(
     config: RuntimeCandidateLaunchConfig,
@@ -877,52 +889,117 @@ export class NomadRuntimeAdapter implements RuntimePort {
         message: 'Update candidate short id must be 8 hex characters',
       });
     }
-    const digest = digestFromImageRef(config.image);
-    if (!digest) {
+    // On Nomad the image ref is the version identity, so a tag pin is enough. A floating ref is not.
+    if (!isPinnedImageRef(config.image)) {
       return err({
         code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
-        message: 'Update candidate requires a digest-pinned image',
+        message: 'Update candidate requires a tagged or digest-pinned image (not latest)',
       });
     }
 
+    const jobId = candidateJobId(config.agentId, config.updateShortId);
     try {
-      const jobId = candidateJobId(config.agentId, config.updateShortId);
-      const spec = buildNomadJobSpec(config, this.config);
-      spec.Job.ID = jobId;
-      spec.Job.Name = jobId;
-      // buildNomadJobSpec ignores config.mode. Docker signals standby through this env, so set it here.
-      spec.Job.TaskGroups[0]!.Tasks[0]!.Env = {
-        ...config.env,
-        AGENT_RUNTIME_MODE: 'standby',
-      };
-
-      const response = await this.nomadRequest(this._jobPath(jobId), {
-        method: 'PUT',
-        body: JSON.stringify(spec),
-      });
-      if (!response.ok) {
-        const body = await response.text();
-        throw new NomadApiError(
-          `Nomad PUT /v1/job/${jobId} failed (${response.status}): ${body}`,
-          response.status,
-        );
-      }
-
-      logger.info({ jobId, agentId: config.agentId }, 'Update candidate job submitted');
-      return ok({
-        runtimeId: jobId,
-        agentId: config.agentId,
-        sessionId: config.sessionId,
-        startedAt: new Date().toISOString(),
-        imageRef: config.image,
-        imageDigest: digest,
-        runtimeRef: jobId,
-      });
+      await this.submitCandidateJob(jobId, config);
     } catch (error) {
       return err({
         code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
         message: error instanceof Error ? error.message : 'Update candidate launch failed',
       });
+    }
+
+    // The job is only submitted at this point. Callers copy the workspace next, which needs a running allocation.
+    const ready = await this.awaitCandidateReady(jobId);
+    if (!ready.ok) return ready;
+
+    return ok({
+      runtimeId: jobId,
+      agentId: config.agentId,
+      sessionId: config.sessionId,
+      startedAt: new Date().toISOString(),
+      imageRef: config.image,
+      imageDigest: digestFromImageRef(config.image),
+      runtimeRef: jobId,
+    });
+  }
+
+  private async submitCandidateJob(jobId: string, config: RuntimeCandidateLaunchConfig): Promise<void> {
+    const spec = buildNomadJobSpec(config, this.config);
+    spec.Job.ID = jobId;
+    spec.Job.Name = jobId;
+    // buildNomadJobSpec ignores config.mode. Docker signals standby through this env, so set it here.
+    spec.Job.TaskGroups[0]!.Tasks[0]!.Env = {
+      ...config.env,
+      AGENT_RUNTIME_MODE: 'standby',
+    };
+
+    const response = await this.nomadRequest(this._jobPath(jobId), {
+      method: 'PUT',
+      body: JSON.stringify(spec),
+    });
+    if (!response.ok) {
+      const body = await response.text();
+      throw new NomadApiError(
+        `Nomad PUT /v1/job/${jobId} failed (${response.status}): ${body}`,
+        response.status,
+      );
+    }
+    logger.info({ jobId, agentId: config.agentId }, 'Update candidate job submitted');
+  }
+
+  /**
+   * Waits until the candidate has one running allocation that accepts exec, within the operator-configured
+   * timeout. A timeout purges the submitted job and returns LAUNCH_FAILED, so the caller has nothing to clean up.
+   */
+  private async awaitCandidateReady(jobId: string): Promise<Result<void, RuntimeError>> {
+    const { candidateReadyTimeoutMs: timeoutMs, candidateReadyPollIntervalMs: intervalMs } = this.config;
+    const deadline = Date.now() + timeoutMs;
+    let lastReason: string;
+    for (;;) {
+      const notReady = await this.candidateNotReadyReason(jobId);
+      if (notReady === null) return ok(undefined);
+      lastReason = notReady;
+      if (Date.now() + intervalMs > deadline) break;
+      await sleep(intervalMs);
+    }
+
+    logger.error({ jobId, timeoutMs, reason: lastReason }, 'Update candidate was not ready in time');
+    const discarded = await this.discardCandidate(jobId);
+    if (!discarded.ok) {
+      logger.error({ jobId, code: discarded.error.code }, 'Failed to purge update candidate after readiness timeout');
+    }
+    return err({
+      code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
+      message: `Update candidate ${jobId} was not ready within ${timeoutMs}ms: ${lastReason}`,
+      context: { jobId, timeoutMs },
+    });
+  }
+
+  /**
+   * Null when the candidate is running and accepts exec. Otherwise the reason, so a timeout can report it.
+   * A running allocation may refuse exec for a moment, so the exec check shares the readiness deadline.
+   */
+  private async candidateNotReadyReason(jobId: string): Promise<string | null> {
+    try {
+      const alloc = await this.findRunningAllocation(jobId);
+      await this.probeExec(alloc.ID);
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /** Runs a no-op through the same exec transport the workspace transfer uses. */
+  private async probeExec(allocId: string): Promise<void> {
+    const session = await this.execInAllocation({
+      ...this.execBase(allocId),
+      command: ['sh', '-c', 'exit 0'],
+      timeoutMs: this.requestTimeoutMs,
+    });
+    try {
+      const exitCode = await session.exitCode;
+      if (exitCode !== 0) throw new Error(`exec probe exited with ${exitCode}`);
+    } finally {
+      session.close();
     }
   }
 

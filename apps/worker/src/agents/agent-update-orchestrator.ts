@@ -319,21 +319,21 @@ export class AgentUpdateOrchestrator {
 
     const candidate = await repository.getSession(candidateSessionId);
     const previous = await repository.getSession(sourceSessionId);
-    if (!candidate?.runtimeRef || !previous?.imageDigest) {
+    const previousImage = previous ? this.reverseImage(previous) : null;
+    if (!candidate?.runtimeRef || !previousImage) {
       logger.error(
         { alert: 'operator_action_required', updateId: id, stage: failure.stage },
-        'reverse handover unavailable: missing candidate ref or previous digest',
+        'reverse handover unavailable: missing candidate ref or previous image',
       );
       return this.recordTerminal(id, await repository.getAgentUpdate(id), 'update_failed', 'reverse_unavailable');
     }
-    const previousDigest = previous.imageDigest;
 
     const reverse = await handoverAgentRuntime({
       runtime: this.deps.runtime,
       repository,
       redis: this.deps.redis,
       buildCandidateConfig: (reverseSessionId, shortId) =>
-        this.deps.buildCandidateConfig(reverseSessionId, shortId, previousDigest),
+        this.deps.buildCandidateConfig(reverseSessionId, shortId, previousImage),
     }, {
       agentId: row.agentId,
       sourceSessionId: candidateSessionId,
@@ -348,9 +348,9 @@ export class AgentUpdateOrchestrator {
         rollbackSessionId: reverse.data.candidateSessionId,
         rollbackUntil: new Date(reverseNow.getTime() + this.deps.rollbackWindowMs),
         failureReason: `rolled_back_after_${failure.stage}`,
-        meta: { reverseHandoverDigest: previousDigest },
+        meta: { reverseHandoverImage: previousImage },
       });
-      logger.warn({ updateId: id, agentId: row.agentId, rollbackSessionId: reverse.data.candidateSessionId }, 'agent update rolled back to previous digest');
+      logger.warn({ updateId: id, agentId: row.agentId, rollbackSessionId: reverse.data.candidateSessionId }, 'agent update rolled back to previous image');
       return repository.getAgentUpdate(id);
     }
 
@@ -372,6 +372,16 @@ export class AgentUpdateOrchestrator {
         forwardStage: failure.stage,
       },
     });
+  }
+
+  /**
+   * The image a reverse handover launches. Docker uses the recorded image ID, because the tag may now point at
+   * the new image. A Nomad session records a bare digest only when its ref carried one, and a bare digest is not
+   * a pullable ref, so Nomad always reverts to the recorded ref (the version identity there).
+   */
+  private reverseImage(previous: { imageRef: string | null; imageDigest: string | null }): string | null {
+    if (this.deps.runtimeBackend === 'nomad') return previous.imageRef;
+    return previous.imageDigest ?? previous.imageRef;
   }
 
   /**

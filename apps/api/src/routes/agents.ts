@@ -653,6 +653,29 @@ export function compareImageDigests(current: ImageDigestSide, latest: ImageDiges
   return current.digest !== latest.digest;
 }
 
+export interface ImageIdentity { ref: string | null; digest: string | null }
+
+/**
+ * Whether the latest image differs from the running one. Nomad identity is the operator-pinned image ref (a tag pin
+ * has no digest, and no registry lookup resolves one), so Nomad compares refs only. Docker identity is the local
+ * image ID, compared when both sides carry a digest, else by ref. Null when either side is unknown.
+ */
+export function isUpdateAvailable(input: {
+  backend: ImageDigestBackend | null;
+  current: ImageIdentity;
+  latest: ImageIdentity;
+}): boolean | null {
+  const { backend, current, latest } = input;
+  if (backend !== 'nomad') {
+    const byDigest = compareImageDigests(
+      { digest: current.digest, backend },
+      { digest: latest.digest, backend },
+    );
+    if (byDigest !== null) return byDigest;
+  }
+  return current.ref && latest.ref ? current.ref !== latest.ref : null;
+}
+
 function sendAgentUpdateError(reply: FastifyReply, error: AgentLifecycleError) {
   switch (error.code) {
     case 'agent.not_found':
@@ -3214,14 +3237,11 @@ export async function agentRoutes(
     const backend = agentUpdateTarget.runtimeBackend === 'docker' || agentUpdateTarget.runtimeBackend === 'nomad'
       ? agentUpdateTarget.runtimeBackend
       : null;
-    // Both sides come from this API's own backend, so the comparison never crosses backends.
-    const digestComparison = compareImageDigests(
-      { digest: currentImageDigest, backend },
-      { digest: latestImageDigest, backend },
-    );
-    const updateAvailable = digestComparison ?? (
-      currentImageRef && latestImageRef ? currentImageRef !== latestImageRef : null
-    );
+    const updateAvailable = isUpdateAvailable({
+      backend,
+      current: { ref: currentImageRef, digest: currentImageDigest },
+      latest: { ref: latestImageRef, digest: latestImageDigest },
+    });
     // Only a running agent (a current session) can be updated. The reason matches the POST refusal code.
     const updateAllowed = Boolean(session);
     return reply.send({

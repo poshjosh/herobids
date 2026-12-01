@@ -55,7 +55,10 @@ export interface HandoverInput {
 export interface HandoverResult {
   candidateSessionId: string;
   runtimeRef: string;
-  imageDigest: string;
+  /** Image the candidate runs. Null only when the runtime cannot report it. */
+  imageRef: string | null;
+  /** Docker image ID, or the digest a Nomad ref carries. Null for a Nomad tag pin, where `imageRef` is the identity. */
+  imageDigest: string | null;
   /** False when the source could not be retired after promotion; a reconcile sweep must finish it. */
   sourceRetired: boolean;
   /** True when the source is still running after the stop retries. */
@@ -204,7 +207,8 @@ export async function handoverAgentRuntime(
   if (!started.ok) return abortBeforePromotion('start_candidate', started.error.message, started.error.code);
   candidateRef = started.data.runtimeRef;
   if (!candidateRef) return abortBeforePromotion('start_candidate', 'candidate has no runtime ref');
-  let imageDigest = started.data.imageDigest;
+  let imageRef = started.data.imageRef ?? null;
+  let imageDigest = started.data.imageDigest ?? null;
 
   // Copy once while the source keeps running. A copy or candidate-check error gets one retry with a clean
   // candidate. Busy is never retried: the source wrote during the copy, so the copy may be incomplete.
@@ -219,7 +223,8 @@ export async function handoverAgentRuntime(
       if (!restarted.ok) return abortBeforePromotion('transfer', restarted.error.message, restarted.error.code);
       candidateRef = restarted.data.runtimeRef;
       if (!candidateRef) return abortBeforePromotion('transfer', 'candidate has no runtime ref');
-      imageDigest = restarted.data.imageDigest;
+      imageRef = restarted.data.imageRef ?? null;
+      imageDigest = restarted.data.imageDigest ?? null;
     }
 
     // M1: the source manifest before the copy.
@@ -261,7 +266,8 @@ export async function handoverAgentRuntime(
   if (!copied) return abortBeforePromotion('transfer', lastTransferError, UPDATE_TRANSFER_FAILED_CODE);
   if (!(await gate('verify'))) return abortBeforePromotion('verify', 'update stage refused');
 
-  if (!imageDigest) return abortBeforePromotion('promote', 'candidate has no image digest');
+  // Docker reports the image ID. A Nomad tag pin has no digest, so the ref is the version identity there.
+  if (!imageDigest && !imageRef) return abortBeforePromotion('promote', 'candidate has no image identity');
 
   const stagedSessionId: string = candidateSessionId;
   const stagedRef: string = candidateRef;
@@ -273,6 +279,7 @@ export async function handoverAgentRuntime(
       agentId,
       fromSessionId: sourceSessionId,
       toSessionId: stagedSessionId,
+      imageRef,
       imageDigest,
       // The container keeps its candidate name until the rename below, so the row never points at a missing name.
       runtimeRef: stagedRef,
@@ -364,5 +371,5 @@ export async function handoverAgentRuntime(
   if (gateError !== null) return failAfterPromotion('open_gate', gateError);
 
   logger.info({ agentId, sourceSessionId, candidateSessionId: stagedSessionId, sourceRetired, sourceStillRunning }, 'handover complete');
-  return ok({ candidateSessionId: stagedSessionId, runtimeRef, imageDigest, sourceRetired, sourceStillRunning });
+  return ok({ candidateSessionId: stagedSessionId, runtimeRef, imageRef, imageDigest, sourceRetired, sourceStillRunning });
 }

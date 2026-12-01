@@ -20,6 +20,7 @@ const CANDIDATE_SESSION = 'sess-new';
 const CANDIDATE_REF = 'herobids-agent-agent-001-upd1234';
 const CANONICAL = 'herobids-agent-agent-001';
 const DIGEST = `sha256:${'e'.repeat(64)}`;
+const IMAGE_REF = 'ghcr.io/poshjosh/herobids-agent:sha-0123abc';
 const MANIFEST = [{ path: 'notes/plan.md', size: 3, sha256: 'a'.repeat(64) }];
 const CHANGED_MANIFEST = [{ path: 'notes/plan.md', size: 3, sha256: 'b'.repeat(64) }];
 
@@ -31,7 +32,7 @@ function makeDeps(log: string[]) {
       log.push('start');
       return {
         ok: true as const,
-        data: { runtimeId: CANDIDATE_REF, agentId: INPUT.agentId, sessionId: CANDIDATE_SESSION, startedAt: new Date(), imageDigest: DIGEST, runtimeRef: CANDIDATE_REF },
+        data: { runtimeId: CANDIDATE_REF, agentId: INPUT.agentId, sessionId: CANDIDATE_SESSION, startedAt: new Date(), imageRef: IMAGE_REF, imageDigest: DIGEST, runtimeRef: CANDIDATE_REF },
       };
     }),
     computeWorkspaceManifest: vi.fn(async (ref: string) => {
@@ -91,7 +92,7 @@ function makeDeps(log: string[]) {
 
 const SUCCESS = {
   ok: true,
-  data: { candidateSessionId: CANDIDATE_SESSION, runtimeRef: CANONICAL, imageDigest: DIGEST, sourceRetired: true, sourceStillRunning: false },
+  data: { candidateSessionId: CANDIDATE_SESSION, runtimeRef: CANONICAL, imageRef: IMAGE_REF, imageDigest: DIGEST, sourceRetired: true, sourceStillRunning: false },
 };
 
 describe('handoverAgentRuntime', () => {
@@ -125,6 +126,7 @@ describe('handoverAgentRuntime', () => {
       agentId: INPUT.agentId,
       fromSessionId: INPUT.sourceSessionId,
       toSessionId: CANDIDATE_SESSION,
+      imageRef: IMAGE_REF,
       imageDigest: DIGEST,
       runtimeRef: CANDIDATE_REF,
     });
@@ -294,11 +296,50 @@ describe('handoverAgentRuntime', () => {
 
     expect(result).toEqual({
       ok: true,
-      data: { candidateSessionId: CANDIDATE_SESSION, runtimeRef: CANDIDATE_REF, imageDigest: DIGEST, sourceRetired: true, sourceStillRunning: false },
+      data: { candidateSessionId: CANDIDATE_SESSION, runtimeRef: CANDIDATE_REF, imageRef: IMAGE_REF, imageDigest: DIGEST, sourceRetired: true, sourceStillRunning: false },
     });
     expect(runtime.rename).toHaveBeenCalledTimes(1);
     expect(repository.updateSession).toHaveBeenCalledWith(CANDIDATE_SESSION, { runtimeRef: CANDIDATE_REF });
     expect(redis.set).toHaveBeenCalledWith(restoreGateKey(CANDIDATE_SESSION), '1');
+  });
+
+  it('promotes a Nomad tag-pinned candidate by its image ref when the runtime reports no digest', async () => {
+    const { deps, runtime, repository } = makeDeps(log);
+    runtime.startCandidate.mockResolvedValueOnce({
+      ok: true as const,
+      data: { runtimeId: CANDIDATE_REF, agentId: INPUT.agentId, sessionId: CANDIDATE_SESSION, startedAt: new Date(), imageRef: IMAGE_REF, imageDigest: null, runtimeRef: CANDIDATE_REF },
+    });
+    const result = await handoverAgentRuntime(deps, INPUT);
+    expect(result).toMatchObject({ ok: true, data: { imageRef: IMAGE_REF, imageDigest: null } });
+    expect(repository.promoteStandbySession).toHaveBeenCalledWith(
+      expect.objectContaining({ imageRef: IMAGE_REF, imageDigest: null }),
+    );
+  });
+
+  it('promotes a Nomad digest-pinned candidate with both the ref and the digest', async () => {
+    const { deps, runtime, repository } = makeDeps(log);
+    const digestRef = `ghcr.io/poshjosh/herobids-agent@${DIGEST}`;
+    runtime.startCandidate.mockResolvedValueOnce({
+      ok: true as const,
+      data: { runtimeId: CANDIDATE_REF, agentId: INPUT.agentId, sessionId: CANDIDATE_SESSION, startedAt: new Date(), imageRef: digestRef, imageDigest: DIGEST, runtimeRef: CANDIDATE_REF },
+    });
+    const result = await handoverAgentRuntime(deps, INPUT);
+    expect(result.ok).toBe(true);
+    expect(repository.promoteStandbySession).toHaveBeenCalledWith(
+      expect.objectContaining({ imageRef: digestRef, imageDigest: DIGEST }),
+    );
+  });
+
+  it('aborts before promotion when the candidate reports neither an image ref nor a digest', async () => {
+    const { deps, runtime, repository } = makeDeps(log);
+    runtime.startCandidate.mockResolvedValueOnce({
+      ok: true as const,
+      data: { runtimeId: CANDIDATE_REF, agentId: INPUT.agentId, sessionId: CANDIDATE_SESSION, startedAt: new Date(), runtimeRef: CANDIDATE_REF },
+    });
+    const result = await handoverAgentRuntime(deps, INPUT);
+    expect(result).toMatchObject({ ok: false, error: { stage: 'promote', promoted: false, message: 'candidate has no image identity' } });
+    expect(repository.promoteStandbySession).not.toHaveBeenCalled();
+    expect(runtime.discardCandidate).toHaveBeenCalledWith(CANDIDATE_REF);
   });
 
   it('retries a rename that fails once and writes the returned ref after it succeeds', async () => {
@@ -334,7 +375,7 @@ describe('handoverAgentRuntime', () => {
 
     expect(result).toEqual({
       ok: true,
-      data: { candidateSessionId: CANDIDATE_SESSION, runtimeRef: CANDIDATE_REF, imageDigest: DIGEST, sourceRetired: false, sourceStillRunning: false },
+      data: { candidateSessionId: CANDIDATE_SESSION, runtimeRef: CANDIDATE_REF, imageRef: IMAGE_REF, imageDigest: DIGEST, sourceRetired: false, sourceStillRunning: false },
     });
     expect(runtime.retire).toHaveBeenCalledTimes(3);
     expect(runtime.stop).toHaveBeenCalledWith(INPUT.sourceRuntimeRef);

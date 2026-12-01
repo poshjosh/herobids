@@ -605,6 +605,8 @@ describe('AgentSessionManager', () => {
       agentId: 'agent-1',
       botId: 'inst-1',
       status: 'running',
+      // A promoted Nomad candidate: its live job is not agent-<agentId>.
+      runtimeRef: 'agent-agent-1-abcdef12',
     });
     (runtimeLauncher.hasRuntime as ReturnType<typeof vi.fn>).mockReturnValue(false);
 
@@ -628,7 +630,7 @@ describe('AgentSessionManager', () => {
 
     expect(agentRepo.markSessionRunning).toHaveBeenCalledWith('sess-1', expect.any(Date));
     expect(agentRepo.activateAgentUnlessPaused).toHaveBeenCalledWith('agent-1');
-    expect(runtimeLauncher.registerRecoveredRuntime).toHaveBeenCalledWith('agent-1', 'sess-1');
+    expect(runtimeLauncher.registerRecoveredRuntime).toHaveBeenCalledWith('agent-1', 'sess-1', 'agent-agent-1-abcdef12');
     expect(reconnectHandler.handleReconnect).toHaveBeenCalledWith('agent-1', 'sess-1');
   });
 
@@ -2332,6 +2334,29 @@ describe('AgentSessionManager', () => {
     });
   });
 
+  describe('registerSurvivedSessions runtime refs', () => {
+    it('re-registers each survived session with its stored runtime ref, so a promoted Nomad job can be stopped', async () => {
+      const { agentRepo, runtimeLauncher, reconnectHandler } = buildManager();
+      (agentRepo.getSessionsByStatuses as ReturnType<typeof vi.fn>).mockResolvedValue([
+        { id: 'sess-promoted', agentId: 'agent-1', status: 'running', runtimeRef: 'agent-agent-1-abcdef12' },
+        { id: 'sess-legacy', agentId: 'agent-2', status: 'running', runtimeRef: null },
+      ]);
+      (runtimeLauncher.hasRuntime as ReturnType<typeof vi.fn>).mockReturnValue(false);
+      const manager = new AgentSessionManager(
+        agentRepo as any,
+        {} as any,
+        runtimeLauncher as any,
+        { budgets: TEST_RUNTIME_BUDGETS },
+        reconnectHandler as any,
+      );
+
+      await (manager as unknown as { registerSurvivedSessions: () => Promise<void> }).registerSurvivedSessions();
+
+      expect(runtimeLauncher.registerRecoveredRuntime).toHaveBeenCalledWith('agent-1', 'sess-promoted', 'agent-agent-1-abcdef12');
+      expect(runtimeLauncher.registerRecoveredRuntime).toHaveBeenCalledWith('agent-2', 'sess-legacy', null);
+    });
+  });
+
   // C3.3 — registerSurvivedSessions rebuilds from DB, no double increment on recovery heartbeat
   describe('Redis projection — survived session recovery (C3.3)', () => {
     it('rebuilds Redis projection from DB state without double increment on recovery heartbeat', async () => {
@@ -2856,7 +2881,7 @@ describe('AgentSessionManager', () => {
 
       await manager.handleHeartbeat(HEARTBEAT_ENVELOPE, { sessionId: 'sess-paused', status: 'ready' });
 
-      expect(runtimeLauncher.registerRecoveredRuntime).toHaveBeenCalledWith('agent-1', 'sess-paused');
+      expect(runtimeLauncher.registerRecoveredRuntime).toHaveBeenCalledWith('agent-1', 'sess-paused', undefined);
       expect(onSessionActive).toHaveBeenCalledWith('agent-1', 'sess-paused');
       expect(redis._sset.get('agent:sessions:active')?.has('agent-1')).toBe(true);
       expect(reconnectHandler.handleReconnect).toHaveBeenCalledWith('agent-1', 'sess-paused');

@@ -272,10 +272,11 @@ describe.skipIf(!BASE_URL)('AgentRepository startup facts (integration)', () => 
 
   describe('promoteStandbySession', () => {
     async function readRow(id: string) {
-      const [row] = await scratch.sql`SELECT status, image_digest, runtime_ref, stopped_at
+      const [row] = await scratch.sql`SELECT status, image_ref, image_digest, runtime_ref, stopped_at
         FROM agent_runtime_sessions WHERE id = ${id}`;
       return {
         status: row.status as string,
+        imageRef: row.image_ref as string | null,
         imageDigest: row.image_digest as string | null,
         runtimeRef: row.runtime_ref as string | null,
         stoppedAt: row.stopped_at as Date | null,
@@ -294,6 +295,7 @@ describe.skipIf(!BASE_URL)('AgentRepository startup facts (integration)', () => 
         agentId: 'agent-1',
         fromSessionId: sessionId,
         toSessionId: candidateId,
+        imageRef: 'ghcr.io/poshjosh/herobids-agent:sha-new',
         imageDigest: 'sha256:new',
         runtimeRef: 'herobids-agent-agent-1-abc123',
       })).toEqual({ ok: true });
@@ -305,7 +307,23 @@ describe.skipIf(!BASE_URL)('AgentRepository startup facts (integration)', () => 
       const candidate = await readRow(candidateId);
       expect(candidate.status).toBe('starting');
       expect(candidate.imageDigest).toBe('sha256:new');
+      expect(candidate.imageRef).toBe('ghcr.io/poshjosh/herobids-agent:sha-new');
       expect(candidate.runtimeRef).toBe('herobids-agent-agent-1-abc123');
+    });
+    it('records a Nomad tag pin by its ref with no digest', async () => {
+      await setRowStatus(sessionId, 'running');
+      const candidateId = await repo.createSession({ agentId: 'agent-1', status: 'standby' });
+      await repo.promoteStandbySession({
+        agentId: 'agent-1',
+        fromSessionId: sessionId,
+        toSessionId: candidateId,
+        imageRef: 'ghcr.io/poshjosh/herobids-agent:sha-0123abc',
+        imageDigest: null,
+        runtimeRef: 'agent-agent-1-abcdef12',
+      });
+      const candidate = await readRow(candidateId);
+      expect(candidate.imageRef).toBe('ghcr.io/poshjosh/herobids-agent:sha-0123abc');
+      expect(candidate.imageDigest).toBeNull();
     });
 
     it('keeps standby out of getCurrentSession until promotion, then returns it', async () => {
@@ -318,6 +336,7 @@ describe.skipIf(!BASE_URL)('AgentRepository startup facts (integration)', () => 
         agentId: 'agent-1',
         fromSessionId: sessionId,
         toSessionId: candidateId,
+        imageRef: 'ghcr.io/poshjosh/herobids-agent:sha-new',
         imageDigest: 'sha256:new',
         runtimeRef: 'ref-new',
       });
@@ -335,6 +354,7 @@ describe.skipIf(!BASE_URL)('AgentRepository startup facts (integration)', () => 
         agentId: 'agent-1',
         fromSessionId: sessionId,
         toSessionId: candidateId,
+        imageRef: 'ghcr.io/poshjosh/herobids-agent:sha-new',
         imageDigest: 'sha256:new',
         runtimeRef: 'ref-new',
       })).toEqual({ ok: false, reason: 'stale_from_session' });
@@ -355,6 +375,7 @@ describe.skipIf(!BASE_URL)('AgentRepository startup facts (integration)', () => 
         agentId: 'agent-1',
         fromSessionId: sessionId,
         toSessionId: notStandbyId,
+        imageRef: 'ghcr.io/poshjosh/herobids-agent:sha-new',
         imageDigest: 'sha256:new',
         runtimeRef: 'ref-new',
       })).toEqual({ ok: false, reason: 'candidate_not_standby' });

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { eq, and, inArray, notInArray } from 'drizzle-orm';
 import type { Database, DatabaseTransaction, AgentUpdateRow } from '@herobids/db';
 import { agents, agentRuntimeSessions, agentUpdates, users, AgentRepository, AGENT_UPDATE_TERMINAL_STATES } from '@herobids/db';
-import { normalizePersistedAiModelConfig, resolveEffectiveLlmSelection, type ModelDefaults } from '@herobids/domain';
+import { isPinnedImageRef, normalizePersistedAiModelConfig, resolveEffectiveLlmSelection, type ModelDefaults } from '@herobids/domain';
 import { ok, err, type Result } from '@herobids/domain';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
 import { ensurePublishedBlueprintForAgent } from './agent-blueprint-sync-service.js';
@@ -438,13 +438,7 @@ export interface AgentUpdateTarget {
  * a registry port (`host:5000/image`) also contains a colon.
  */
 export function validateAgentUpdatePin(ref: string | null | undefined): string | null {
-  if (!ref) return null;
-  if (ref.includes('@')) return ref;
-  const lastSegment = ref.slice(ref.lastIndexOf('/') + 1);
-  const colon = lastSegment.indexOf(':');
-  if (colon === -1) return null;
-  const tag = lastSegment.slice(colon + 1);
-  return tag === '' || tag === 'latest' ? null : ref;
+  return ref && isPinnedImageRef(ref) ? ref : null;
 }
 
 /**

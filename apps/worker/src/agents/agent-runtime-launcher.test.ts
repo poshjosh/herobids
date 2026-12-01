@@ -258,6 +258,30 @@ describe('AgentRuntimeLauncher — stop passes sessionId only under the P6 gate'
     expect(stopSpy).toHaveBeenCalledWith('agent-1');
   });
 
+  it('recovered handle with a stored runtime ref: stop() and kill() target that ref, not the agentId', async () => {
+    const port = new StubRuntimeAdapter();
+    const stopSpy = vi.spyOn(port, 'stop');
+    const killSpy = vi.spyOn(port, 'kill');
+    const launcher = new AgentRuntimeLauncher({ port });
+    launcher.registerRecoveredRuntime('agent-1', 'sess-stop', 'agent-agent-1-abcdef12');
+    launcher.registerRecoveredRuntime('agent-1', 'sess-kill', 'agent-agent-1-abcdef12');
+    await launcher.stop('sess-stop');
+    await launcher.kill('sess-kill');
+    expect(stopSpy).toHaveBeenCalledWith('agent-agent-1-abcdef12');
+    expect(killSpy).toHaveBeenCalledWith('agent-agent-1-abcdef12');
+  });
+  it('missing handle: kill-by-session-lookup targets the stored runtime ref, falling back to the agentId', async () => {
+    const port = new StubRuntimeAdapter();
+    const killSpy = vi.spyOn(port, 'kill');
+    const getSession = vi.fn()
+      .mockResolvedValueOnce({ agentId: 'agent-1', runtimeRef: 'agent-agent-1-abcdef12' })
+      .mockResolvedValueOnce({ agentId: 'agent-1', runtimeRef: null });
+    const launcher = new AgentRuntimeLauncher({ port, agentRepo: { getSession } as any });
+    await launcher.kill('sess-promoted');
+    await launcher.kill('sess-legacy');
+    expect(killSpy).toHaveBeenNthCalledWith(1, 'agent-agent-1-abcdef12');
+    expect(killSpy).toHaveBeenNthCalledWith(2, 'agent-1');
+  });
   it('gate off, missing handle: stop-by-session-lookup passes only the agentId', async () => {
     const port = new StubRuntimeAdapter();
     const stopSpy = vi.spyOn(port, 'stop');

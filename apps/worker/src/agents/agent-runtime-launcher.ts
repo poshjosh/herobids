@@ -807,7 +807,7 @@ export class AgentRuntimeLauncher {
     const handle = this.runtimes.get(sessionId);
     if (!handle) {
       if (this.agentRepo) {
-        let session: { agentId: string } | null;
+        let session: { agentId: string; runtimeRef: string | null } | null;
         try {
           session = await this.agentRepo.getSession(sessionId);
         } catch (err) {
@@ -815,11 +815,13 @@ export class AgentRuntimeLauncher {
           return;
         }
         if (session) {
-          const result = await this.port.kill(session.agentId);
+          // The stored ref is the live runtime. After a Nomad promotion the agentId-keyed job is the retired one.
+          const runtimeId = session.runtimeRef ?? session.agentId;
+          const result = await this.port.kill(runtimeId);
           if (!result.ok) {
             logger.warn({ error: result.error, sessionId }, 'Failed to kill agent runtime with missing handle');
           } else {
-            logger.warn({ sessionId, agentId: session.agentId }, 'Agent runtime killed (handle was missing, killed by agentId)');
+            logger.warn({ sessionId, agentId: session.agentId, runtimeId }, 'Agent runtime killed (handle was missing, killed by stored runtime ref)');
           }
         }
       }
@@ -859,15 +861,20 @@ export class AgentRuntimeLauncher {
    * session with no in-memory handle, `AgentSessionManager` calls this method
    * to re-establish tracking so that subsequent `stop()` and health-monitor
    * cleanup calls can reach the live runtime.
+   *
+   * `runtimeRef` is the session's stored scheduler ref. A promoted Nomad candidate lives under
+   * `agent-<agentId>-<hex>`, not `agent-<agentId>`, so stop and kill must target the stored ref.
+   * Sessions recorded before refs existed have none, and the agentId is the fallback.
    */
-  registerRecoveredRuntime(agentId: string, sessionId: string): void {
+  registerRecoveredRuntime(agentId: string, sessionId: string, runtimeRef?: string | null): void {
     if (this.runtimes.has(sessionId)) return;
     const handle: LauncherRuntimeHandle = {
-      // The adapter derives the Nomad job ID from this value, so it must be the agentId, not a session-scoped placeholder.
-      containerId: agentId,
+      // The adapter derives the Nomad job ID from this value, so it must be a job-resolvable ref, not a session-scoped placeholder.
+      containerId: runtimeRef ?? agentId,
       agentId,
       sessionId,
       startedAt: new Date().toISOString(),
+      ...(runtimeRef ? { runtimeRef } : {}),
     };
     this.runtimes.set(sessionId, handle);
     logger.info({ sessionId, agentId }, 'Registered recovered runtime handle (runtime survived worker restart)');
