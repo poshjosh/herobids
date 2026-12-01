@@ -174,14 +174,12 @@ function setup(options: { workspaceQuotaBytes?: number; runtimeBackend?: string 
   const workspaces = new Map<string, typeof ENTRY[]>();
   const repository = makeRepository();
   const runtime = makeRuntime(workspaces);
-  const redis = { set: vi.fn(async () => 'OK') };
   const buildCandidateConfig = vi.fn((sessionId: string, shortId: string, image?: string) => ({
     agentId: AGENT, sessionId, updateShortId: shortId, image: image ?? NEW_DIGEST,
   }) as never);
   const orchestrator = new AgentUpdateOrchestrator({
     runtime: runtime as never,
     repository: repository as never,
-    redis: redis as never,
     buildCandidateConfig,
     workspaceQuotaBytes: options.workspaceQuotaBytes !== undefined ? () => options.workspaceQuotaBytes! : undefined,
     runtimeBackend: options.runtimeBackend ?? 'docker',
@@ -191,7 +189,7 @@ function setup(options: { workspaceQuotaBytes?: number; runtimeBackend?: string 
     id: 'sess-old', agentId: AGENT, status: 'running', runtimeRef: CANONICAL, imageRef: OLD_TAG_REF, imageDigest: OLD_DIGEST,
   });
   workspaces.set(CANONICAL, [ENTRY]);
-  return { orchestrator, repository, runtime, redis, buildCandidateConfig, workspaces };
+  return { orchestrator, repository, runtime, buildCandidateConfig, workspaces };
 }
 
 /** Makes the forward rename fail on every attempt, so the candidate is promoted but the update must reverse. */
@@ -709,7 +707,6 @@ describe('AgentUpdateOrchestrator', () => {
     for (const call of Object.values(ctx.runtime)) {
       if (vi.isMockFunction(call)) expect(call).not.toHaveBeenCalled();
     }
-    expect(ctx.redis.set).not.toHaveBeenCalled();
   });
 });
 
@@ -848,6 +845,52 @@ describe('AgentUpdateOrchestrator pause during an update', () => {
     expectResumed();
   });
 
+  describe('when the candidate could not be removed before promotion', () => {
+    const discardFails = (async () => ({ ok: false as const, error: { code: 'docker.discard_failed', message: 'daemon down' } })) as never;
+    const makeBusy = () => ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
+      ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);
+      ctx.workspaces.set(src, [...(ctx.workspaces.get(src) ?? []), { ...ENTRY, path: 'notes/written-mid-copy.md' }]);
+      return { ok: true as const, data: { bytes: 10 } };
+    });
+
+    it('keeps the agent paused, holds the update as update_failed and alerts the operator', async () => {
+      makeBusy();
+      ctx.runtime.discardCandidate.mockImplementation(discardFails);
+      const updateId = await request();
+      const final = await ctx.orchestrator.executeUpdate(updateId);
+      expect(final?.state).toBe('update_failed');
+      expect(final?.failureReason).toBe('candidate_may_remain');
+      expect(final?.meta).toMatchObject({ errorCode: 'agent.update_handover_failed', errorStage: 'verify' });
+      expectStillPausedByUpdate();
+      expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+      expectOperatorAlert(updateId, 'candidate_may_remain');
+      // The source was never touched and nothing was promoted.
+      expect(ctx.runtime.retire).not.toHaveBeenCalled();
+      expect(ctx.repository.promoteStandbySession).not.toHaveBeenCalled();
+    });
+
+    it('keeps the agent paused when a start error names a candidate job that cannot be discarded', async () => {
+      ctx.runtime.startCandidate.mockResolvedValueOnce({
+        ok: false as const,
+        error: { code: 'runtime.launch_failed', message: 'not ready', context: { runtimeRef: 'agent-agent-001-abcd1234' } },
+      } as never);
+      ctx.runtime.discardCandidate.mockImplementation(discardFails);
+      const updateId = await request();
+      const final = await ctx.orchestrator.executeUpdate(updateId);
+      expect(final?.state).toBe('update_failed');
+      expect(final?.failureReason).toBe('candidate_may_remain');
+      expectStillPausedByUpdate();
+      expectOperatorAlert(updateId, 'candidate_may_remain');
+    });
+
+    it('still resumes the agent when the discard succeeds', async () => {
+      makeBusy();
+      const final = await ctx.orchestrator.executeUpdate(await request());
+      expect(final?.state).toBe('failed');
+      expect(final?.failureReason).toBe('agent.update_agent_busy');
+      expectResumed();
+    });
+  });
   it('resumes the agent when a failed handover is rolled back to the previous image', async () => {
     failForwardRename(ctx);
 

@@ -18,7 +18,6 @@ import { UPDATE_AGENT_BUSY_CODE, UPDATE_TRANSFER_FAILED_CODE, handoverAgentRunti
 import { sweepNomadCandidateJobs } from './nomad-candidate-sweep.js';
 import { UPDATE_STALE_AFTER_MS } from './agent-container-sweep.js';
 import { manifestsEqual } from './workspace-manifest.js';
-import { restoreGateKey } from '../redis-keys.js';
 
 /**
  * Opt-in: runs the real NomadRuntimeAdapter update path against a DISPOSABLE local Nomad (docker driver).
@@ -237,7 +236,7 @@ function expectFidelityListing(listing: string[]): void {
   expect(joined).toMatch(/^l\S+ \S+\s+0 workspace\/dangling-link -> does-not-exist$/m);
 }
 
-// ── Handover harness: real adapter and real handoverAgentRuntime, fake repository and redis ──────────────────
+// ── Handover harness: real adapter and real handoverAgentRuntime, fake repository ──────────────────
 
 type SweepRepository = Parameters<typeof sweepNomadCandidateJobs>[0]['repository'];
 type AgentRow = NonNullable<Awaited<ReturnType<SweepRepository['getAgent']>>>;
@@ -250,7 +249,6 @@ interface FakeSession { id: string; agentId: string; status: string; runtimeRef?
 function makeHandover(adapter: NomadRuntimeAdapter, agentId: string, candidateImage: string = IMAGE) {
   const sessions = new Map<string, FakeSession>();
   const promotions: PromoteInput[] = [];
-  const redisKeys = new Map<string, string>();
   const calls = { startCandidate: 0, transfer: 0, discard: [] as string[], retire: [] as string[] };
 
   const sourceSessionId = randomUUID();
@@ -278,12 +276,6 @@ function makeHandover(adapter: NomadRuntimeAdapter, agentId: string, candidateIm
       return { ok: true };
     },
   };
-  // ioredis overloads make a Pick<> fake impractical without changing production types; same cast as the other worker tests.
-  const redis = {
-    set: async (key: string, value: string): Promise<'OK'> => { redisKeys.set(key, value); return 'OK'; },
-    exists: async (key: string): Promise<number> => (redisKeys.has(key) ? 1 : 0),
-    del: async (key: string): Promise<number> => (redisKeys.delete(key) ? 1 : 0),
-  } as unknown as HandoverDeps['redis'];
   const runtime: HandoverDeps['runtime'] = {
     startCandidate: async (config) => { calls.startCandidate += 1; return adapter.startCandidate(config); },
     transferWorkspace: async (source, candidate) => { calls.transfer += 1; return adapter.transferWorkspace(source, candidate); },
@@ -297,13 +289,12 @@ function makeHandover(adapter: NomadRuntimeAdapter, agentId: string, candidateIm
   const deps: HandoverDeps = {
     runtime,
     repository,
-    redis,
     buildCandidateConfig: (candidateSessionId, updateShortId) =>
       candidateConfig(agentId, updateShortId, candidateSessionId, candidateImage),
   };
   const run = (updateShortId: string) =>
     handoverAgentRuntime(deps, { agentId, sourceSessionId, sourceRuntimeRef: `agent-${agentId}`, updateShortId });
-  return { sessions, promotions, redisKeys, calls, sourceSessionId, run };
+  return { sessions, promotions, calls, sourceSessionId, run };
 }
 
 // ── Pausing exec: holds the source tar's stdout after its first chunk so a writer can change the file ─────────
@@ -456,7 +447,7 @@ describe.skipIf(!ENABLED)('NomadRuntimeAdapter update path (disposable local Nom
     expect((await jobIds()).filter((id) => id.startsWith(`agent-${agentId}`))).toEqual([]);
   }, 60_000);
 
-  it('starts a standby candidate on a tag pin, waits for exec, transfers the workspace and keeps every path, hash, mode, link and owner', async () => {
+  it('starts a candidate on a tag pin, waits for exec, transfers the workspace and keeps every path, hash, mode, link and owner', async () => {
     const agentId = newAgent();
     const source = await launchSource(agentId);
     expect((await execJob(source, FIDELITY_SETUP)).code).toBe(0);
@@ -482,11 +473,11 @@ describe.skipIf(!ENABLED)('NomadRuntimeAdapter update path (disposable local Nom
 
     // startCandidate resolved only after the allocation was running and exec worked, so exec works right away.
     expect((await execJob(candidate, 'exit 0')).code).toBe(0);
-    // Standby is signalled through the task env, on the job spec and inside the container.
+    // The candidate gets no runtime mode env: the update pauses the agent instead of gating the runtime.
     const job = await readJob(candidate);
-    expect(job?.TaskGroups?.[0]?.Tasks?.[0]?.Env?.['AGENT_RUNTIME_MODE']).toBe('standby');
+    expect(job?.TaskGroups?.[0]?.Tasks?.[0]?.Env?.['AGENT_RUNTIME_MODE']).toBeUndefined();
     expect(job?.Meta?.['herobids.agentId']).toBe(agentId);
-    expect((await execJob(candidate, 'printenv AGENT_RUNTIME_MODE')).stdout.trim()).toBe('standby');
+    expect((await execJob(candidate, 'printenv AGENT_RUNTIME_MODE')).stdout.trim()).toBe('');
     // The candidate starts with an empty workspace.
     expect((await execJob(candidate, 'ls -A /workspace | wc -l')).stdout.trim()).toBe('1'); // only sandbox/ from the image
 
@@ -557,11 +548,10 @@ describe.skipIf(!ENABLED)('NomadRuntimeAdapter update path (disposable local Nom
     expect((await readAllocations(candidate)).some((alloc) => alloc.ClientStatus === 'running')).toBe(true);
     expect((await jobIds()).filter((id) => id.startsWith(`agent-${agentId}`))).toEqual([candidate]);
 
-    // The repository saw the candidate's own job id and the tag pin, and the restore gate was opened.
+    // The repository saw the candidate's own job id and and the tag pin.
     expect(harness.promotions).toHaveLength(1);
     expect(harness.promotions[0]).toMatchObject({ runtimeRef: candidate, imageRef: IMAGE, imageDigest: null });
     expect(harness.sessions.get(result.data.candidateSessionId)?.runtimeRef).toBe(candidate);
-    expect(harness.redisKeys.get(restoreGateKey(result.data.candidateSessionId))).toBe('1');
 
     // Workspace is intact in the promoted job.
     expect(manifestsEqual(sourceManifest, unwrap(await adapter.computeWorkspaceManifest(candidate)))).toBe(true);
@@ -888,7 +878,6 @@ describe.skipIf(!ENABLED)('NomadRuntimeAdapter update path (disposable local Nom
         expect((await readAllocations(source)).some((alloc) => alloc.ClientStatus === 'running')).toBe(true);
         const candidateRows = [...harness.sessions.values()].filter((row) => row.id !== harness.sourceSessionId);
         expect(candidateRows.map((row) => row.status)).toEqual(['crashed']); // marked ended, never started
-        expect(harness.redisKeys.size).toBe(0); // the restore gate was not opened
       }
 
       it('refuses the handover at source_manifest when the M1 manifest stream is truncated', async () => {

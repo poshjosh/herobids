@@ -5,6 +5,8 @@ import {
   resolvePausedTickDelay,
   resolvePausedWakeAction,
   runPauseGatedTick,
+  waitWhileAgentPaused,
+  type StartupPauseWaitDeps,
 } from './runtime-pause.js';
 
 const userMessage = (text: string) => ({ type: 'user.message', payload: { message: text } });
@@ -237,5 +239,112 @@ describe('runPauseGatedTick', () => {
     expect(deps.runActiveTick).toHaveBeenCalledWith({ resumed: false });
     expect(deps.readOutboundMessages).not.toHaveBeenCalled();
     expect(deps.emitPausedSkip).not.toHaveBeenCalled();
+  });
+});
+
+describe('waitWhileAgentPaused', () => {
+  // A fake clock: each sleep advances time, so the heartbeat cadence is deterministic.
+  function setup(statuses: Array<string | null | Error>, overrides: Partial<StartupPauseWaitDeps> = {}) {
+    let time = 0;
+    let stopping = false;
+    const queue = [...statuses];
+    const readStatus = vi.fn(async () => {
+      const next = queue.length > 1 ? queue.shift()! : queue[0]!;
+      if (next instanceof Error) throw next;
+      return next;
+    });
+    const sleep = vi.fn(async (ms: number) => { time += ms; });
+    const beat = vi.fn(async () => {});
+    const onWaiting = vi.fn();
+    const onReleased = vi.fn();
+    const onReadError = vi.fn();
+    const deps: StartupPauseWaitDeps = {
+      readStatus,
+      sleep,
+      beat,
+      isStopping: () => stopping,
+      pollIntervalMs: 1000,
+      heartbeatIntervalMs: 3000,
+      now: () => time,
+      onWaiting,
+      onReleased,
+      onReadError,
+      ...overrides,
+    };
+    return { deps, readStatus, sleep, beat, onWaiting, onReleased, onReadError, stop: () => { stopping = true; } };
+  }
+
+  it('returns at once without a heartbeat or log when the agent is not paused', async () => {
+    const t = setup(['active']);
+    await expect(waitWhileAgentPaused(t.deps)).resolves.toBe('proceed');
+    expect(t.readStatus).toHaveBeenCalledTimes(1);
+    expect(t.sleep).not.toHaveBeenCalled();
+    expect(t.beat).not.toHaveBeenCalled();
+    expect(t.onWaiting).not.toHaveBeenCalled();
+    expect(t.onReleased).not.toHaveBeenCalled();
+  });
+
+  it('treats a missing agent row as not paused', async () => {
+    const t = setup([null]);
+    await expect(waitWhileAgentPaused(t.deps)).resolves.toBe('proceed');
+    expect(t.beat).not.toHaveBeenCalled();
+  });
+
+  it('returns at once when there is no DB access', async () => {
+    const t = setup(['paused'], { readStatus: null });
+    await expect(waitWhileAgentPaused(t.deps)).resolves.toBe('proceed');
+    expect(t.sleep).not.toHaveBeenCalled();
+    expect(t.beat).not.toHaveBeenCalled();
+  });
+
+  it('waits and sends heartbeats at the heartbeat cadence while paused, then returns once resumed', async () => {
+    // 6 paused reads: polls at t=0..5000, one beat at t=0 and one at t=3000.
+    const t = setup(['paused', 'paused', 'paused', 'paused', 'paused', 'paused', 'active']);
+    await expect(waitWhileAgentPaused(t.deps)).resolves.toBe('proceed');
+    expect(t.readStatus).toHaveBeenCalledTimes(7);
+    expect(t.sleep).toHaveBeenCalledTimes(6);
+    expect(t.beat).toHaveBeenCalledTimes(2);
+    expect(t.onWaiting).toHaveBeenCalledTimes(1);
+    expect(t.onReleased).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the first heartbeat on the first paused read', async () => {
+    const t = setup(['paused', 'active']);
+    await waitWhileAgentPaused(t.deps);
+    expect(t.beat).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops promptly without more reads or heartbeats once shutdown begins', async () => {
+    const t = setup(['paused']);
+    t.deps.sleep = vi.fn(async () => { t.stop(); });
+    await expect(waitWhileAgentPaused(t.deps)).resolves.toBe('stopping');
+    expect(t.readStatus).toHaveBeenCalledTimes(1);
+    expect(t.beat).toHaveBeenCalledTimes(1);
+    expect(t.onReleased).not.toHaveBeenCalled();
+  });
+
+  it('returns stopping before any read when shutdown already began', async () => {
+    const t = setup(['paused']);
+    t.stop();
+    await expect(waitWhileAgentPaused(t.deps)).resolves.toBe('stopping');
+    expect(t.readStatus).not.toHaveBeenCalled();
+    expect(t.beat).not.toHaveBeenCalled();
+  });
+
+  it('keeps waiting through a status read error and returns when a later read shows resumed', async () => {
+    const boom = new Error('db down');
+    const t = setup(['paused', boom, boom, 'active']);
+    await expect(waitWhileAgentPaused(t.deps)).resolves.toBe('proceed');
+    expect(t.onReadError).toHaveBeenCalledTimes(2);
+    expect(t.onWaiting).toHaveBeenCalledTimes(1);
+    expect(t.onReleased).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed when the first status read fails', async () => {
+    const t = setup([new Error('db down'), 'active']);
+    await expect(waitWhileAgentPaused(t.deps)).resolves.toBe('proceed');
+    expect(t.onReadError).toHaveBeenCalledTimes(1);
+    expect(t.onWaiting).toHaveBeenCalledTimes(1);
+    expect(t.sleep).toHaveBeenCalledTimes(1);
   });
 });

@@ -14,7 +14,7 @@ import type {
 } from '@herobids/domain';
 import { ok, err } from '@herobids/domain';
 import { RUNTIME_ERROR_CODES } from '@herobids/domain';
-import { DockerAgentManager } from './docker-agent-manager.js';
+import { DockerAgentManager, candidateContainerName } from './docker-agent-manager.js';
 import type { DockerStartOverrides } from './docker-agent-manager.js';
 import type { AgentRepository } from '@herobids/db';
 import type { PlatformAlertService } from '../alerting/platform-alert-service.js';
@@ -50,9 +50,6 @@ function toStartOverrides(config: RuntimeLaunchConfig): DockerStartOverrides {
   }
   if (config.network) {
     overrides.network = config.network;
-  }
-  if (config.mode) {
-    overrides.mode = config.mode;
   }
   return overrides;
 }
@@ -162,7 +159,8 @@ export class DockerRuntimeAdapter implements RuntimePort {
       return err({
         code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
         message: error instanceof Error ? error.message : 'Docker candidate start failed',
-        context: { agentId: config.agentId },
+        // The create or start call may have succeeded before it errored, so name the container for the handover to discard.
+        context: { agentId: config.agentId, runtimeRef: candidateContainerName(config.agentId, config.updateShortId) },
       });
     }
   }

@@ -428,7 +428,7 @@ describe('NomadRuntimeAdapter source tar "file changed" mapping', () => {
 });
 
 describe('NomadRuntimeAdapter candidate lifecycle', () => {
-  it('startCandidate submits agent-<agentId>-<shortId> in standby with Attempts 0', async () => {
+  it('startCandidate submits agent-<agentId>-<shortId> with Attempts 0 and no runtime mode env', async () => {
     const nomad = fakeNomad({ [CANDIDATE_JOB]: [{ ID: CANDIDATE_ALLOC, ClientStatus: 'running' }] });
     const adapter = buildAdapter(nomad, execProbeSeam());
 
@@ -445,10 +445,8 @@ describe('NomadRuntimeAdapter candidate lifecycle', () => {
     };
     expect(body.Job.ID).toBe(CANDIDATE_JOB);
     expect(body.Job.TaskGroups[0]!.RestartPolicy.Attempts).toBe(0);
-    expect(body.Job.TaskGroups[0]!.Tasks[0]!.Env).toMatchObject({
-      FOO: 'bar',
-      AGENT_RUNTIME_MODE: 'standby',
-    });
+    expect(body.Job.TaskGroups[0]!.Tasks[0]!.Env).toMatchObject({ FOO: 'bar' });
+    expect(body.Job.TaskGroups[0]!.Tasks[0]!.Env).not.toHaveProperty('AGENT_RUNTIME_MODE');
   });
 
   it('startCandidate records the digest of a digest-pinned ref as the image identity', async () => {
@@ -492,6 +490,17 @@ describe('NomadRuntimeAdapter candidate lifecycle', () => {
     expect(nomad.calls.some((call) => call.method === 'PUT')).toBe(false);
   });
 
+  it('startCandidate names the job in the error when the submit fails, so the handover can discard a job the request may have registered', async () => {
+    const nomad = fakeNomad({});
+    nomad.request.mockImplementationOnce(async () => { throw new Error('socket hang up'); });
+    const adapter = buildAdapter(nomad, execProbeSeam());
+    const result = await adapter.startCandidate(candidateConfig(TAG_IMAGE));
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe(RUNTIME_ERROR_CODES.LAUNCH_FAILED);
+      expect(result.error.context).toMatchObject({ runtimeRef: CANDIDATE_JOB });
+    }
+  });
   it('discardCandidate refuses a non-candidate job so the live agent cannot be purged', async () => {
     const nomad = fakeNomad({});
     const adapter = buildAdapter(nomad, localExecSeam({}));

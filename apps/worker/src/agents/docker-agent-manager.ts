@@ -1,5 +1,5 @@
 import { createLogger } from '../logger.js';
-import type { RuntimeDescriptor, RuntimeMode, RuntimeReconcileResult, PermissionLevel } from '@herobids/domain';
+import type { RuntimeDescriptor, RuntimeReconcileResult, PermissionLevel } from '@herobids/domain';
 import type { AgentRepository } from '@herobids/db';
 import type { PlatformAlertService } from '../alerting/platform-alert-service.js';
 import { PLATFORM_ALERT_EVENTS } from '../alerting/platform-alert-service.js';
@@ -130,8 +130,6 @@ export interface DockerStartOverrides {
   network?: string;
   /** Container name override. Defaults to the canonical `herobids-agent-{agentId}`. */
   name?: string;
-  /** `standby` sets AGENT_RUNTIME_MODE=standby so the runtime starts gated, and labels the image digest. */
-  mode?: RuntimeMode;
 }
 
 /**
@@ -338,8 +336,6 @@ export class DockerAgentManager {
       ];
     })();
 
-    // Standby gates the runtime until the handover opens it (see restore-gate.ts).
-    const finalEnv = overrides?.mode === 'standby' ? [...env, 'AGENT_RUNTIME_MODE=standby'] : env;
 
     // Labels: overrides take full precedence; when absent, build default.
     const labels: Record<string, string> = overrides?.labels ?? {
@@ -351,7 +347,7 @@ export class DockerAgentManager {
     const body = {
       Image: effectiveImage,
       name,
-      Env: finalEnv,
+      Env: env,
       HostConfig: {
         NetworkMode: effectiveNetwork,
         Memory: effectiveMemoryMb * 1024 * 1024,
@@ -917,14 +913,14 @@ export class DockerAgentManager {
    * Create and start a standby candidate container for an in-place agent update.
    *
    * The candidate uses the non-canonical name `herobids-agent-{agentId}-{updateShortId}`
-   * so the live container keeps the canonical name until retirement. The runtime
-   * starts with its restore gate closed. The image digest is resolved before create
+   * so the live container keeps the canonical name until retirement. The agent is
+   * paused while it starts, and its start-up waits for the resume. The image digest is resolved before create
    * so it can be recorded as a label; a candidate without a digest is not created.
    */
   async startCandidate(
     spec: DockerContainerSpec,
     updateShortId: string,
-    overrides?: Omit<DockerStartOverrides, 'name' | 'mode'>,
+    overrides?: Omit<DockerStartOverrides, 'name'>,
   ): Promise<{ containerId: string; name: string; imageRef: string; imageDigest: string }> {
     const imageRef = overrides?.image ?? this.image;
     const imageDigest = await this.inspectImageId(imageRef);
@@ -935,7 +931,6 @@ export class DockerAgentManager {
     const started = await this.start(spec, {
       ...overrides,
       name: candidateContainerName(spec.agentId, updateShortId),
-      mode: 'standby',
       labels: {
         'herobids.role': 'agent',
         'herobids.agentId': spec.agentId,

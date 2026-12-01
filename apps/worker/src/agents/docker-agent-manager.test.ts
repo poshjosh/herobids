@@ -913,7 +913,8 @@ describe('DockerAgentManager — update candidate', () => {
     expect(create?.url).toContain(`name=${candidateName}`);
     const body = JSON.parse(create?.body as string) as { Labels: Record<string, string>; Env: string[] };
     expect(body.Labels['herobids.imageDigest']).toBe(imageId);
-    expect(body.Env).toContain('AGENT_RUNTIME_MODE=standby');
+    // The candidate is paused by the update, not gated: no runtime mode env is injected.
+    expect(body.Env.some((entry) => entry.startsWith('AGENT_RUNTIME_MODE='))).toBe(false);
   });
 
   it('streams the source archive into the candidate and reports the byte count', async () => {

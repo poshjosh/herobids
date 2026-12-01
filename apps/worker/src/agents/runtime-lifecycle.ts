@@ -1,4 +1,4 @@
-import type { RuntimeResourceProfile, RuntimeLaunchConfig, RuntimeMode, SharedServicesConfig } from '@herobids/domain';
+import type { RuntimeResourceProfile, RuntimeLaunchConfig, SharedServicesConfig } from '@herobids/domain';
 import { scaleTimeoutForOutput } from '@herobids/llm';
 import { z } from 'zod';
 
@@ -278,7 +278,6 @@ export function buildRuntimeLaunchConfig(params: {
   envConfig: AgentEnvConfig;
   resources: RuntimeResourceProfile;
   network?: string;
-  mode?: RuntimeMode;
 }): RuntimeLaunchConfig {
   return {
     agentId: params.agentId,
@@ -294,6 +293,5 @@ export function buildRuntimeLaunchConfig(params: {
     labels: buildAgentLabels(params.agentId, params.sessionId),
     resources: params.resources,
     network: params.network,
-    mode: params.mode,
   };
 }

@@ -1,4 +1,3 @@
-import type { Redis } from 'ioredis';
 import type { AgentRepository } from '@herobids/db';
 import type {
   Result,
@@ -7,7 +6,6 @@ import type {
 } from '@herobids/domain';
 import { err, ok, RUNTIME_ERROR_CODES } from '@herobids/domain';
 import { createLogger } from '../logger.js';
-import { openRestoreGate } from './restore-gate.js';
 import { manifestsEqual } from './workspace-manifest.js';
 
 const logger = createLogger('agent-handover');
@@ -27,8 +25,7 @@ export type HandoverStage =
   | 'promote'
   | 'promote_unknown'
   | 'retire'
-  | 'rename'
-  | 'open_gate';
+  | 'rename';
 
 export interface HandoverError {
   stage: HandoverStage;
@@ -47,6 +44,12 @@ export interface HandoverError {
    * stopped yet, or its stop failed). The caller must not resume the agent while this is set.
    */
   sourceStillRunning?: boolean;
+  /**
+   * True when a failure before promotion could not remove the candidate (its discard failed). The candidate
+   * is not gated: it waits only while the agent is paused, so the caller must keep the agent paused, because
+   * a resume would let it start working next to the source.
+   */
+  candidateMayRemain?: boolean;
 }
 
 export interface HandoverInput {
@@ -84,7 +87,6 @@ export interface HandoverDeps {
     AgentRepository,
     'createSession' | 'updateSession' | 'promoteStandbySession' | 'getSession'
   >;
-  redis: Redis;
   buildCandidateConfig: (
     candidateSessionId: string,
     updateShortId: string,
@@ -155,8 +157,8 @@ async function attemptWithRetries(step: () => Promise<void>): Promise<string | n
 
 /**
  * Swaps an agent's runtime to a candidate built from the source's workspace.
- * The candidate starts in standby with its restore gate closed, so it does nothing
- * until the gate opens after promotion. The caller has paused the agent, so the source takes no new work, but
+ * The candidate starts in standby while the agent is paused, and its start-up waits for the resume, so it does
+ * nothing until the caller resumes the agent. The caller has paused the agent, so the source takes no new work, but
  * its runtime is not stopped and a task already in flight can still write: the workspace is copied once, then a
  * busy check (M1 versus M2) decides whether the copy is trustworthy. This function never pauses or resumes
  * the agent; the caller does.
@@ -165,7 +167,7 @@ export async function handoverAgentRuntime(
   deps: HandoverDeps,
   input: HandoverInput,
 ): Promise<Result<HandoverResult, HandoverError>> {
-  const { runtime, repository, redis } = deps;
+  const { runtime, repository } = deps;
   const { agentId, sourceSessionId, sourceRuntimeRef, updateShortId } = input;
   const gate = async (stage: HandoverStage): Promise<boolean> => {
     if (!deps.onStage) return true;
@@ -180,6 +182,8 @@ export async function handoverAgentRuntime(
 
   let candidateSessionId: string | undefined;
   let candidateRef: string | undefined;
+  // A start reported success without naming the runtime: one exists that this handover cannot discard.
+  let candidateRefUnknown = false;
 
   const abortBeforePromotion = async (
     stage: HandoverStage,
@@ -187,11 +191,17 @@ export async function handoverAgentRuntime(
     code?: string,
   ): Promise<Result<never, HandoverError>> => {
     logger.warn({ agentId, sourceSessionId, candidateSessionId, stage, code: code ?? null }, 'handover aborted before promotion');
-    // The source runtime was never stopped, so an abort only discards the candidate. The caller lifts the agent's pause.
+    // The source runtime was never stopped, so an abort only discards the candidate. The caller lifts the agent's
+    // pause, unless the candidate could not be removed: it would start working once the agent is resumed.
+    let candidateMayRemain = candidateRefUnknown;
     if (candidateRef) {
       const discarded = await runtime.discardCandidate(candidateRef);
       if (!discarded.ok) {
-        logger.error({ candidateRef, code: discarded.error.code }, 'failed to discard candidate');
+        candidateMayRemain = true;
+        logger.error(
+          { alert: 'operator_action_required', agentId, candidateSessionId, candidateRef, code: discarded.error.code },
+          'failed to discard candidate; it may still be running',
+        );
       }
     }
     if (candidateSessionId) {
@@ -202,7 +212,7 @@ export async function handoverAgentRuntime(
         logger.error({ candidateSessionId, error: errorKind(cause) }, 'failed to mark candidate session crashed');
       }
     }
-    return err({ stage, promoted: false, message, code });
+    return err({ stage, promoted: false, message, code, ...(candidateMayRemain ? { candidateMayRemain } : {}) });
   };
 
   let newSessionId: string;
@@ -213,7 +223,7 @@ export async function handoverAgentRuntime(
   }
   candidateSessionId = newSessionId;
 
-  // The candidate starts in standby with its restore gate closed, so it does not run until promotion.
+  // The candidate's start-up waits while the agent is paused, so it does no work until the caller resumes the agent.
   if (!(await gate('start_candidate'))) return abortBeforePromotion('start_candidate', 'update stage refused');
   let candidateConfig: RuntimeCandidateLaunchConfig;
   try {
@@ -228,7 +238,10 @@ export async function handoverAgentRuntime(
     return abortBeforePromotion('start_candidate', started.error.message, started.error.code);
   }
   candidateRef = started.data.runtimeRef;
-  if (!candidateRef) return abortBeforePromotion('start_candidate', 'candidate has no runtime ref');
+  if (!candidateRef) {
+    candidateRefUnknown = true;
+    return abortBeforePromotion('start_candidate', 'candidate has no runtime ref');
+  }
   let imageRef = started.data.imageRef ?? null;
   let imageDigest = started.data.imageDigest ?? null;
 
@@ -248,7 +261,10 @@ export async function handoverAgentRuntime(
         return abortBeforePromotion('transfer', restarted.error.message, restarted.error.code);
       }
       candidateRef = restarted.data.runtimeRef;
-      if (!candidateRef) return abortBeforePromotion('transfer', 'candidate has no runtime ref');
+      if (!candidateRef) {
+        candidateRefUnknown = true;
+        return abortBeforePromotion('transfer', 'candidate has no runtime ref');
+      }
       imageRef = restarted.data.imageRef ?? null;
       imageDigest = restarted.data.imageDigest ?? null;
     }
@@ -404,8 +420,6 @@ export async function handoverAgentRuntime(
     }
   }
 
-  const gateError = await attemptWithRetries(() => openRestoreGate(redis, stagedSessionId));
-  if (gateError !== null) return failAfterPromotion('open_gate', gateError);
 
   logger.info({ agentId, sourceSessionId, candidateSessionId: stagedSessionId, sourceRetired, sourceStillRunning }, 'handover complete');
   return ok({ candidateSessionId: stagedSessionId, runtimeRef, imageRef, imageDigest, sourceRetired, sourceStillRunning });

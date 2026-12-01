@@ -1027,9 +1027,12 @@ export class NomadRuntimeAdapter implements RuntimePort {
     try {
       await this.submitCandidateJob(jobId, config);
     } catch (error) {
+      // The request may have registered the job before it failed (a lost response), so name it for the caller to
+      // discard. Purging a job that does not exist succeeds.
       return err({
         code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
         message: error instanceof Error ? error.message : 'Update candidate launch failed',
+        context: { runtimeRef: jobId },
       });
     }
 
@@ -1052,11 +1055,6 @@ export class NomadRuntimeAdapter implements RuntimePort {
     const spec = buildNomadJobSpec(config, this.config);
     spec.Job.ID = jobId;
     spec.Job.Name = jobId;
-    // buildNomadJobSpec ignores config.mode. Docker signals standby through this env, so set it here.
-    spec.Job.TaskGroups[0]!.Tasks[0]!.Env = {
-      ...config.env,
-      AGENT_RUNTIME_MODE: 'standby',
-    };
 
     const response = await this.nomadRequest(this._jobPath(jobId), {
       method: 'PUT',

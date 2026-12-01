@@ -25,10 +25,3 @@ export const CANDLE_BREAKER_KEY = 'scanner:candle-breaker' as const;
 export function candleBreakerKey(agentId: string, providerSymbol: string): string {
   return `${CANDLE_BREAKER_KEY}:${agentId}:${providerSymbol}`;
 }
-
-/** Key pattern: herobids:restore-gate:{sessionId} — present when a standby session has been opened by a handover. */
-export const RESTORE_GATE_KEY = 'herobids:restore-gate' as const;
-
-export function restoreGateKey(sessionId: string): string {
-  return `${RESTORE_GATE_KEY}:${sessionId}`;
-}

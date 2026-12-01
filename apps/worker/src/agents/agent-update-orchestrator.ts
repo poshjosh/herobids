@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { Redis } from 'ioredis';
 import { type AgentRepository, type AgentUpdateRow, type AgentUpdateState } from '@herobids/db';
 import type { Result, RuntimeCandidateLaunchConfig } from '@herobids/domain';
 import { err, ok, RUNTIME_ERROR_CODES } from '@herobids/domain';
@@ -64,7 +63,6 @@ type OrchestratorRepository = HandoverDeps['repository'] & Pick<
 export interface AgentUpdateOrchestratorDeps {
   runtime: OrchestratorRuntime;
   repository: OrchestratorRepository;
-  redis: Redis;
   /** Runtime backend of this worker. Used for the audit trail. */
   runtimeBackend: string;
   /** Builds a candidate launch config. `image` overrides the default image (update target or previous digest). */
@@ -199,7 +197,7 @@ export class AgentUpdateOrchestrator {
 
   /**
    * A crash before the promotion commits is left for the startup sweep. A crash after it is never recovered
-   * automatically: the restore gate and rename need the operator, so the row is held as update_failed.
+   * automatically: the rename and the session state need the operator, so the row is held as update_failed.
    */
   private async holdIfPastPromotion(row: AgentUpdateRow, cause: unknown): Promise<AgentUpdateRow | null> {
     const { repository } = this.deps;
@@ -272,7 +270,6 @@ export class AgentUpdateOrchestrator {
     const handover = await handoverAgentRuntime({
       runtime: this.deps.runtime,
       repository,
-      redis: this.deps.redis,
       buildCandidateConfig: (candidateSessionId, shortId) =>
         this.deps.buildCandidateConfig(candidateSessionId, shortId, row.targetImageRef ?? undefined),
       onStage: (stage, context) => this.onStage(id, stage, source.id, context),
@@ -323,6 +320,18 @@ export class AgentUpdateOrchestrator {
       // Outcome unproven: either runtime may be the current one.
       await this.settlePause(row, false, 'promote_unknown');
       return this.recordTerminal(id, current, 'update_failed', 'promote_unknown');
+    }
+    if (!failure.promoted && failure.candidateMayRemain) {
+      // The candidate could not be removed. It starts working as soon as the agent is resumed, so the agent stays
+      // paused next to the intact source and an operator removes the candidate first.
+      logger.error(
+        { alert: 'operator_action_required', updateId: id, agentId: row.agentId, stage: failure.stage },
+        'update candidate may still be running; agent left paused for operator',
+      );
+      await this.settlePause(row, false, 'candidate_may_remain');
+      return this.recordTerminal(id, current, 'update_failed', 'candidate_may_remain', {
+        meta: { errorCode: 'agent.update_handover_failed', errorStage: failure.stage },
+      });
     }
     if (!failure.promoted) {
       const code: AgentUpdateErrorCode = failure.code === UPDATE_AGENT_BUSY_CODE
@@ -376,7 +385,6 @@ export class AgentUpdateOrchestrator {
     const reverse = await handoverAgentRuntime({
       runtime: this.deps.runtime,
       repository,
-      redis: this.deps.redis,
       buildCandidateConfig: (reverseSessionId, shortId) =>
         this.deps.buildCandidateConfig(reverseSessionId, shortId, previousImage),
     }, {

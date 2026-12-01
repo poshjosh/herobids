@@ -49,7 +49,7 @@ async function recoverStalePromotion(repository: SweepRepository, row: AgentUpda
     const moved = await repository.transitionAgentUpdate(row.id, 'promoting', 'failed', { failureReason: 'interrupted' });
     return moved;
   }
-  // Post-promotion recovery needs the restore gate, which the sweep cannot drive. Hold the row for the operator.
+  // Post-promotion recovery (the rename, the old runtime, the agent's pause) needs an operator. Hold the row for them.
   logger.error(
     { alert: 'operator_action_required', updateId: row.id, agentId: row.agentId, promoted: Boolean(current) },
     'stale promotion not auto-recovered; update held',

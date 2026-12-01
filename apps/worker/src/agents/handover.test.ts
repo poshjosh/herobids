@@ -7,7 +7,6 @@ import {
   type HandoverDeps,
   type HandoverInput,
 } from './handover.js';
-import { restoreGateKey } from '../redis-keys.js';
 
 const INPUT: HandoverInput = {
   agentId: 'agent-001',
@@ -75,19 +74,12 @@ function makeDeps(log: string[]) {
     }),
     getSession: vi.fn(async () => ({ status: 'standby' })),
   };
-  const redis = {
-    set: vi.fn(async () => {
-      log.push('open-gate');
-      return 'OK';
-    }),
-  };
   const deps = {
     runtime,
     repository,
-    redis,
     buildCandidateConfig: vi.fn(() => ({ agentId: INPUT.agentId, sessionId: CANDIDATE_SESSION, updateShortId: INPUT.updateShortId }) as any),
   };
-  return { deps: deps as unknown as HandoverDeps & typeof deps, runtime, repository, redis };
+  return { deps: deps as unknown as HandoverDeps & typeof deps, runtime, repository };
 }
 
 const SUCCESS = {
@@ -102,8 +94,8 @@ describe('handoverAgentRuntime', () => {
     log = [];
   });
 
-  it('copies once without touching the source, then verifies, promotes, retires, renames and opens the gate in order', async () => {
-    const { deps, runtime, repository, redis } = makeDeps(log);
+  it('copies once without touching the source, then verifies, promotes, retires and renames in order', async () => {
+    const { deps, runtime, repository } = makeDeps(log);
 
     const result = await handoverAgentRuntime(deps, INPUT);
 
@@ -119,7 +111,6 @@ describe('handoverAgentRuntime', () => {
       'retire',
       'rename',
       'update-runtime-ref',
-      'open-gate',
     ]);
     expect(runtime.stop).not.toHaveBeenCalled();
     expect(repository.promoteStandbySession).toHaveBeenCalledWith({
@@ -132,7 +123,6 @@ describe('handoverAgentRuntime', () => {
     });
     expect(runtime.retire).toHaveBeenCalledWith(INPUT.sourceRuntimeRef);
     expect(repository.updateSession).toHaveBeenCalledWith(CANDIDATE_SESSION, { runtimeRef: CANONICAL });
-    expect(redis.set).toHaveBeenCalledWith(restoreGateKey(CANDIDATE_SESSION), '1');
   });
 
   it('removes the source before renaming the candidate to the canonical name', async () => {
@@ -157,7 +147,7 @@ describe('handoverAgentRuntime', () => {
   });
 
   it('fails with the busy code and does not retry when the source manifest changes during the copy', async () => {
-    const { deps, runtime, repository, redis } = makeDeps(log);
+    const { deps, runtime, repository } = makeDeps(log);
     runtime.computeWorkspaceManifest
       .mockResolvedValueOnce({ ok: true as const, data: MANIFEST })
       .mockResolvedValueOnce({ ok: true as const, data: CHANGED_MANIFEST });
@@ -175,7 +165,6 @@ describe('handoverAgentRuntime', () => {
     expect(repository.promoteStandbySession).not.toHaveBeenCalled();
     expect(runtime.retire).not.toHaveBeenCalled();
     expect(runtime.stop).not.toHaveBeenCalled();
-    expect(redis.set).not.toHaveBeenCalled();
   });
 
   it('fails with the busy code, without a retry, when the source tar reports a changed file during the copy', async () => {
@@ -254,6 +243,118 @@ describe('handoverAgentRuntime', () => {
     // Once for the clean restart, once for the leftover job named in the second start error.
     expect(runtime.discardCandidate).toHaveBeenCalledTimes(2);
   });
+  describe('candidateMayRemain (a candidate that could not be removed before promotion)', () => {
+    const DISCARD_FAILED = { ok: false as const, error: { code: RUNTIME_ERROR_CODES.STOP_FAILED, message: 'nomad down' } };
+    const launchFailedWithRef = {
+      ok: false as const,
+      error: { code: RUNTIME_ERROR_CODES.LAUNCH_FAILED, message: 'not ready', context: { runtimeRef: CANDIDATE_REF } },
+    } as never;
+
+    it('is not set when the candidate was discarded', async () => {
+      const { deps, runtime } = makeDeps(log);
+      runtime.computeWorkspaceManifest
+        .mockResolvedValueOnce({ ok: true as const, data: MANIFEST })
+        .mockResolvedValueOnce({ ok: true as const, data: CHANGED_MANIFEST });
+      const result = await handoverAgentRuntime(deps, INPUT);
+      expect(result).toMatchObject({ ok: false, error: { promoted: false } });
+      if (!result.ok) expect(result.error).not.toHaveProperty('candidateMayRemain');
+    });
+
+    it('is set when the discard fails after a busy copy, and the candidate session is still marked crashed', async () => {
+      const { deps, runtime, repository } = makeDeps(log);
+      runtime.computeWorkspaceManifest
+        .mockResolvedValueOnce({ ok: true as const, data: MANIFEST })
+        .mockResolvedValueOnce({ ok: true as const, data: CHANGED_MANIFEST });
+      runtime.discardCandidate.mockResolvedValue(DISCARD_FAILED as never);
+      const result = await handoverAgentRuntime(deps, INPUT);
+      expect(result).toEqual({
+        ok: false,
+        error: { stage: 'verify', promoted: false, message: 'agent wrote to its workspace during the copy', code: UPDATE_AGENT_BUSY_CODE, candidateMayRemain: true },
+      });
+      expect(repository.updateSession).toHaveBeenCalledWith(CANDIDATE_SESSION, expect.objectContaining({ status: 'crashed' }));
+    });
+
+    it('is set when the discard fails after a stale promotion', async () => {
+      const { deps, runtime, repository } = makeDeps(log);
+      repository.promoteStandbySession.mockResolvedValueOnce({ ok: false, reason: 'stale_from_session' } as never);
+      runtime.discardCandidate.mockResolvedValue(DISCARD_FAILED as never);
+      const result = await handoverAgentRuntime(deps, INPUT);
+      expect(result).toMatchObject({ ok: false, error: { stage: 'promote', promoted: false, candidateMayRemain: true } });
+    });
+
+    it('is set when the start error names a job that cannot be discarded', async () => {
+      const { deps, runtime } = makeDeps(log);
+      runtime.startCandidate.mockResolvedValueOnce(launchFailedWithRef);
+      runtime.discardCandidate.mockResolvedValue(DISCARD_FAILED as never);
+      const result = await handoverAgentRuntime(deps, INPUT);
+      expect(result).toMatchObject({ ok: false, error: { stage: 'start_candidate', promoted: false, candidateMayRemain: true } });
+    });
+
+    it('is not set when the start error names a job that is discarded', async () => {
+      const { deps, runtime } = makeDeps(log);
+      runtime.startCandidate.mockResolvedValueOnce(launchFailedWithRef);
+      const result = await handoverAgentRuntime(deps, INPUT);
+      expect(runtime.discardCandidate).toHaveBeenCalledWith(CANDIDATE_REF);
+      if (!result.ok) expect(result.error).not.toHaveProperty('candidateMayRemain');
+    });
+
+    it('is not set when the start failed and names no runtime', async () => {
+      const { deps, runtime } = makeDeps(log);
+      runtime.startCandidate.mockResolvedValueOnce({
+        ok: false as const,
+        error: { code: RUNTIME_ERROR_CODES.LAUNCH_FAILED, message: 'image unavailable' },
+      } as never);
+      const result = await handoverAgentRuntime(deps, INPUT);
+      expect(runtime.discardCandidate).not.toHaveBeenCalled();
+      if (!result.ok) expect(result.error).not.toHaveProperty('candidateMayRemain');
+    });
+
+    it('is set when a start succeeds without naming its runtime, because nothing can discard it', async () => {
+      const { deps, runtime } = makeDeps(log);
+      runtime.startCandidate.mockResolvedValueOnce({
+        ok: true as const,
+        data: { runtimeId: 'x', agentId: INPUT.agentId, sessionId: CANDIDATE_SESSION, startedAt: new Date(), imageRef: IMAGE_REF, imageDigest: DIGEST },
+      } as never);
+      const result = await handoverAgentRuntime(deps, INPUT);
+      expect(result).toMatchObject({
+        ok: false,
+        error: { stage: 'start_candidate', promoted: false, message: 'candidate has no runtime ref', candidateMayRemain: true },
+      });
+      expect(runtime.discardCandidate).not.toHaveBeenCalled();
+    });
+
+    it('is set when the first candidate cannot be discarded for the transfer retry', async () => {
+      const { deps, runtime } = makeDeps(log);
+      runtime.transferWorkspace.mockResolvedValueOnce({
+        ok: false as const,
+        error: { code: RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED, message: 'exec failed' },
+      } as never);
+      runtime.discardCandidate.mockResolvedValue(DISCARD_FAILED as never);
+      const result = await handoverAgentRuntime(deps, INPUT);
+      expect(result).toMatchObject({ ok: false, error: { stage: 'transfer', promoted: false, candidateMayRemain: true } });
+      expect(runtime.startCandidate).toHaveBeenCalledTimes(1);
+    });
+
+    it('is not set when the retry discard fails once but the final discard succeeds', async () => {
+      const { deps, runtime } = makeDeps(log);
+      runtime.transferWorkspace.mockResolvedValueOnce({
+        ok: false as const,
+        error: { code: RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED, message: 'exec failed' },
+      } as never);
+      runtime.discardCandidate.mockResolvedValueOnce(DISCARD_FAILED as never);
+      const result = await handoverAgentRuntime(deps, INPUT);
+      expect(runtime.discardCandidate).toHaveBeenCalledTimes(2);
+      if (!result.ok) expect(result.error).not.toHaveProperty('candidateMayRemain');
+    });
+
+    it('is never set after promotion', async () => {
+      const { deps, runtime } = makeDeps(log);
+      runtime.rename.mockResolvedValue({ ok: false, error: { code: 'runtime.rename_failed', message: 'daemon down' } } as never);
+      const result = await handoverAgentRuntime(deps, INPUT);
+      expect(result).toMatchObject({ ok: false, error: { promoted: true } });
+      if (!result.ok) expect(result.error).not.toHaveProperty('candidateMayRemain');
+    });
+  });
   it('retries once with a clean candidate when the copy fails and the second copy succeeds', async () => {
     const { deps, runtime, repository } = makeDeps(log);
     runtime.transferWorkspace.mockResolvedValueOnce({ ok: false, error: { code: 'runtime.workspace_transfer_failed', message: 'stream reset' } } as any);
@@ -323,7 +424,7 @@ describe('handoverAgentRuntime', () => {
   });
 
   it('discards the candidate and leaves the source running when promotion is stale', async () => {
-    const { deps, runtime, repository, redis } = makeDeps(log);
+    const { deps, runtime, repository } = makeDeps(log);
     repository.promoteStandbySession.mockResolvedValueOnce({ ok: false, reason: 'stale_from_session' } as any);
 
     const result = await handoverAgentRuntime(deps, INPUT);
@@ -332,11 +433,10 @@ describe('handoverAgentRuntime', () => {
     expect(runtime.retire).not.toHaveBeenCalled();
     expect(runtime.stop).not.toHaveBeenCalled();
     expect(runtime.discardCandidate).toHaveBeenCalledWith(CANDIDATE_REF);
-    expect(redis.set).not.toHaveBeenCalled();
   });
 
   it('reports promoted true without discarding when promotion throws but the candidate is already live', async () => {
-    const { deps, runtime, repository, redis } = makeDeps(log);
+    const { deps, runtime, repository } = makeDeps(log);
     repository.promoteStandbySession.mockRejectedValueOnce(new Error('connection reset after commit'));
     repository.getSession.mockResolvedValueOnce({ status: 'running' } as any);
 
@@ -347,11 +447,10 @@ describe('handoverAgentRuntime', () => {
       error: { stage: 'promote', promoted: true, message: 'connection reset after commit', candidateSessionId: CANDIDATE_SESSION, sourceStillRunning: true },
     });
     expect(runtime.discardCandidate).not.toHaveBeenCalled();
-    expect(redis.set).not.toHaveBeenCalled();
   });
 
   it('returns promote_unknown without discarding when the candidate status cannot be read', async () => {
-    const { deps, runtime, repository, redis } = makeDeps(log);
+    const { deps, runtime, repository } = makeDeps(log);
     repository.promoteStandbySession.mockRejectedValueOnce(new Error('connection reset after commit'));
     repository.getSession.mockRejectedValue(new Error('db unreachable'));
 
@@ -360,11 +459,10 @@ describe('handoverAgentRuntime', () => {
     expect(result).toEqual({ ok: false, error: { stage: 'promote_unknown', promoted: true, message: 'db unreachable' } });
     expect(repository.getSession).toHaveBeenCalledTimes(3);
     expect(runtime.discardCandidate).not.toHaveBeenCalled();
-    expect(redis.set).not.toHaveBeenCalled();
   });
 
   it('aborts and discards the candidate when promotion throws and the candidate is still standby', async () => {
-    const { deps, runtime, redis } = makeDeps(log);
+    const { deps, runtime } = makeDeps(log);
     (deps.repository.promoteStandbySession as any).mockRejectedValueOnce(new Error('deadlock detected'));
 
     const result = await handoverAgentRuntime(deps, INPUT);
@@ -372,11 +470,10 @@ describe('handoverAgentRuntime', () => {
     expect(result).toEqual({ ok: false, error: { stage: 'promote', promoted: false, message: 'deadlock detected' } });
     expect(runtime.discardCandidate).toHaveBeenCalledWith(CANDIDATE_REF);
     expect(runtime.retire).not.toHaveBeenCalled();
-    expect(redis.set).not.toHaveBeenCalled();
   });
 
-  it('uses the ref returned by rename for the row and the gate (Nomad keeps the candidate name)', async () => {
-    const { deps, runtime, repository, redis } = makeDeps(log);
+  it('uses the ref returned by rename for the row (Nomad keeps the candidate name)', async () => {
+    const { deps, runtime, repository } = makeDeps(log);
     runtime.rename.mockResolvedValueOnce({ ok: true as const, data: CANDIDATE_REF });
 
     const result = await handoverAgentRuntime(deps, INPUT);
@@ -387,7 +484,6 @@ describe('handoverAgentRuntime', () => {
     });
     expect(runtime.rename).toHaveBeenCalledTimes(1);
     expect(repository.updateSession).toHaveBeenCalledWith(CANDIDATE_SESSION, { runtimeRef: CANDIDATE_REF });
-    expect(redis.set).toHaveBeenCalledWith(restoreGateKey(CANDIDATE_SESSION), '1');
   });
 
   it('promotes a Nomad tag-pinned candidate by its image ref when the runtime reports no digest', async () => {
@@ -430,7 +526,7 @@ describe('handoverAgentRuntime', () => {
   });
 
   it('retries a rename that fails once and writes the returned ref after it succeeds', async () => {
-    const { deps, runtime, repository, redis } = makeDeps(log);
+    const { deps, runtime, repository } = makeDeps(log);
     runtime.rename.mockResolvedValueOnce({ ok: false, error: { code: 'runtime.rename_failed', message: 'daemon busy' } } as any);
 
     const result = await handoverAgentRuntime(deps, INPUT);
@@ -438,11 +534,10 @@ describe('handoverAgentRuntime', () => {
     expect(result).toEqual(SUCCESS);
     expect(runtime.rename).toHaveBeenCalledTimes(2);
     expect(repository.updateSession).toHaveBeenCalledWith(CANDIDATE_SESSION, { runtimeRef: CANONICAL });
-    expect(redis.set).toHaveBeenCalledWith(restoreGateKey(CANDIDATE_SESSION), '1');
   });
 
-  it('reports a rename that keeps failing with promoted true and keeps the gate closed', async () => {
-    const { deps, runtime, repository, redis } = makeDeps(log);
+  it('reports a rename that keeps failing with promoted true', async () => {
+    const { deps, runtime, repository } = makeDeps(log);
     runtime.rename.mockResolvedValue({ ok: false, error: { code: 'runtime.rename_failed', message: 'daemon down' } } as any);
 
     const result = await handoverAgentRuntime(deps, INPUT);
@@ -451,11 +546,10 @@ describe('handoverAgentRuntime', () => {
     expect(runtime.rename).toHaveBeenCalledTimes(3);
     expect(runtime.discardCandidate).not.toHaveBeenCalled();
     expect(repository.updateSession).not.toHaveBeenCalledWith(CANDIDATE_SESSION, { runtimeRef: CANONICAL });
-    expect(redis.set).not.toHaveBeenCalled();
   });
 
-  it('records a retire failure after promotion, stops the source, and still opens the candidate gate', async () => {
-    const { deps, runtime, redis } = makeDeps(log);
+  it('records a retire failure after promotion and stops the source', async () => {
+    const { deps, runtime } = makeDeps(log);
     runtime.retire.mockResolvedValue({ ok: false, error: { code: 'runtime.stop_failed', message: 'docker down' } } as any);
 
     const result = await handoverAgentRuntime(deps, INPUT);
@@ -468,7 +562,6 @@ describe('handoverAgentRuntime', () => {
     expect(runtime.stop).toHaveBeenCalledWith(INPUT.sourceRuntimeRef);
     expect(runtime.rename).not.toHaveBeenCalled();
     expect(runtime.discardCandidate).not.toHaveBeenCalled();
-    expect(redis.set).toHaveBeenCalledWith(restoreGateKey(CANDIDATE_SESSION), '1');
   });
 
   it('reports sourceStillRunning when the stop retries also fail after a retire failure', async () => {
@@ -482,16 +575,8 @@ describe('handoverAgentRuntime', () => {
     expect(result).toMatchObject({ ok: true, data: { sourceRetired: false, sourceStillRunning: true } });
   });
 
-  it('reports sourceStillRunning on a post-promotion failure when the source could not be stopped', async () => {
-    const { deps, runtime, redis } = makeDeps(log);
-    runtime.retire.mockResolvedValue({ ok: false, error: { code: 'runtime.stop_failed', message: 'docker down' } } as any);
-    runtime.stop.mockResolvedValue({ ok: false, error: { code: 'runtime.stop_failed', message: 'docker down' } } as any);
-    redis.set.mockRejectedValue(new Error('redis down'));
-    const result = await handoverAgentRuntime(deps, INPUT);
-    expect(result).toMatchObject({ ok: false, error: { stage: 'open_gate', promoted: true, sourceStillRunning: true } });
-  });
   it('rolls the container back to the staged name when the row update keeps failing after the rename', async () => {
-    const { deps, runtime, repository, redis } = makeDeps(log);
+    const { deps, runtime, repository } = makeDeps(log);
     repository.updateSession.mockImplementation(async (_id: string, update: { runtimeRef?: string }) => {
       if (update.runtimeRef === CANONICAL) throw new Error('row write failed');
     });
@@ -502,6 +587,5 @@ describe('handoverAgentRuntime', () => {
     expect(runtime.rename).toHaveBeenNthCalledWith(1, CANDIDATE_REF, CANONICAL);
     expect(runtime.rename).toHaveBeenLastCalledWith(CANONICAL, CANDIDATE_REF);
     expect(repository.updateSession).toHaveBeenCalledTimes(3);
-    expect(redis.set).not.toHaveBeenCalled();
   });
 });

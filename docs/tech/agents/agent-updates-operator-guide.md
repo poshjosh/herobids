@@ -4,15 +4,22 @@ How an agent is moved to the latest agent version without losing its workspace, 
 
 Related: [Agent runtime rollout guide](./agent-runtime-rollout-guide.md) (how to ship runtime changes), [Deploy](../../../infra/hetzner/docs/deploy.md) (the image pin and `release-agent-image.sh`), [File tools](./tools/file-tools.md) (workspace quota).
 
+> **KNOWN LIMITATIONS: two parts of the feature are DEFERRED and NOT built (owner decision 2026-12-01).**
+>
+> - **No automatic recovery of a paused agent (plan item P4).** An update pauses the agent. If the worker crashes or is redeployed while an update runs, the agent stays paused until the stale update row is failed (15 minutes, at worker start or by the hourly sweep), and a copy interrupted mid-transfer is never failed automatically. **Do not run updates during a worker deploy.** To recover a stuck agent, follow section 7, "Agent left paused". The Resume button is not hidden during an update, and after a held outcome (section 7) the user's own Resume works although an operator should check first.
+> - **No clean-up of the session swap (plan item F3).** After an update the agent's user still gets a "your agent is ready" message and one extra skill-usage record. It is not verified whether the agent's saved documents can overwrite files after an update, nor whether the start reconciler can launch a promoted session twice when the agent status is still `starting`. Check these on staging before a wide release.
+>
+> Acceptable for staging and a limited rollout with an operator on call. Ship P4 before the feature is offered to all users.
+
 ## 1. How an update works
 
-A user (or an API client) clicks **Update** on a running agent. The API records an update and the worker starts a second runtime for the same agent on the latest image, next to the current one. The new runtime has its own session and API key and does no work. The worker copies `/workspace` from the current runtime into it (Docker: archive API, container to container; Nomad: `tar` through the Nomad exec API, because the two allocations may be on different nodes). It reads a manifest of the workspace (relative path, size, sha256) before and after the copy, and the new runtime's manifest must match. If the two source manifests differ, the agent wrote files during the copy and the update fails with `agent.update_agent_busy`. A copy error is retried once. The current runtime is never paused or stopped before the switch, so a failure before the switch changes nothing for the agent.
+A user (or an API client) clicks **Update** on a running agent. The API records an update and the worker starts a second runtime for the same agent on the latest image, next to the current one. The new runtime has its own session and API key and does no work. The worker copies `/workspace` from the current runtime into it (Docker: archive API, container to container; Nomad: `tar` through the Nomad exec API, because the two allocations may be on different nodes). It reads a manifest of the workspace (relative path, size, sha256) before and after the copy, and the new runtime's manifest must match. If the two source manifests differ, the agent wrote files during the copy and the update fails with `agent.update_agent_busy`. A copy error is retried once. A busy result is not retried: the update stops, nothing is changed and the agent is resumed, and the user repeats the update later (the Update dialog tells users to update only an idle agent). The worker first pauses the agent with the same Pause a user has (reason `software_update`, requested by `system`), so it stops starting tasks, and the new runtime waits while the agent is paused. A short downtime is expected. A failure before the switch discards the new runtime and resumes the old one, so nothing changes for the agent. After the switch and the removal of the old runtime, the worker resumes the agent and the new runtime finishes its start-up.
 
 When the copy is verified, one database transaction ends the old session and makes the new one current. The old runtime is then removed (Docker: stopped and force-removed, then the new container is renamed to `herobids-agent-<agentId>`; Nomad: the old job `agent-<agentId>` is purged, and the new job keeps its own ID `agent-<agentId>-<8 hex>` for good). If a step after the switch fails, the worker runs a reverse handover from the new runtime onto the previous image. Prompt, settings, model policy, skills, credentials, memory, trading state, reminders and conversation history live in Postgres and Redis and are not touched. Running processes, browser state and actions already taken outside the platform are not carried over.
 
 Stop, Start, restart and relaunch (including `release-agent-image.sh --relaunch`) still discard the workspace. Only Update keeps it. On Docker, Stop keeps the stopped container until the next Start or the reconcile removes it.
 
-Only a running agent (running, starting, paused or unhealthy, anything with a current session) can be updated. A stopped or crashed agent is refused with `agent.update_not_running`. Cancel is possible until the switch. Start, Stop and Resume are refused while an update is active, and Delete checks for one first (a small race remains, plan section 13).
+Only an agent in the `active` state with a current session can be updated. A stopped, crashed, paused (by the user), starting or unhealthy agent is refused with `agent.update_not_running`. Cancel is possible until the switch. Start, Stop and Resume are refused while an update is active, and Delete checks for one first (a small race remains, plan section 13).
 
 ## 2. Image pin (required)
 
@@ -82,7 +89,7 @@ During an update the host (Docker) or the Nomad node holds two runtimes of one a
 
 ## 7. Failed update runbook (`update_failed`)
 
-An update that failed before the switch needs no action: the agent kept running on its current version, and the user sees a message with a code (`agent.update_workspace_too_large`, `agent.update_agent_busy`, `agent.update_workspace_transfer_failed`, `agent.update_handover_failed`, `agent.update_source_unreadable`, `agent.update_not_running`). The sweep removes any leftover candidate.
+An update that failed before the switch needs no action: the agent kept running on its current version, and the user sees a message with a code (`agent.update_workspace_too_large`, `agent.update_agent_busy`, `agent.update_workspace_transfer_failed`, `agent.update_handover_failed`, `agent.update_source_unreadable`, `agent.update_not_running`). The sweep removes any leftover candidate. One exception is `failure_reason = 'candidate_may_remain'` (state `update_failed`): the worker could not remove the candidate runtime, and the candidate starts working as soon as the agent is resumed, so the agent stays paused. Search the worker log for `operator_action_required` and `failed to discard candidate` (it names the candidate session and runtime), remove that candidate runtime by hand, confirm the current runtime is healthy, then Resume the agent.
 
 This runbook is for `update_failed`: a process crash after the switch committed, or a reverse handover that also failed. No automatic recovery exists for these, and the agent is not auto-resumed. Search worker logs for `operator_action_required` (the log field is `alert`), for example `docker compose logs worker | grep operator_action_required`. The same alert is also logged by the API at startup for a bad image pin and by the Nomad sweep for too many orphans, so read the message.
 
@@ -117,6 +124,33 @@ WHERE agent_id = '<agent-id>' AND status NOT IN ('stopped', 'crashed', 'standby'
 (f) Remove leftover runtimes by `runtime_ref`, only after a human confirms. Remove a held replaced runtime only after step (c) shows the current workspace intact. Never remove the current session's `runtime_ref`. Docker: `docker rm -f <runtime_ref>`. Nomad: `nomad job stop -purge -namespace herobids-agents <runtime_ref>`. This applies equally to unlabelled Docker containers and to canonical Nomad jobs or Docker containers left by a missed delete cleanup.
 
 Never delete `agent_updates` or `agent_runtime_sessions` rows, never delete workspace data, and do not hand-edit the update `state`. Shared infrastructure (a staging or production cluster) is changed only with the owner's approval.
+
+### Agent left paused (the deferred recovery, plan item P4)
+
+Use this when an agent shows as paused with the reason `software_update` and no update is actually running (a worker crash or redeploy during an update, or a held outcome above).
+
+(1) Find the agent and its latest update. Read-only:
+
+```sql
+SELECT a.id AS agent_id, a.status, a.pause_state,
+       u.id AS update_id, u.state AS update_state, u.failure_reason, u.updated_at
+FROM agents a
+LEFT JOIN agent_updates u ON u.agent_id = a.id
+  AND u.created_at = (SELECT max(created_at) FROM agent_updates WHERE agent_id = a.id)
+WHERE a.status = 'paused'
+  AND a.pause_state->>'reason' = 'software_update'
+  AND a.pause_state->>'requestedBy' = 'system';
+```
+
+(2) Read `update_state`.
+- `requested`, `starting_candidate`, `verifying`, `promoting`, `retiring`, or `transferring`, and `updated_at` is under 15 minutes old: an update may still be running. Wait, and check the worker log.
+- The same states, `updated_at` over 15 minutes old, no worker running the update (the worker was restarted): the worker's start-up sweep fails the row, and the hourly sweep does too, for every state except `transferring`. Restart the worker or wait up to 60 minutes. The sweep also removes the leftover candidate runtime.
+- `transferring`, stale: the sweep never fails it automatically (a long copy does not refresh `updated_at`). The agent cannot be resumed while the row is open, because Resume and Stop are refused during an update. This needs engineering. Last resort, with the owner's approval only: confirm no worker process is running the update, that the candidate runtime is removed (section 5.1 step (f)) and that the current runtime (the `source_session_id` one) is healthy with its workspace in place; then set the row to `failed` with `failure_reason = 'operator_cleared'`, and resume the agent through the normal Resume.
+- `failed` or `cancelled` (the update ended before the switch): the old runtime is still the current one. The user's Resume is safe. Resume it for them if they ask.
+- `done`: the update finished but the resume did not happen. Check that the current runtime is the new one, then Resume.
+- `update_failed`: a held outcome (crash after the switch, an unconfirmed promotion, a reverse handover that failed, or a runtime that may still be running). Do NOT Resume until the steps in this section (a) to (f) above show exactly one healthy current runtime and no stray old or candidate runtime.
+
+(3) Resume with the normal Resume (the agent page, or `POST /agents/<id>/resume` as the owner). Do not edit `agents.status` by hand.
 
 ## 8. No rollback window
 

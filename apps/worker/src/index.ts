@@ -447,7 +447,6 @@ const agentRuntimeLauncher = await (async () => {
     agentUpdateOrchestrator = new AgentUpdateOrchestrator({
       runtime: dockerAdapter,
       repository: agentRepo,
-      redis: redisClient,
       runtimeBackend,
       buildCandidateConfig: (candidateSessionId, updateShortId, image) =>
         sessionManager.buildUpdateCandidateConfig(candidateSessionId, updateShortId, image),
@@ -510,7 +509,6 @@ const agentRuntimeLauncher = await (async () => {
     agentUpdateOrchestrator = new AgentUpdateOrchestrator({
       runtime: nomadAdapter,
       repository: agentRepo,
-      redis: redisClient,
       runtimeBackend,
       buildCandidateConfig: (candidateSessionId, updateShortId, image) =>
         sessionManager.buildUpdateCandidateConfig(candidateSessionId, updateShortId, image),

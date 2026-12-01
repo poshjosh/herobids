@@ -59,6 +59,65 @@ export function createPauseStateTracker(options: PauseStateTrackerOptions): Paus
   };
 }
 
+export interface StartupPauseWaitDeps {
+  /** Reads `agents.status`. Null when the runtime has no DB access (never paused, same as the tracker). */
+  readStatus: (() => Promise<string | null>) | null;
+  sleep: (ms: number) => Promise<void>;
+  /** Sends the `starting` heartbeat. */
+  beat: () => Promise<void>;
+  isStopping: () => boolean;
+  /** Status poll cadence. */
+  pollIntervalMs: number;
+  /** Heartbeat cadence while waiting. */
+  heartbeatIntervalMs: number;
+  now?: () => number;
+  /** Called once, when the first read finds the agent paused (or unreadable). */
+  onWaiting: () => void;
+  /** Called once, when the wait ends because the agent is no longer paused. */
+  onReleased: () => void;
+  onReadError: (err: unknown) => void;
+}
+
+/**
+ * Start-up gate for a runtime whose agent is paused (software update: the
+ * candidate starts while the agent is paused and must do nothing until it is
+ * resumed). Returns `proceed` at once when the agent is not paused, so a normal
+ * start is unchanged. While paused it keeps sending `starting` heartbeats (the
+ * platform ignores them from a standby session, and needs the first one soon
+ * after promotion) and polls the status. A failed status read keeps waiting
+ * (fail closed). Returns `stopping` when shutdown begins.
+ */
+export async function waitWhileAgentPaused(deps: StartupPauseWaitDeps): Promise<'proceed' | 'stopping'> {
+  if (!deps.readStatus) return 'proceed';
+  const now = deps.now ?? Date.now;
+  let waiting = false;
+  let lastBeatAt = Number.NEGATIVE_INFINITY;
+  for (;;) {
+    if (deps.isStopping()) return 'stopping';
+    let paused: boolean;
+    try {
+      paused = (await deps.readStatus()) === PAUSED_AGENT_STATUS;
+    } catch (err) {
+      deps.onReadError(err);
+      paused = true;
+    }
+    if (!paused) {
+      if (waiting) deps.onReleased();
+      return 'proceed';
+    }
+    if (!waiting) {
+      waiting = true;
+      deps.onWaiting();
+    }
+    if (deps.isStopping()) return 'stopping';
+    if (now() - lastBeatAt >= deps.heartbeatIntervalMs) {
+      lastBeatAt = now();
+      await deps.beat();
+    }
+    await deps.sleep(deps.pollIntervalMs);
+  }
+}
+
 /** While paused, re-check status at min(normal tick interval, status poll interval). */
 export function resolvePausedTickDelay(requestedDelayMs: number, statusPollMs: number): number {
   return Math.min(requestedDelayMs, statusPollMs);

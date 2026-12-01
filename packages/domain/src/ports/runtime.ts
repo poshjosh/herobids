@@ -41,14 +41,9 @@ export interface RuntimeLaunchConfig {
   resources: RuntimeResourceProfile;
   /** Network to join (adapter-specific interpretation; Docker network name, Nomad network stanza, etc.). */
   network?: string;
-  /** `standby` starts the runtime with its restore gate closed (no ticks, messages or tools). Default `active`. */
-  mode?: RuntimeMode;
 }
 
-/** Runtime launch mode. A standby runtime stays gated until its restore gate is opened. */
-export type RuntimeMode = 'standby' | 'active';
-
-/** Launch config for a candidate runtime used by an agent update. Always starts in standby. */
+/** Launch config for a candidate runtime used by an agent update. */
 export interface RuntimeCandidateLaunchConfig extends RuntimeLaunchConfig {
   /** Short update identifier used to derive the candidate's runtime name. */
   updateShortId: string;
@@ -278,8 +273,8 @@ export interface RuntimePort {
    */
   trackRecoveredRuntime?(agentId: string, sessionId: string, runtimeRef: string): void;
   /**
-   * Start a candidate runtime for an agent update. The runtime starts in standby
-   * with its restore gate closed. `runtimeRef` in the handle is the candidate name.
+   * Start a candidate runtime for an agent update. The caller has paused the agent, and the runtime's
+   * start-up waits for the resume. `runtimeRef` in the handle is the candidate name.
    */
   startCandidate(
     config: RuntimeCandidateLaunchConfig,

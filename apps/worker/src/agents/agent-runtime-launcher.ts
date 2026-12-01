@@ -4,7 +4,6 @@ import type { AgentRepository, AgentDocumentsRepository } from '@herobids/db';
 import type {
   RuntimeCandidateLaunchConfig,
   RuntimeDescriptor,
-  RuntimeMode,
   RuntimePort,
   RuntimeResourceProfile,
   RuntimeStartupObservation,
@@ -69,8 +68,6 @@ export interface LauncherLaunchConfig {
     maxProcesses?: number;
     tempStorageMb?: number;
   };
-  /** `standby` starts the runtime gated (no ticks, messages or tools) until the handover opens it. */
-  mode?: RuntimeMode;
 }
 
 /**
@@ -427,8 +424,8 @@ export class AgentRuntimeLauncher {
   }
 
   /**
-   * Build the launch config for an update candidate. It carries the same env contract as a normal
-   * launch and starts in standby, so it stays gated until the handover opens it.
+   * Build the launch config for an update candidate. It carries the same env contract as a normal launch.
+   * The agent is paused while it starts, and its start-up waits for the resume.
    */
   buildCandidateConfig(config: CandidateLaunchInput): RuntimeCandidateLaunchConfig {
     if (!this.envConfig) {
@@ -443,7 +440,6 @@ export class AgentRuntimeLauncher {
       env,
       labels,
       resources,
-      mode: 'standby',
       agentConfig,
       toolPolicy,
     };
@@ -468,7 +464,6 @@ export class AgentRuntimeLauncher {
       env,
       labels,
       resources,
-      mode: config.mode,
     });
 
     if (!portResult.ok) {
