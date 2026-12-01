@@ -197,7 +197,7 @@ describe('failure messages', () => {
 
   it.each([
     ['agent.update_workspace_too_large', 'Your workspace is over the size limit for updates. Remove some files and try again.'],
-    ['agent.update_agent_busy', 'Your agent was busy while we copied its workspace, so the copy may be incomplete. Nothing was changed and your agent is still running on its current version. Make sure your agent is idle, then try the update again.'],
+    ['agent.update_agent_busy', 'Your agent was busy while we copied its workspace, so the copy may be incomplete. Nothing was changed and your agent is still running on its current version. If your agent is working on a task, wait until it finishes, then try the update again. An update while it is busy may fail and need to be repeated.'],
     ['agent.update_workspace_transfer_failed', "We couldn't copy your workspace to the new version. Nothing was changed and your agent is still running on its current version. Try again in a few minutes."],
     ['agent.update_not_running', "Your agent isn't active, so it couldn't be updated. Nothing was changed. Start or resume it, then update."],
   ])('shows the fixed message for %s when the record carries no numbers', (code, text) => {
@@ -407,7 +407,7 @@ describe('dismissed update without browser storage', () => {
 describe('update copy', () => {
   it('has the exact idle note in English', () => {
     expect(enMessages['agents.update.idleNote']).toBe(
-      'Make sure your agent is idle before updating. Work it does during the update may not be carried over.',
+      'If your agent is working on a task, wait until it finishes before updating. An update while it is busy may fail and need to be repeated.',
     );
   });
 

@@ -143,6 +143,8 @@ export interface RuntimeError {
 export const RUNTIME_ERROR_CODES = {
   LAUNCH_FAILED: 'runtime.launch_failed',
   STOP_FAILED: 'runtime.stop_failed',
+  /** A stopped runtime's allocation did not exit in time, so it may still be shutting down. Retrying cannot prove otherwise. */
+  STOP_TIMEOUT: 'runtime.stop_timeout',
   KILL_FAILED: 'runtime.kill_failed',
   INSPECT_FAILED: 'runtime.inspect_failed',
   LIST_FAILED: 'runtime.list_failed',

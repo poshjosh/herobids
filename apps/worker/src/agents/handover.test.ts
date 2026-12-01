@@ -575,6 +575,21 @@ describe('handoverAgentRuntime', () => {
     expect(result).toMatchObject({ ok: true, data: { sourceRetired: false, sourceStillRunning: true } });
   });
 
+  it('retire times out after promotion: not retried, no fallback stop, sourceStillRunning true, result ok', async () => {
+    const { deps, runtime } = makeDeps(log);
+    runtime.retire.mockResolvedValue({ ok: false, error: { code: 'runtime.stop_timeout', message: 'did not exit' } } as any);
+
+    const result = await handoverAgentRuntime(deps, INPUT);
+
+    expect(result).toEqual({
+      ok: true,
+      data: { candidateSessionId: CANDIDATE_SESSION, runtimeRef: CANDIDATE_REF, imageRef: IMAGE_REF, imageDigest: DIGEST, sourceRetired: false, sourceStillRunning: true },
+    });
+    expect(runtime.retire).toHaveBeenCalledTimes(1);
+    expect(runtime.stop).not.toHaveBeenCalled();
+    expect(runtime.rename).not.toHaveBeenCalled();
+  });
+
   it('rolls the container back to the staged name when the row update keeps failing after the rename', async () => {
     const { deps, runtime, repository } = makeDeps(log);
     repository.updateSession.mockImplementation(async (_id: string, update: { runtimeRef?: string }) => {

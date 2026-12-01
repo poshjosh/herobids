@@ -374,10 +374,25 @@ export async function handoverAgentRuntime(
   // stop; if that fails too, the sweep finishes the job.
   let sourceRetired = false;
   await gate('retire');
+  // A timeout means the old allocation may still be shutting down. A retry cannot prove otherwise, and the
+  // fallback stop would succeed on Nomad (a purge) and wrongly report the source as gone.
+  let retireTimedOut = false;
   const retireError = await attemptWithRetries(async () => {
-    expectOk(await runtime.retire(sourceRuntimeRef));
+    if (retireTimedOut) return;
+    const retired = await runtime.retire(sourceRuntimeRef);
+    if (!retired.ok && retired.error.code === RUNTIME_ERROR_CODES.STOP_TIMEOUT) {
+      retireTimedOut = true;
+      return;
+    }
+    expectOk(retired);
   });
-  if (retireError === null) {
+  if (retireTimedOut) {
+    sourceStillRunning = true;
+    logger.error(
+      { alert: 'operator_action_required', agentId, sourceSessionId, sourceRuntimeRef, code: RUNTIME_ERROR_CODES.STOP_TIMEOUT },
+      'source did not exit in time after promotion; agent stays paused',
+    );
+  } else if (retireError === null) {
     sourceRetired = true;
   } else {
     logger.error({ agentId, sourceSessionId, sourceRuntimeRef }, 'source retire failed after promotion');

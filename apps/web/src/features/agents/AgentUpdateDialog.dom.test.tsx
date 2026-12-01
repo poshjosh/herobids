@@ -97,7 +97,7 @@ describe('AgentUpdateDialog confirmation', () => {
     expect(within(dialog).getByText(text('agents.update.downtime'))).toBeTruthy();
     expect(within(dialog).getByText(text('agents.update.unchanged'))).toBeTruthy();
     expect(within(dialog).getByText(
-      'Make sure your agent is idle before updating. Work it does during the update may not be carried over.',
+      'If your agent is working on a task, wait until it finishes before updating. An update while it is busy may fail and need to be repeated.',
     )).toBeTruthy();
   });
 

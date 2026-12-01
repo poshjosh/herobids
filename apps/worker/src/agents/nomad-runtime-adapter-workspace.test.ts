@@ -105,14 +105,22 @@ interface FakeNomad {
   calls: Array<{ path: string; method: string; body?: string }>;
 }
 
-/** Fake Nomad HTTP API that returns the given allocations per job and accepts writes. */
+/**
+ * Fake Nomad HTTP API that returns the given allocations per job and accepts writes. A purged job's allocations
+ * report `complete` afterwards, as Nomad does once the allocation has exited.
+ */
 function fakeNomad(allocationsByJob: Record<string, Array<{ ID: string; ClientStatus: string }>>): FakeNomad {
   const calls: FakeNomad['calls'] = [];
+  const purged = new Set<string>();
   const request = vi.fn(async (path: string, options: { method: string; body?: string }) => {
     calls.push({ path, method: options.method, body: options.body });
+    if (options.method === 'DELETE') {
+      purged.add(decodeURIComponent(path.split('/v1/job/')[1]!.split('?')[0]!));
+    }
     if (options.method === 'GET' && path.includes('/allocations')) {
       const jobId = decodeURIComponent(path.split('/v1/job/')[1]!.split('/allocations')[0]!);
-      return jsonResponse(allocationsByJob[jobId] ?? [], 200);
+      const allocations = allocationsByJob[jobId] ?? [];
+      return jsonResponse(purged.has(jobId) ? allocations.map((a) => ({ ...a, ClientStatus: 'complete' })) : allocations, 200);
     }
     return jsonResponse({}, 200);
   });
@@ -565,12 +573,16 @@ describe('NomadRuntimeAdapter candidate readiness', () => {
   /** Fake Nomad whose candidate allocation reports the given client statuses, one per poll, then repeats the last. */
   function nomadWithCandidateStatuses(statuses: string[]): FakeNomad & { allocationPolls: () => number } {
     let polls = 0;
+    let purged = false;
     const calls: FakeNomad['calls'] = [];
     const request = vi.fn(async (path: string, options: { method: string; body?: string }) => {
       calls.push({ path, method: options.method, body: options.body });
+      if (options.method === 'DELETE') purged = true;
       if (options.method === 'GET' && path.includes('/allocations')) {
-        const status = statuses[Math.min(polls, statuses.length - 1)]!;
-        polls += 1;
+        // Once purged, the allocation ends; the next start-up goes back to the scripted statuses.
+        const status = purged ? 'complete' : statuses[Math.min(polls, statuses.length - 1)]!;
+        if (!purged) polls += 1;
+        else purged = false;
         return jsonResponse([{ ID: CANDIDATE_ALLOC, ClientStatus: status }], 200);
       }
       return jsonResponse({}, 200);
@@ -684,12 +696,17 @@ describe('NomadRuntimeAdapter candidate readiness failures', () => {
   function nomadWith(allocations: Array<{ ID: string; ClientStatus: string }>, failPurges = 0) {
     const calls: FakeNomad['calls'] = [];
     let purgesSeen = 0;
+    let purged = false;
     const request = vi.fn(async (path: string, options: { method: string; body?: string }) => {
       calls.push({ path, method: options.method, body: options.body });
-      if (options.method === 'GET' && path.includes('/allocations')) return jsonResponse(allocations, 200);
+      // A purged job's allocation ends, so the exit wait after a successful purge sees it terminal.
+      if (options.method === 'GET' && path.includes('/allocations')) {
+        return jsonResponse(purged ? allocations.map((a) => ({ ...a, ClientStatus: 'complete' })) : allocations, 200);
+      }
       if (options.method === 'DELETE') {
         purgesSeen += 1;
         if (purgesSeen <= failPurges) return jsonResponse({}, 500);
+        purged = true;
       }
       return jsonResponse({}, 200);
     });
@@ -844,5 +861,150 @@ describe('NomadRuntimeAdapter candidate readiness failures', () => {
     await adapter.startCandidate(candidateConfig(TAG_IMAGE));
 
     expect((exec.mock.calls[0] as unknown as [NomadExecOptions])[0].timeoutMs).toBe(2_000);
+  });
+});
+
+describe('NomadRuntimeAdapter waits for a purged job to exit', () => {
+  const POLL_MS = adapterBase.candidateReadyPollIntervalMs;
+  // The adapter's bound is 30 s. The tests advance past it by a margin rather than import an internal constant.
+  const PAST_WAIT_BOUND_MS = 31_000;
+  const purgeAndWait = [
+    ['retire', SOURCE_JOB, (adapter: NomadRuntimeAdapter) => adapter.retire(SOURCE_JOB)],
+    ['discardCandidate', CANDIDATE_JOB, (adapter: NomadRuntimeAdapter) => adapter.discardCandidate(CANDIDATE_JOB)],
+  ] as const;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /**
+   * Fake Nomad. `afterPurge` is what the allocations lookup answers once the purge has been accepted, one entry per
+   * poll with the last one repeating: a list of client statuses, `'none'` for an empty list, or `'404'`.
+   * A failing purge answers 500 and the allocation stays running.
+   */
+  function nomadAfterPurge(afterPurge: Array<string | 'none' | '404'>, options: { purgeStatus?: number } = {}) {
+    const calls: FakeNomad['calls'] = [];
+    let purged = false;
+    let polls = 0;
+    const request = vi.fn(async (path: string, requestOptions: { method: string; body?: string }) => {
+      calls.push({ path, method: requestOptions.method, body: requestOptions.body });
+      if (requestOptions.method === 'DELETE') {
+        const status = options.purgeStatus ?? 200;
+        if (status === 200) purged = true;
+        return jsonResponse({}, status);
+      }
+      if (requestOptions.method === 'GET' && path.includes('/allocations')) {
+        if (!purged) return jsonResponse([{ ID: 'alloc-old', ClientStatus: 'running' }], 200);
+        const step = afterPurge[Math.min(polls, afterPurge.length - 1)]!;
+        polls += 1;
+        if (step === '404') return new Response(null, { status: 404 });
+        if (step === 'none') return jsonResponse([], 200);
+        return jsonResponse([{ ID: 'alloc-old', ClientStatus: step }], 200);
+      }
+      return jsonResponse({}, 200);
+    });
+    return {
+      request,
+      calls,
+      allocationLookups: () => calls.filter((c) => c.method === 'GET' && c.path.includes('/allocations')).length,
+    };
+  }
+
+  describe.each(purgeAndWait)('%s', (_name, job, run) => {
+    it('waits while the allocation is running and returns ok once it is terminal', async () => {
+      const nomad = nomadAfterPurge(['running', 'running', 'complete']);
+      const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+
+      const pending = run(adapter);
+      let settled = false;
+      void pending.then(() => { settled = true; });
+
+      await vi.advanceTimersByTimeAsync(POLL_MS);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(POLL_MS);
+      const result = await pending;
+
+      expect(result.ok).toBe(true);
+      expect(nomad.allocationLookups()).toBe(3);
+    });
+
+    it.each(['failed', 'lost'])('treats a %s allocation as exited', async (status) => {
+      const nomad = nomadAfterPurge([status]);
+      const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+      expect((await run(adapter)).ok).toBe(true);
+    });
+
+    it.each([['an empty allocation list', 'none'], ['a 404 on the allocation lookup', '404']] as const)(
+      'treats %s after a successful purge as gone',
+      async (_label, answer) => {
+        const nomad = nomadAfterPurge([answer]);
+        const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+        expect((await run(adapter)).ok).toBe(true);
+      },
+    );
+
+    it.each(['pending', 'unknown'])('counts a %s allocation as alive and returns STOP_TIMEOUT at the deadline', async (status) => {
+      const nomad = nomadAfterPurge([status]);
+      const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+
+      const pending = run(adapter);
+      await vi.advanceTimersByTimeAsync(PAST_WAIT_BOUND_MS);
+      const result = await pending;
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.STOP_TIMEOUT);
+    });
+
+    it('returns STOP_TIMEOUT with the job ID only when the allocation is still running at the timeout', async () => {
+      const nomad = nomadAfterPurge(['running']);
+      const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+
+      const pending = run(adapter);
+      await vi.advanceTimersByTimeAsync(PAST_WAIT_BOUND_MS);
+      const result = await pending;
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error.code).toBe(RUNTIME_ERROR_CODES.STOP_TIMEOUT);
+        expect(result.error.message).toContain(job);
+      }
+      // Bounded: polling stops at the deadline instead of continuing.
+      const lookupsAtTimeout = nomad.allocationLookups();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(nomad.allocationLookups()).toBe(lookupsAtTimeout);
+    });
+
+    it('keeps waiting through a failing allocation lookup and succeeds once it recovers', async () => {
+      const nomad = nomadAfterPurge(['complete']);
+      let failures = 1;
+      const inner = nomad.request.getMockImplementation()!;
+      nomad.request.mockImplementation(async (path: string, options: { method: string; body?: string }) => {
+        if (options.method === 'GET' && path.includes('/allocations') && nomad.calls.some((c) => c.method === 'DELETE') && failures-- > 0) {
+          return jsonResponse({}, 500);
+        }
+        return inner(path, options);
+      });
+      const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+
+      const pending = run(adapter);
+      await vi.advanceTimersByTimeAsync(POLL_MS);
+      expect((await pending).ok).toBe(true);
+    });
+
+    it('does not treat an empty allocation list as gone when the purge itself failed', async () => {
+      const nomad = nomadAfterPurge(['none'], { purgeStatus: 500 });
+      const adapter = buildAdapter(nomad as unknown as FakeNomad, execProbeSeam());
+
+      const result = await run(adapter);
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.STOP_FAILED);
+      // The allocations were never consulted, so a failed purge cannot be mistaken for a finished one.
+      expect(nomad.allocationLookups()).toBe(0);
+    });
   });
 });

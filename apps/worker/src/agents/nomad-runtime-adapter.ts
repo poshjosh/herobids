@@ -226,6 +226,15 @@ const TERMINAL_ALLOCATION_STATUSES: ReadonlySet<string> = new Set(['failed', 'co
 /** A candidate that was not ready is purged, and the purge is tried once more if it fails. */
 const CANDIDATE_PURGE_ATTEMPTS = 2;
 
+/**
+ * How long `retire` and `discardCandidate` wait for a purged job's allocations to reach a terminal state.
+ * The purge only asks Nomad to stop the job. Nomad sends SIGTERM and its kill_timeout (5 s by default) starts at
+ * that moment, after which the task is killed, so the agent's 8 s shutdown drain is cut off at about 5 s. This repo
+ * sets no kill_timeout or shutdown_delay in the job spec. 30 s is a margin over that, not 8 + 5. An allocation that
+ * is still alive after that is reported as `runtime.stop_timeout` rather than waited on forever.
+ */
+const ALLOCATION_EXIT_TIMEOUT_MS = 30_000;
+
 type CandidateReadiness =
   | { kind: 'ready' }
   | { kind: 'waiting'; reason: string }
@@ -1111,9 +1120,12 @@ export class NomadRuntimeAdapter implements RuntimePort {
   private async purgeCandidateWithRetry(jobId: string): Promise<boolean> {
     for (let attempt = 1; attempt <= CANDIDATE_PURGE_ATTEMPTS; attempt++) {
       if (attempt > 1) await sleep(this.config.candidateReadyPollIntervalMs);
-      const discarded = await this.discardCandidate(jobId);
-      if (discarded.ok) return true;
-      logger.error({ jobId, attempt, code: discarded.error.code }, 'Failed to purge update candidate that was not ready');
+      const purged = await this.purgeJob(jobId);
+      if (purged.ok) {
+        // Waited once, outside the loop: a purge that worked is not retried because the allocation is slow to exit.
+        return (await this.awaitAllocationsExited(jobId)).ok;
+      }
+      logger.error({ jobId, attempt, code: purged.error.code }, 'Failed to purge update candidate that was not ready');
     }
     return false;
   }
@@ -1280,11 +1292,15 @@ export class NomadRuntimeAdapter implements RuntimePort {
   }
 
   /**
-   * Nomad keeps no retired job: the replaced job is purged. Rollback copies the workspace back from the
+   * Nomad keeps no retired job: the replaced job is purged, and this returns only once its allocations have
+   * exited, so the old runtime cannot run its shutdown after the agent is resumed. Rollback copies the workspace back from the
    * promoted job into a fresh candidate on the previous digest, so the old job is not needed.
    */
   async retire(runtimeRef: string): Promise<Result<void, RuntimeError>> {
-    return this.stop(runtimeRef);
+    const stopped = await this.stop(runtimeRef);
+    // A failed purge says nothing about the allocation, so an empty list is only trusted after a successful one.
+    if (!stopped.ok) return stopped;
+    return this.awaitAllocationsExited(toJobId(runtimeRef));
   }
 
   /**
@@ -1336,8 +1352,9 @@ export class NomadRuntimeAdapter implements RuntimePort {
   }
 
   /**
-   * Purge a candidate job. Refuses any non-candidate ID, so a stale or mistaken ref can
-   * never purge the live agent. A missing job counts as already discarded.
+   * Purge a candidate job and wait for its allocations to exit. Refuses any non-candidate ID, so a stale or
+   * mistaken ref can never purge the live agent. A missing job counts as already discarded. A timeout is an error:
+   * the candidate may still be shutting down, so the caller must not treat it as gone.
    */
   async discardCandidate(runtimeRef: string): Promise<Result<void, RuntimeError>> {
     const jobId = toJobId(runtimeRef);
@@ -1347,6 +1364,14 @@ export class NomadRuntimeAdapter implements RuntimePort {
         message: `Refusing to discard non-candidate job ${jobId}`,
       });
     }
+    const purged = await this.purgeJob(jobId);
+    if (!purged.ok) return purged;
+    const exited = await this.awaitAllocationsExited(jobId);
+    if (exited.ok) logger.info({ jobId }, 'Update candidate discarded');
+    return exited;
+  }
+
+  private async purgeJob(jobId: string): Promise<Result<void, RuntimeError>> {
     try {
       const response = await this.nomadRequest(this._jobPath(jobId, { purge: 'true' }), {
         method: 'DELETE',
@@ -1358,7 +1383,6 @@ export class NomadRuntimeAdapter implements RuntimePort {
           response.status,
         );
       }
-      logger.info({ jobId }, 'Update candidate discarded');
       return ok(undefined);
     } catch (error) {
       return err({
@@ -1366,6 +1390,37 @@ export class NomadRuntimeAdapter implements RuntimePort {
         message: error instanceof Error ? error.message : 'Candidate discard failed',
       });
     }
+  }
+
+  /**
+   * Polls a purged job until none of its allocations can still run. Nomad keeps the allocations of a purged job
+   * queryable until garbage collection and answers an empty list (or 404) once they are gone, so both an empty
+   * list and all-terminal statuses count as exited. Lookup errors are retried until the deadline. On timeout the
+   * message carries IDs only, never Nomad's response text.
+   */
+  private async awaitAllocationsExited(jobId: string): Promise<Result<void, RuntimeError>> {
+    const intervalMs = this.config.candidateReadyPollIntervalMs;
+    const deadline = Date.now() + ALLOCATION_EXIT_TIMEOUT_MS;
+    let lastReason: string;
+    for (;;) {
+      try {
+        const alive = (await this.fetchJobAllocations(jobId)).filter(
+          (alloc) => !TERMINAL_ALLOCATION_STATUSES.has(alloc.ClientStatus),
+        );
+        if (alive.length === 0) return ok(undefined);
+        lastReason = `${alive.length} allocation(s) not terminal`;
+      } catch (error) {
+        lastReason = error instanceof Error ? error.message : String(error);
+      }
+      if (Date.now() + intervalMs > deadline) break;
+      await sleep(intervalMs);
+    }
+    logger.error({ jobId, timeoutMs: ALLOCATION_EXIT_TIMEOUT_MS, reason: lastReason }, 'Purged Nomad job did not exit in time');
+    return err({
+      code: RUNTIME_ERROR_CODES.STOP_TIMEOUT,
+      message: `Allocations of Nomad job ${jobId} did not exit within ${ALLOCATION_EXIT_TIMEOUT_MS}ms`,
+      context: { jobId, timeoutMs: ALLOCATION_EXIT_TIMEOUT_MS },
+    });
   }
 
   /**

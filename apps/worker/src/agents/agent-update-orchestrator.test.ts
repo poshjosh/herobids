@@ -954,6 +954,20 @@ describe('AgentUpdateOrchestrator pause during an update', () => {
     expectOperatorAlert(updateId, 'source_still_running');
   });
 
+  it('keeps the agent paused and alerts the operator when the old allocation did not exit in time', async () => {
+    ctx.runtime.retire.mockImplementation((async () => ({ ok: false as const, error: { code: 'runtime.stop_timeout', message: 'did not exit' } })) as never);
+    const updateId = await request();
+
+    const final = await ctx.orchestrator.executeUpdate(updateId);
+
+    expect(final?.state).toBe('done');
+    expect(final?.meta?.['sourceStillRunning']).toBe(true);
+    expect(ctx.runtime.stop).not.toHaveBeenCalled();
+    expectStillPausedByUpdate();
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+    expectOperatorAlert(updateId, 'source_still_running');
+  });
+
   it('resumes the agent when the old runtime was stopped though it could not be removed', async () => {
     ctx.runtime.retire.mockImplementation((async () => ({ ok: false as const, error: { code: 'docker.retire_failed', message: 'docker down' } })) as never);
 
