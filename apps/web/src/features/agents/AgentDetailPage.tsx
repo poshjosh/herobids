@@ -16,6 +16,10 @@ import { NotificationsBlock } from '../notifications/NotificationsBlock.js';
 import { AgentEvaluations } from './AgentEvaluations.js';
 import { AgentDeleteDialog } from './AgentDeleteDialog.js';
 import { ChildAgentAllowanceCard } from './ChildAgentAllowanceCard.js';
+import { AgentUpdateDialog } from './AgentUpdateDialog.js';
+import { AgentUpdateNotice } from './AgentUpdateNotice.js';
+import { formatImageVersion, updateActionLabelId } from './agent-update.js';
+import { useAgentUpdate } from './useAgentUpdate.js';
 import { useSession } from '../../app/providers/SessionProvider.js';
 import { getToken } from '../../lib/session.js';
 
@@ -50,6 +54,7 @@ export function AgentDetails({ agentId }: { agentId: string }) {
 
   const [isEditing, setIsEditing] = useState(false);
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
+  const [isUpdateDialogOpen, setIsUpdateDialogOpen] = useState(false);
   const [activePromptTab, setActivePromptTab] = useState<'judgeSystem' | 'scoutSystem' | 'userContext' | 'judgeUserContext' | 'hybridSystem'>('judgeSystem');
   const [expandedArtifactId, setExpandedArtifactId] = useState<string | null>(null);
 
@@ -280,6 +285,8 @@ export function AgentDetails({ agentId }: { agentId: string }) {
   });
   const startupFailureReason = latestStartupFailureReason(sessionsQuery.data);
 
+  // Until the agent loads, 'stopped' keeps the update status unfetched.
+  const agentUpdate = useAgentUpdate(id, { agentStatus: agent?.status ?? 'stopped' });
 
   if (query.isLoading) return <LoadingRows count={5} />;
   if (query.isError) return <ErrorState message={localizeApiError(intl, query.error, 'common.errorTitle')} onRetry={() => void query.refetch()} />;
@@ -321,6 +328,23 @@ export function AgentDetails({ agentId }: { agentId: string }) {
                 {intl.formatMessage({ id: 'agents.detail.resume' })}
               </Button>
             )}
+            {agentUpdate.action !== 'hidden' && (
+              <>
+                <Button
+                  variant="secondary"
+                  onClick={() => setIsUpdateDialogOpen(true)}
+                  disabled={agentUpdate.action === 'blocked'}
+                  aria-describedby={agentUpdate.action === 'blocked' ? 'agent-update-blocked' : undefined}
+                >
+                  {intl.formatMessage({ id: updateActionLabelId(agentUpdate.action) })}
+                </Button>
+                {agentUpdate.action === 'blocked' && (
+                  <span id="agent-update-blocked" style={{ alignSelf: 'center', fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>
+                    {intl.formatMessage({ id: agentUpdate.blockedMessageId })}
+                  </span>
+                )}
+              </>
+            )}
             {canStop && (
               <Button variant="danger" title={intl.formatMessage({ id: 'agents.detail.stopTooltip' })} onClick={() => stopMutation.mutate()} disabled={stopMutation.isPending}>
                 {stopMutation.isPending ? intl.formatMessage({ id: 'agents.detail.stopping' }) : intl.formatMessage({ id: 'agents.detail.stop' })}
@@ -346,6 +370,10 @@ export function AgentDetails({ agentId }: { agentId: string }) {
         />
       )}
 
+      {isUpdateDialogOpen && (
+        <AgentUpdateDialog controller={agentUpdate} onClose={() => setIsUpdateDialogOpen(false)} />
+      )}
+
       {isEditing && (
         <EditAgentModal
           agentId={id!}
@@ -358,6 +386,7 @@ export function AgentDetails({ agentId }: { agentId: string }) {
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
         {runtimeAlert && <ErrorBanner message={runtimeAlert} />}
         {lifecycleError && <ErrorBanner message={localizeApiError(intl, lifecycleError, 'common.errorTitle')} />}
+        <AgentUpdateNotice controller={agentUpdate} dismissible />
 
         <Card>
           <div style={{ display: 'flex', gap: '24px', flexWrap: 'wrap' }}>
@@ -367,6 +396,24 @@ export function AgentDetails({ agentId }: { agentId: string }) {
             )}
             {!agent.activeSession && startupFailureReason && (
               <KV label={intl.formatMessage({ id: 'agents.detail.startupFailure' })} value={intl.formatMessage({ id: STARTUP_FAILURE_MESSAGE_IDS[startupFailureReason] })} />
+            )}
+            {agentUpdate.status?.updateAllowed && (
+              <KV
+                label={intl.formatMessage({ id: 'agents.update.version' })}
+                value={(
+                  <>
+                    <span style={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                      {formatImageVersion(agentUpdate.status.currentImageRef, agentUpdate.status.currentImageDigest)
+                        ?? intl.formatMessage({ id: 'agents.update.versionUnknown' })}
+                    </span>
+                    {agentUpdate.action === 'update' && (
+                      <span style={{ marginInlineStart: '8px', fontSize: '0.75rem', color: 'var(--color-brand)' }}>
+                        {intl.formatMessage({ id: 'agents.update.available' })}
+                      </span>
+                    )}
+                  </>
+                )}
+              />
             )}
             <KV label={intl.formatMessage({ id: 'common.created' })} value={<RelativeTime timestamp={agent.createdAt} />} />
             <KV label={intl.formatMessage({ id: 'common.updated' })} value={<RelativeTime timestamp={agent.updatedAt} />} />

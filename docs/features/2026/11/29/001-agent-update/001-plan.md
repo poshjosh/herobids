@@ -126,6 +126,8 @@ Every failure before promotion says what happened, whether anything changed, and
 | `agent.update_workspace_transfer_failed` | Copy or candidate check failed after the automatic retry | "We couldn't copy your workspace to the new version. Nothing was changed and your agent is still running on its current version. Try again in a few minutes." |
 | `agent.update_not_running` | Source stopped or crashed during the update, or was never running | "Your agent stopped during the update, so nothing was changed. Start it again, then update." |
 
+The orchestrator records `workspaceBytes` and `workspaceLimitBytes` in the update row's `meta` when it refuses a workspace for its size (the pre-copy check against the worker's quota), and the API returns them for that failure only (section 6.2). The web app writes whole megabytes into `{size}` (rounded up) and `{limit}` (rounded down), so a refused workspace never reads as within the limit. When either number is absent, it shows the message without numbers: "Your workspace is over the size limit for updates. Remove some files and try again." The Nomad manifest cap knows only the cap, and a size error raised during the transfer is mapped to `agent.update_handover_failed` today (Outstanding Issues, Item 5).
+
 The confirm dialog also says: "Make sure your agent is idle before updating. Work it does during the update may not be carried over."
 
 Busy is not retried automatically, because a busy agent usually stays busy. Transfer errors are retried once.
@@ -178,9 +180,11 @@ Never delete `agent_updates` or `agent_runtime_sessions` rows, never delete work
 
 Under the existing agents routes (`apps/api/src/routes/agents.ts`, next to the lifecycle routes):
 
-- `GET` update status: current digest, latest digest, `updateAvailable`, `updateAllowed` (false for stopped or crashed agents, with `updateBlockedReason: 'agent.update_not_running'`), and the active or last update.
+- `GET` update status: current digest, latest digest, `updateAvailable`, `updateAllowed` (false for stopped or crashed agents, with `updateBlockedReason: 'agent.update_not_running'`), and `update`: the active update, else the agent's latest one, else `null`. A reload in the middle of an update, or a failure that ended while the page was closed, can then show progress or the outcome (`AgentRepository.getActiveOrLatestAgentUpdate`).
 - `POST` start an update: idempotent. Returns the active update if one exists.
-- `GET` update record by ID, for progress.
+- `GET` update record by ID, for progress. `POST .../cancel` returns the cancelled record.
+
+Every route that returns an update (the status `update`, POST start, GET by ID, cancel) returns the same allow-listed DTO, never the table row: `{ id, agentId, state, failureReason, createdAt, updatedAt, finishedAt, workspaceBytes?, workspaceLimitBytes? }`. `meta`, session IDs, image refs and digests, and `transferredBytes` stay server-side. `workspaceBytes` and `workspaceLimitBytes` are returned only when `failureReason` is `agent.update_workspace_too_large` and the worker recorded them in `meta` (section 5.2). `failureReason` is a bounded code, never runtime error text.
 
 Authorization is per owner, as for lifecycle routes. Errors use the existing `agent.*` error-code convention.
 
@@ -196,7 +200,7 @@ Lifecycle service: add `updateAgent` in `apps/api/src/services/agent-lifecycle-s
 ### 6.4 Web
 
 - `AgentDetailPage.tsx` and `AgentQuickActions.tsx` in `apps/web/src/features/agents/`: one shared hook and one confirmation dialog. The dialog shows the current and new version, whether the workspace carries over, expected downtime, and what does not change.
-- Progress comes from the update record. Show the short image digest on the agent detail page.
+- Progress comes from the update record, polled every 2 seconds for the first 30 seconds, every 5 seconds until 5 minutes, then every 15 seconds, up to a ceiling of 30 minutes. After the ceiling the page stops polling and says the update is taking longer than expected and to check back later (the update keeps running). A 404 on the record shows "update not found" and offers to start over. A page that loads while an update is active (status `update`) follows it. A recent failed or rolled-back update (under 24 hours) from the status is shown once and can be dismissed (remembered per update ID for the browser session). A finished success is never restored from the status. Show the short image digest on the agent detail page.
 - Relaunch wording that implies the workspace is kept must change. Only the update path claims that.
 - Update lifecycle help strings.
 
@@ -321,7 +325,7 @@ Status: all decisions below are recommended defaults, approved for planning. Imp
 2. **Done (commit 89eb1b7a).** Docker handover: candidate start in standby, container-to-container copy, promotion, retirement, and rollback. Include restore-gate and round-trip tests.
 3. **Done (commit a4f11f1c, running-only change uncommitted).** Update record, lifecycle service, row-lock guards (`SELECT ... FOR UPDATE` on the agent row, taken by Start, Stop, Resume and update creation), running-only check (Q4), and reverse handover on Docker. Route tests cover the guards, cancel, GET by ID, POST idempotency, the `agent.update_not_running` refusal, and GET `updateAllowed`. Docker reconcile deletes only canonical `exited`/`dead` containers, skips agents with a non-terminal update, and treats `paused` as live. Known gap: the Delete guard (section 13).
 4. **In progress (uncommitted).** Nomad: the exec transfer (T2, Q3) with a byte cap and the workspace manifest are implemented. Purge-on-promotion (option A), retire, rename tracking, reverse handover, and candidate job recognition are implemented, and the Nomad suites pass. Still open: a round trip on a disposable local Linux Nomad (never the `herobids-nomad-dev` cluster on port 4646), including the busy case. Freeze and thaw are removed from the design (section 8.2). The busy check and single-retry behaviour (section 5) apply to both backends.
-5. **PENDING.** Web check-for-updates and Update flow, shared between detail page and quick actions.
+5. **DONE.** Web check-for-updates and Update flow, shared between detail page and quick actions.
 6. **Done (uncommitted).** `release-agent-image.sh --relaunch` refuses unless `--discard-workspaces` is passed, and the prompt path does not relaunch without it. Documented in `infra/hetzner/docs/deploy.md`.
 7. **PENDING.** Documentation: lifecycle help strings, `CHANGELOG.md` (updates keep the workspace; relaunch still discards it until step 6), and operator notes for the new limits.
 
@@ -366,7 +370,7 @@ Nothing below has been implemented. Implementation starts only after the user gi
 - Unlabelled containers (no session label) are never reclaimed by the sweep. They have no session to match against an update, and no safe discard rule exists for them in v1. Remove them by hand after checking the runtime_ref, as in section 5.1 step (f). This is a documented gap, not a silent leak.
 - Stopped and crashed agents cannot be updated on either backend (Q4). Docker reconcile deletes only the canonical container when it is `exited` or `dead` and no update is in flight for that agent. Paused (frozen source) and candidate containers are never deleted by reconcile. Superseded containers are removed by the sweep (section 7), and held `update_failed` containers are left for the operator. Stopped containers hold the raw API key in env, which is why they are removed.
 - Known gap: the Delete guard in `DELETE /agents/:id` checks for an active update outside a transaction, and the check spans external bot teardown calls. An update created between that check and the platform-row delete is not blocked by the row lock. Start, Stop, Resume and update creation are locked. Closing this needs the teardown to take the same row lock, which is a separate change.
-- Large workspaces take time to copy. The UI shows expected duration and the size limit before confirmation.
+- Large workspaces take time to copy. The confirm dialog says larger workspaces take longer. It does not show the size limit before confirmation: the limit depends on the worker's quota and the API cannot know it before an attempt. The size and the limit are shown when the update is refused for its size (section 5.2).
 - Worker restart: the Nomad adapter learns a promoted candidate in memory (`rename` at promotion). Nomad jobs carry no live or standby marker, so after a restart only the database knows which candidate is live. The worker re-seeds the adapter from the database: `registerRecoveredRuntime` hands each surviving session's stored `runtime_ref` to the adapter (`trackRecoveredRuntime`), at start and on a session's first heartbeat. List, reconcile, inspect and crash polling report a candidate job only once it is tracked, so a standby candidate dying never marks the agent crashed. Between a restart and a session's registration its promoted candidate is not reported. The sweep and the operator runbook (section 5.1) rely on the database rows, not on Nomad job state.
 - A busy agent on Nomad: the source `tar` runs through a small shell wrapper that maps tar's "file changed as we read it", "File shrank" and "File removed before we read it" (GNU tar, exit 1) and `tar: short read` (busybox tar, exit 1) to a dedicated exit code, which becomes `agent.update_agent_busy`. The wrapper matches whole stderr lines only (`tar: short read`, or `tar: <path>: <message>` with the message at the end of the line), so a file whose name contains the phrase, such as busybox's `tar: can't open 'workspace/short read.txt': Permission denied`, does not read as busy. A file name with a literal newline can still fake a line on busybox, which does not escape names. The effect is a false "busy" on that agent's own update. The wrapper removes its stderr temp file on exit and on HUP, INT and TERM. busybox tar (the agent image) exits 1 for every error and has no changed-file detection, so only a file that shrinks mid-read is seen. A file that grows during the read is copied cut at its old size, silently, and only the manifest check (M1 versus M2) catches it. Checked on `node:22-alpine` (busybox 1.37) and `node:22-slim` (GNU tar 1.34).
 - A missed `agent:cleanup` message: by default nothing reclaims it later. Only when the operator enables `nomad.candidateSweep.purgeOrphans` does the Nomad candidate job sweep (above) purge anything, and only `agent-<id>-<8 hex>` jobs of a deleted agent, at most `maxOrphanPurgesPerRun` per run. A canonical `agent-<id>` job or a Docker container left by a missed or failed cleanup stays until an operator removes it. A failed removal is logged at `error`, and with `purgeOrphans` off the sweep logs each orphan job at `warn`, so an operator can find and remove it.
@@ -440,3 +444,23 @@ Fixed in the N1 review round: the orphan purge is now off by default and capped 
 - LOW: the Nomad sweep may leave a `standby` session row after it purges a standby candidate job. It has no `runtimeRef`, so it pins nothing. Consider ending it in the sweep.
 - LOW: tar's own stderr is kept in a temp file and never logged, so a transfer error reads only "tar exited with source=1". Log a truncated first line if this makes support harder.
 - LOW: the test "keeps a job recorded by a standby session" is unrealistic (a real standby session has a null `runtimeRef`). Add a test with a null-ref standby session and an active update.
+
+### Item 5 (web check-for-updates and Update flow)
+
+Fixed in the review round: the status `update` field and the update DTO (H1), the reload and restored-failure behaviour, reset on close and an explicit status refetch when an update ends (M1), fixed messages for unknown errors (M2), polling backoff, ceiling and the not-found message (M3), the size and limit in the too-large message (M4), and L1 to L5 and L7. Not done:
+
+- LOW (L6): no tests for focus return to the trigger after the dialog closes, or for the dialog and row layout on a narrow screen.
+- LOW (L8): the Arabic and Hindi strings (including the new ones for size and limit, taking longer, not found and still starting) have not had a native-speaker review.
+- LOW (L9): a success from an update the page followed (started here, or picked up from the status after a reload) stays visible until the user resets it (closing the ended update's dialog, or "try again"). The notice has no Dismiss button for it. A success from the status that the page did not follow is never restored.
+- LOW (re-review L4): the sessionStorage key of the dismissed update id (`agent-update-dismissed:<agentId>`) is not scoped by user, so two users of one browser session share it. Cosmetic, as agent ids are not shared between users.
+- LOW (re-review L6): the dismissed state is per hook instance (in memory, plus the session key for reloads). The detail page and the quick actions row each have their own hook, so putting an update away in one does not hide it in the other until that one remounts or refetches.
+- LOW (L10): two dialog implementations are in use, the Radix dialog in `AgentUpdateDialog` and the shared `Modal`. They share the `modal-*` layout classes, not code.
+- LOW: `docs/tech/user-acceptance-tests.md` MC-24 still has the old Stop tooltip text.
+- LOW: the Telegram `/restart` help text and docs still need a note that a relaunch discards the workspace and Update keeps it.
+- LOW: `apps/web/src/features/agents/edit-agent-oauth-draft.test.ts(163)` has a typecheck error (`runtimePolicyOverrides`) that predates this work.
+- LOW: a failure restored from the status is not shown for a stopped or crashed agent, because their update status is never fetched (an `update_failed` row that leaves the agent crashed shows no notice).
+- LOW: the restored-failure age limit (24 hours) and the polling schedule are web constants, not operator config.
+- LOW: when the polling ceiling is reached the page offers no "check now". The user reloads or reopens the page, which follows the update again from a fresh clock.
+- LOW: a size error raised during the transfer (`WORKSPACE_TOO_LARGE` from `transferWorkspace`) ends as `agent.update_handover_failed`, and the Nomad manifest cap error has the cap but not the size, so neither shows the numbered message. Only the pre-copy quota check records both numbers.
+- LOW: the size limit in the message is the worker-wide quota (see R0 M4), not the agent's tier quota.
+- LOW: the `update` field of the status is a second read per status request (`getActiveOrLatestAgentUpdate`), one extra indexed query on `idx_agent_updates_agent_id`.

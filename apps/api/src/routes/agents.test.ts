@@ -146,6 +146,15 @@ function rowMatchesCondition(
     .every((c) => rowMatchesCondition(c, row, table));
 }
 
+/** What the database fills in for an agent_updates row the test does not set. */
+const UPDATE_ROW_DEFAULTS = {
+  failureReason: null,
+  meta: null,
+  createdAt: new Date('2026-12-03T10:00:00.000Z'),
+  updatedAt: new Date('2026-12-03T10:00:30.000Z'),
+  completedAt: null,
+};
+
 function buildDb(options: {
   /** Evaluate eq/inArray/and conditions in where() so the test fails if the route drops a filter. */
   honourWhere?: boolean;
@@ -333,7 +342,7 @@ function buildDb(options: {
         return {
           onConflictDoUpdate: vi.fn().mockResolvedValue(undefined),
           onConflictDoNothing: vi.fn().mockReturnValue({
-            returning: vi.fn().mockResolvedValue(table === agentUpdates ? [{ ...values }] : []),
+            returning: vi.fn().mockResolvedValue(table === agentUpdates ? [{ ...UPDATE_ROW_DEFAULTS, ...values }] : []),
           }),
         };
       }),
@@ -4297,6 +4306,7 @@ describe('GET /agents/:id/update', () => {
       updateAvailable: null,
       updateAllowed: true,
       updateBlockedReason: null,
+      update: null,
     });
   });
 
@@ -4423,6 +4433,87 @@ describe('GET /agents/:id/update', () => {
     expect(res.json()).toMatchObject({ currentImageRef: null, currentImageDigest: null, updateAvailable: null });
   });
 
+  it('returns the in-flight update as `update`, so a reload mid-update can follow its progress', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: 'herobids-agent:old', imageDigest: null }],
+      agentUpdateRows: [{ ...INTERNAL_UPDATE_ROW, state: 'transferring', failureReason: null, completedAt: null }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.json().update).toEqual({ ...PUBLIC_UPDATE_BODY, state: 'transferring', failureReason: null, finishedAt: null });
+  });
+
+  it('returns the latest finished update when none is in flight, so a failure that ended while the page was closed is still shown', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: 'herobids-agent:old', imageDigest: null }],
+      agentUpdateRows: [INTERNAL_UPDATE_ROW],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.json().update).toEqual(PUBLIC_UPDATE_BODY);
+  });
+
+  it('returns update null for an agent that was never updated', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: 'herobids-agent:old', imageDigest: null }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'GET', url: '/agents/agent-1/update' });
+
+    expect(res.json().update).toBeNull();
+  });
+
+  it('exposes the workspace size and limit only for a workspace-too-large failure', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const sizes = { workspaceBytes: 150 * 1024 * 1024, workspaceLimitBytes: 100 * 1024 * 1024 };
+    const get = async (row: Record<string, unknown>) => {
+      const { db } = buildDb({
+        agentRows: [{ id: 'agent-1', userId: TEST_USER_ID }],
+        agentUpdateRows: [row],
+      });
+      const app = Fastify();
+      decorateWithAuth(app);
+      await agentRoutes(app, db);
+      return (await app.inject({ method: 'GET', url: '/agents/agent-1/update' })).json().update;
+    };
+
+    const tooLarge = await get({ ...INTERNAL_UPDATE_ROW, failureReason: 'agent.update_workspace_too_large', meta: { ...INTERNAL_UPDATE_ROW.meta, ...sizes } });
+    const busy = await get({ ...INTERNAL_UPDATE_ROW, failureReason: 'agent.update_agent_busy', meta: { ...INTERNAL_UPDATE_ROW.meta, ...sizes } });
+    const tooLargeNoNumbers = await get({ ...INTERNAL_UPDATE_ROW, failureReason: 'agent.update_workspace_too_large' });
+    const tooLargeBadNumbers = await get({
+      ...INTERNAL_UPDATE_ROW,
+      failureReason: 'agent.update_workspace_too_large',
+      meta: { workspaceBytes: '150', workspaceLimitBytes: -1 },
+    });
+
+    expect(tooLarge).toMatchObject(sizes);
+    expect(busy).not.toHaveProperty('workspaceBytes');
+    expect(busy).not.toHaveProperty('workspaceLimitBytes');
+    expect(tooLargeNoNumbers).not.toHaveProperty('workspaceBytes');
+    expect(tooLargeBadNumbers).not.toHaveProperty('workspaceBytes');
+    expect(tooLargeBadNumbers).not.toHaveProperty('workspaceLimitBytes');
+  });
+
   it('returns 404 when the agent is not found', async () => {
     const { agentRoutes } = await import('./agents.js');
     const { db } = buildDb({ agentRows: [] });
@@ -4479,8 +4570,40 @@ describe('GET /agents/:id/update', () => {
   });
 });
 
+/** A row as stored, with every internal column filled. */
+const INTERNAL_UPDATE_ROW = {
+  id: 'update-1',
+  agentId: 'agent-1',
+  state: 'failed',
+  sourceSessionId: 'sess-source',
+  candidateSessionId: 'sess-candidate',
+  promotedSessionId: 'sess-promoted',
+  rollbackSessionId: 'sess-rollback',
+  targetImageRef: 'registry.internal/herobids-agent:secret-tag',
+  targetImageDigest: 'sha256:' + 'c'.repeat(64),
+  failureReason: 'agent.update_agent_busy',
+  transferredBytes: 123,
+  promotedAt: null,
+  rollbackUntil: null,
+  meta: { requestedBy: 'user-1', runtimeBackend: 'nomad', claimedAt: '2026-12-03T10:00:01.000Z', sourceRetired: true },
+  createdAt: new Date('2026-12-03T10:00:00.000Z'),
+  updatedAt: new Date('2026-12-03T10:05:00.000Z'),
+  completedAt: new Date('2026-12-03T10:05:00.000Z'),
+};
+
+/** The same row as the API returns it. */
+const PUBLIC_UPDATE_BODY = {
+  id: 'update-1',
+  agentId: 'agent-1',
+  state: 'failed',
+  failureReason: 'agent.update_agent_busy',
+  createdAt: '2026-12-03T10:00:00.000Z',
+  updatedAt: '2026-12-03T10:05:00.000Z',
+  finishedAt: '2026-12-03T10:05:00.000Z',
+};
+
 describe('agent update guards and update routes', () => {
-  const activeUpdate = { id: 'update-1', agentId: 'agent-1', state: 'requested', meta: null };
+  const activeUpdate = { ...UPDATE_ROW_DEFAULTS, id: 'update-1', agentId: 'agent-1', state: 'requested' };
   const updateTarget = { runtimeBackend: 'docker' as const, latestImageRef: 'herobids-agent:new' };
 
   beforeEach(() => {
@@ -4578,7 +4701,10 @@ describe('agent update guards and update routes', () => {
     const res = await app.inject({ method: 'POST', url: '/agents/agent-1/update' });
 
     expect(res.statusCode).toBe(201);
-    expect(res.json().update).toMatchObject({ agentId: 'agent-1', state: 'requested', sourceSessionId: 'session-1' });
+    expect(res.json().update).toMatchObject({ agentId: 'agent-1', state: 'requested' });
+    // The source session is recorded on the row, but is not part of what the API returns.
+    expect(insertedValues[0]).toMatchObject({ sourceSessionId: 'session-1' });
+    expect(res.json().update).not.toHaveProperty('sourceSessionId');
     expect(insertedValues).toHaveLength(1);
   });
 
@@ -4599,6 +4725,29 @@ describe('agent update guards and update routes', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().update).toMatchObject({ id: 'update-1' });
     expect(insertedValues).toHaveLength(0);
+  });
+
+  it.each([
+    ['POST start', 'POST', '/agents/agent-1/update'],
+    ['GET by id', 'GET', '/agents/agent-1/update/update-1'],
+    ['POST cancel', 'POST', '/agents/agent-1/update/update-1/cancel'],
+  ])('%s returns the update DTO without meta, session ids or image refs', async (_name, method, url) => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'active' }],
+      sessionRows: [{ id: 'session-1', agentId: 'agent-1', status: 'running', imageRef: 'herobids-agent:old', imageDigest: null }],
+      agentUpdateRows: [INTERNAL_UPDATE_ROW],
+      cancelAccepted: true,
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, updateTarget);
+
+    const res = await app.inject({ method: method as 'GET' | 'POST', url });
+
+    expect(res.json()).toEqual({ update: PUBLIC_UPDATE_BODY });
+    expect(res.body).not.toMatch(/sess-|secret|targetImage|herobids-agent|requestedBy|candidate/);
   });
 
   it('refuses a stopped Nomad agent with agent.update_not_running and creates no update', async () => {

@@ -174,3 +174,61 @@ describe.skipIf(!BASE_URL)('AgentRepository.markStandbySessionCrashed (integrati
     expect(await repo.markStandbySessionCrashed('sess-missing', STOPPED_AT)).toBe(false);
   });
 });
+
+describe.skipIf(!BASE_URL)('AgentRepository.getActiveOrLatestAgentUpdate (integration)', () => {
+  let scratch: ScratchDatabase;
+  let pool: postgres.Sql;
+  let repo: AgentRepository;
+
+  beforeAll(async () => {
+    scratch = await createScratchDatabase(BASE_URL!, ALL_MIGRATIONS);
+    const { host, port, user, pass, database } = scratch.sql.options;
+    pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
+    repo = new AgentRepository(drizzle(pool, { schema }));
+  }, 120_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await scratch?.drop();
+  });
+
+  beforeEach(async () => {
+    await truncate(scratch.sql, 'agent_updates', 'agents', 'users');
+    await scratch.sql`INSERT INTO users (id, username, display_name, email) VALUES
+      ('user-1', 'owner', 'Owner', 'owner@example.test')`;
+    for (const id of ['agent-a', 'agent-b']) {
+      await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status) VALUES (${id}, 'user-1', ${id}, 'p', 'active')`;
+    }
+  });
+
+  async function insertUpdate(id: string, agentId: string, state: string, createdAt: string) {
+    await scratch.sql`INSERT INTO agent_updates (id, agent_id, state, created_at)
+      VALUES (${id}, ${agentId}, ${state}, ${createdAt}::timestamptz)`;
+  }
+
+  it('returns null for an agent that has never been updated', async () => {
+    expect(await repo.getActiveOrLatestAgentUpdate('agent-a')).toBeNull();
+  });
+
+  it('returns the in-flight update', async () => {
+    await insertUpdate('upd-active', 'agent-a', 'transferring', '2026-12-03T10:00:00Z');
+    expect((await repo.getActiveOrLatestAgentUpdate('agent-a'))?.id).toBe('upd-active');
+  });
+
+  it('prefers the in-flight update over a terminal one created later (clock skew between replicas)', async () => {
+    await insertUpdate('upd-skewed-done', 'agent-a', 'done', '2026-12-03T11:00:00Z');
+    await insertUpdate('upd-active', 'agent-a', 'verifying', '2026-12-03T10:00:00Z');
+    expect((await repo.getActiveOrLatestAgentUpdate('agent-a'))?.id).toBe('upd-active');
+  });
+
+  it.each(['done', 'failed', 'cancelled', 'update_failed'])('returns the newest update when every update is terminal (%s)', async (state) => {
+    await insertUpdate('upd-old', 'agent-a', 'failed', '2026-12-01T10:00:00Z');
+    await insertUpdate('upd-new', 'agent-a', state, '2026-12-02T10:00:00Z');
+    expect((await repo.getActiveOrLatestAgentUpdate('agent-a'))?.id).toBe('upd-new');
+  });
+
+  it("never returns another agent's update", async () => {
+    await insertUpdate('upd-other', 'agent-b', 'requested', '2026-12-03T10:00:00Z');
+    expect(await repo.getActiveOrLatestAgentUpdate('agent-a')).toBeNull();
+  });
+});

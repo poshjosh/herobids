@@ -35,6 +35,18 @@ export function StopIcon() {
   );
 }
 
+/** Circular arrows, for checking for and applying a software update. */
+export function UpdateIcon() {
+  return (
+    <svg width={ICON_SIZE} height={ICON_SIZE} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M21 12a9 9 0 0 0-15.5-6.2L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M3 12a9 9 0 0 0 15.5 6.2L21 16" />
+      <path d="M21 21v-5h-5" />
+    </svg>
+  );
+}
+
 export function SettingsIcon() {
   return (
     <svg width={ICON_SIZE} height={ICON_SIZE} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

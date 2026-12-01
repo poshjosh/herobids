@@ -313,6 +313,32 @@ describe('AgentUpdateOrchestrator', () => {
     expect(ctx.runtime.transferWorkspace).not.toHaveBeenCalled();
   });
 
+  it('records the workspace size and the limit on the row when it refuses an oversized workspace', async () => {
+    ctx = setup({ workspaceQuotaBytes: 5 });
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(final?.meta).toMatchObject({ workspaceBytes: ENTRY.size, workspaceLimitBytes: 5 });
+  });
+
+  it('records no size on a failure that is not about the workspace size', async () => {
+    ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
+      ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);
+      ctx.workspaces.set(src, [...(ctx.workspaces.get(src) ?? []), { ...ENTRY, path: 'notes/written-mid-copy.md' }]);
+      return { ok: true as const, data: { bytes: 10 } };
+    });
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(final?.failureReason).toBe('agent.update_agent_busy');
+    expect(final?.meta).not.toHaveProperty('workspaceBytes');
+    expect(final?.meta).not.toHaveProperty('workspaceLimitBytes');
+  });
+
   it('fails with agent.update_agent_busy when the agent writes during the copy, without retrying', async () => {
     ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
       ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);

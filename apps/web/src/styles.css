@@ -283,7 +283,8 @@ textarea:not(:placeholder-shown) {
 
 /* ─── Agent summary card action icons ──────────────────────────────────────── */
 
-.agent-summary-card:hover .agent-summary-actions {
+.agent-summary-card:hover .agent-summary-actions,
+.agent-summary-card:focus-within .agent-summary-actions {
   opacity: 1 !important;
 }
 

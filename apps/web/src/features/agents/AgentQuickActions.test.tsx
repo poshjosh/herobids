@@ -50,6 +50,20 @@ describe('AgentQuickActions', () => {
     }
   });
 
+  it('offers Check for updates for a running agent but not for a stopped or crashed one', () => {
+    for (const status of ['active', 'paused']) {
+      expect(renderActions(status)).toContain(`aria-label="${messages['agents.update.check']}"`);
+    }
+    for (const status of ['stopped', 'crashed']) {
+      expect(renderActions(status)).not.toContain(`aria-label="${messages['agents.update.check']}"`);
+    }
+  });
+
+  it('says in its Stop tooltip that stopping clears the workspace files', () => {
+    expect(messages['agents.detail.stopTooltip']).toContain('clears its workspace files');
+    expect(renderActions('active')).toContain(`title="${messages['agents.detail.stopTooltip']}"`);
+  });
+
   it('translates the Settings, Edit and Start labels', () => {
     const html = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>

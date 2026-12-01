@@ -4,7 +4,7 @@ import { IntlProvider } from 'react-intl';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 import { messages } from '../../app/i18n/locales/en.js';
-import type { Agent, AgentStartupProgressPhase, AgentStartupProgressReason, CapabilityReadiness, Skill } from '../../lib/api-client.js';
+import type { Agent, AgentStartupProgressPhase, AgentStartupProgressReason, AgentUpdateRecord, AgentUpdateStatus, CapabilityReadiness, Skill } from '../../lib/api-client.js';
 
 // The detail page pulls in a session, an event stream, and heavy child panels.
 // Mock the boundaries so the test can focus on the generic capabilities list.
@@ -167,6 +167,7 @@ function renderDetail(opts: {
   readinessFamilies: string[];
   agent?: Agent;
   sessions?: unknown[];
+  updateStatus?: AgentUpdateStatus;
 }): string {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -184,6 +185,7 @@ function renderDetail(opts: {
   queryClient.setQueryData(['agents', 'agent-1', 'messages'], []);
   queryClient.setQueryData(['agents', 'agent-1', 'artifacts'], []);
   queryClient.setQueryData(['agents', 'agent-1', 'sessions'], opts.sessions ?? []);
+  if (opts.updateStatus) queryClient.setQueryData(['agents', 'agent-1', 'update-status'], opts.updateStatus);
   // Inline capability-setup block + AgentConnectionField queries. Seeding them
   // lets the connection picker render its options from cache during the sync
   // static render (an unseeded query would render the "loading" branch, and its
@@ -462,5 +464,151 @@ describe('AgentDetailPage capabilities list', () => {
     // Trading / other optgroups come from the shared connection picker.
     expect(html).toContain(messages['agents.create.connections.trading']);
     expect(html).toContain(messages['agents.create.connections.other']);
+  });
+});
+
+function makeUpdateStatus(overrides: Partial<AgentUpdateStatus> = {}): AgentUpdateStatus {
+  return {
+    currentImageRef: 'ghcr.io/poshjosh/herobids-agent:sha-1a2b3c4',
+    currentImageDigest: null,
+    latestImageRef: 'ghcr.io/poshjosh/herobids-agent:sha-9f8e7d6',
+    latestImageDigest: null,
+    updateAvailable: true,
+    updateAllowed: true,
+    updateBlockedReason: null,
+    ...overrides,
+  };
+}
+
+function renderRunning(updateStatus?: AgentUpdateStatus): string {
+  return renderDetail({ agentSkillIds: [], readinessFamilies: [], agent: { ...makeAgent([]), status: 'active' }, ...(updateStatus ? { updateStatus } : {}) });
+}
+
+describe('AgentDetailPage software update', () => {
+  it.each(['stopped', 'crashed'])('shows no update action or version for a %s agent', (status) => {
+    const html = renderDetail({
+      agentSkillIds: [],
+      readinessFamilies: [],
+      agent: { ...makeAgent([]), status },
+      updateStatus: makeUpdateStatus({ updateAllowed: false, updateBlockedReason: 'agent.update_not_running' }),
+    });
+
+    expect(html).not.toContain('Check for updates');
+    expect(html).not.toContain('>Update</button>');
+    expect(html).not.toContain(messages['agents.update.version']!);
+    expect(html).not.toContain(messages['agents.update.notRunning']!);
+  });
+
+  it('offers Check for updates before the update status is known', () => {
+    const html = renderRunning();
+
+    expect(html).toContain('>Check for updates</button>');
+  });
+
+  it('turns the action into Update, and shows the short version, when a newer version exists', () => {
+    const html = renderRunning(makeUpdateStatus());
+
+    expect(html).toContain('>Update</button>');
+    expect(html).not.toContain('Check for updates');
+    expect(html).toContain('sha-1a2b3c4');
+    expect(html).toContain(messages['agents.update.available']!);
+  });
+
+  it('keeps Check for updates and shows no update notice when the agent is up to date', () => {
+    const html = renderRunning(makeUpdateStatus({ currentImageRef: 'ghcr.io/poshjosh/herobids-agent:sha-9f8e7d6', updateAvailable: false }));
+
+    expect(html).toContain('>Check for updates</button>');
+    expect(html).toContain('sha-9f8e7d6');
+    expect(html).not.toContain(messages['agents.update.available']!);
+  });
+
+  it('shows version unknown and offers the update when no image is recorded', () => {
+    const html = renderRunning(makeUpdateStatus({ currentImageRef: null, updateAvailable: null }));
+
+    expect(html).toContain(messages['agents.update.versionUnknown']!);
+    expect(html).toContain('>Update</button>');
+  });
+
+  it('disables the action and says why when the agent is not running', () => {
+    const html = renderRunning(makeUpdateStatus({ updateAllowed: false, updateBlockedReason: 'agent.update_not_running' }));
+
+    expect(html).toMatch(/<button[^>]*aria-describedby="agent-update-blocked"[^>]*disabled=""|<button[^>]*disabled=""[^>]*aria-describedby="agent-update-blocked"/);
+    expect(html).toContain(`id="agent-update-blocked"`);
+    expect(html).toContain(messages['agents.update.notRunning']!);
+  });
+
+  it('does not claim a stop keeps the workspace', () => {
+    const html = renderRunning();
+
+    expect(html).toContain(`title="${messages['agents.detail.stopTooltip']}"`);
+    expect(messages['agents.detail.stopTooltip']).toContain('clears its workspace files');
+    expect(messages['agents.detail.stopTooltip']).not.toMatch(/instead/i);
+  });
+
+  it('tells a starting agent to wait rather than to start it', () => {
+    const html = renderDetail({
+      agentSkillIds: [],
+      readinessFamilies: [],
+      agent: { ...makeAgent([]), status: 'starting' },
+      updateStatus: makeUpdateStatus({ updateAllowed: false, updateBlockedReason: 'agent.update_not_running' }),
+    });
+
+    expect(html).toContain(messages['agents.update.notReadyYet']!);
+    expect(html).not.toContain(messages['agents.update.notRunning']!);
+  });
+});
+
+function updateRecord(overrides: Partial<AgentUpdateRecord>): AgentUpdateRecord {
+  const now = new Date().toISOString();
+  return { id: 'update-1', agentId: 'agent-1', state: 'failed', failureReason: 'agent.update_agent_busy', createdAt: now, updatedAt: now, finishedAt: now, ...overrides };
+}
+
+describe('AgentDetailPage update notice', () => {
+  const LIVE_REGION = /<div role="status" aria-live="polite"/;
+
+  it('keeps an empty live region in the page before any update message, so the first one is announced', () => {
+    const html = renderRunning(makeUpdateStatus());
+
+    expect(html).toMatch(LIVE_REGION);
+    expect(html).not.toContain(messages['agents.update.succeeded']!);
+    expect(html).not.toContain(messages['agents.update.takingLonger']!);
+  });
+
+  it('shows a recent failed update from the status with a Dismiss button, inside the live region and with no nested alert', () => {
+    const html = renderRunning(makeUpdateStatus({ update: updateRecord({}) }));
+
+    expect(html).toContain(messages['agent.update_agent_busy']!);
+    expect(html).toContain(`>${messages['common.dismiss']}</button>`);
+    expect(html).toMatch(LIVE_REGION);
+    expect(html).not.toContain('role="alert"');
+  });
+
+  it('names the size and the limit of a workspace refused for its size', () => {
+    const html = renderRunning(makeUpdateStatus({
+      update: updateRecord({ failureReason: 'agent.update_workspace_too_large', workspaceBytes: 150 * 1024 * 1024, workspaceLimitBytes: 100 * 1024 * 1024 }),
+    }));
+
+    expect(html).toContain('Your workspace is 150 MB. Updates support up to 100 MB.');
+  });
+
+  it('shows a rolled-back update from the status', () => {
+    const html = renderRunning(makeUpdateStatus({ update: updateRecord({ failureReason: 'rolled_back_after_retire' }) }));
+
+    // The catalog text has an apostrophe, which the static markup escapes, so match the part after it.
+    expect(html).toContain('so your agent was returned to its previous version with its workspace.');
+  });
+
+  it('never shows a finished success from the status as a banner', () => {
+    const html = renderRunning(makeUpdateStatus({ update: updateRecord({ state: 'done', failureReason: null }) }));
+
+    expect(html).not.toContain(messages['agents.update.succeeded']!);
+    expect(html).not.toContain(messages['common.dismiss']!);
+  });
+
+  it('shows no failure from before the age limit', () => {
+    const longAgo = new Date(Date.now() - 3 * 24 * 60 * 60_000).toISOString();
+    const html = renderRunning(makeUpdateStatus({ update: updateRecord({ updatedAt: longAgo, finishedAt: longAgo }) }));
+
+    expect(html).not.toContain(messages['agent.update_agent_busy']!);
   });
 });

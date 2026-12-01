@@ -233,7 +233,13 @@ export class AgentUpdateOrchestrator {
     const totalBytes = manifest.data.reduce((sum, entry) => sum + entry.size, 0);
     const quota = (this.deps.workspaceQuotaBytes ?? getWorkspaceQuotaBytes)();
     if (totalBytes > quota) {
-      return this.failBeforePromotion(id, 'agent.update_workspace_too_large', { bytes: totalBytes, limitBytes: quota });
+      // Both numbers go on the row so the user is told the size and the limit (plan 5.2).
+      return this.failBeforePromotion(
+        id,
+        'agent.update_workspace_too_large',
+        { bytes: totalBytes, limitBytes: quota },
+        { workspaceBytes: totalBytes, workspaceLimitBytes: quota },
+      );
     }
 
     const handover = await handoverAgentRuntime({
@@ -421,12 +427,17 @@ export class AgentUpdateOrchestrator {
     updateId: string,
     code: AgentUpdateErrorCode,
     detail: Record<string, string | number | undefined> = {},
+    /** Merged into the update row's meta when the update fails (not when a cancel wins). */
+    meta?: Record<string, unknown>,
   ): Promise<AgentUpdateRow | null> {
     const row = await this.deps.repository.getAgentUpdate(updateId);
     logger.warn({ updateId, code, ...detail }, 'agent update ended before promotion');
     if (!row) return null;
     const cancelled = Boolean(row.meta?.['cancelRequestedAt']);
-    return this.recordTerminal(updateId, row, cancelled ? 'cancelled' : 'failed', cancelled ? 'cancelled' : code);
+    return this.recordTerminal(
+      updateId, row, cancelled ? 'cancelled' : 'failed', cancelled ? 'cancelled' : code,
+      cancelled || !meta ? {} : { meta },
+    );
   }
 
   private async recordTerminal(

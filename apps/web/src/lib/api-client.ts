@@ -1139,6 +1139,40 @@ export interface AgentRuntimeSession {
   startupFailureReason?: AgentStartupFailureReason | null;
 }
 
+/** GET /agents/:id/update. `updateAvailable` is null when either side's version is unknown. */
+export interface AgentUpdateStatus {
+  currentImageRef: string | null;
+  currentImageDigest: string | null;
+  latestImageRef: string | null;
+  latestImageDigest: string | null;
+  updateAvailable: boolean | null;
+  /** False unless the agent has a running session. */
+  updateAllowed: boolean;
+  updateBlockedReason: string | null;
+  /** The update in flight, else the latest one, or null when the agent was never updated. Absent from an older API. */
+  update?: AgentUpdateRecord | null;
+}
+
+/** Mirrors AGENT_UPDATE_STATES in @herobids/db. */
+export type AgentUpdateState =
+  | 'requested' | 'starting_candidate' | 'transferring' | 'verifying' | 'promoting'
+  | 'retiring' | 'done' | 'failed' | 'cancelled' | 'update_failed';
+
+/** One update attempt (POST and GET /agents/:id/update[/:updateId], and `update` of the status). Mirrors the API's AgentUpdateDto. */
+export interface AgentUpdateRecord {
+  id: string;
+  agentId: string;
+  state: AgentUpdateState;
+  /** A bounded code, never runtime error text. For a pre-promotion failure it is an `agent.update_*` code. */
+  failureReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  /** Only for `agent.update_workspace_too_large`, and only when the worker recorded them. */
+  workspaceBytes?: number;
+  workspaceLimitBytes?: number;
+}
+
 export interface AgentArtifact {
   id: string;
   agentId: string;
@@ -1427,6 +1461,14 @@ export const agents = {
     request<{ status: string }>(`/agents/${id}/pause`, { method: 'POST', body: JSON.stringify({ reason }) }),
   resume: (id: string) =>
     request<{ status: string }>(`/agents/${id}/resume`, { method: 'POST' }),
+  /** Which image the agent runs, which image is latest, and whether an update may start now. */
+  updateStatus: (id: string) =>
+    request<AgentUpdateStatus>(`/agents/${id}/update`),
+  /** Idempotent: while an update is in flight the same update comes back. */
+  startUpdate: (id: string) =>
+    request<{ update: AgentUpdateRecord }>(`/agents/${id}/update`, { method: 'POST' }),
+  getUpdate: (id: string, updateId: string) =>
+    request<{ update: AgentUpdateRecord }>(`/agents/${id}/update/${encodeURIComponent(updateId)}`),
   activity: (id: string, limit?: number) =>
     request<unknown[]>(`/agents/${id}/activity${limit ? `?limit=${limit}` : ''}`),
   activityFeed: (id: string, params?: { limit?: number; before?: string }) => {

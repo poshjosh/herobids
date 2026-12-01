@@ -27,7 +27,7 @@ import {
 } from '@herobids/db';
 import { AgentCreationConfigSchema, type AgentCreationConfig, type PlansConfig } from '@herobids/domain';
 import { childAllowanceForNewAssignment } from '../agents/child-allowance-assignment.js';
-import { DecisionApprovalRepository } from '@herobids/db';
+import { AgentRepository, DecisionApprovalRepository } from '@herobids/db';
 import type { ExternalBackendClient, ExternalBackendClientResult, ExternalBackendSubject } from '@herobids/domain/external-backend';
 import {
   createTradertonReadBoundary,
@@ -87,6 +87,7 @@ import { deriveTradingProfileFields } from '../agents/trading-profile-fields.js'
 import type { UnifiedAgentConfig } from '@herobids/domain';
 import { AgentStyleSchema, deriveStyleMaxHoldDurationMs, resolveTradingTickIntervalMs, userAgentConversationId } from '@herobids/domain';
 import { errorPayload } from '../error-payload.js';
+import { toAgentUpdateDto } from '../services/agent-update-dto.js';
 import { startAgent, pauseAgent, resumeAgent, stopAgent, requestAgentUpdate, getAgentUpdateForUser, cancelAgentUpdate, findActiveUpdateId, type AgentLifecycleError, type AgentUpdateTarget } from '../services/agent-lifecycle-service.js';
 import { startCreatedChild } from '../agents/child-start.js';
 import { CONVERSATION_TURN_EVENT_WINDOW, deriveSubjectTurnState, TURN_EVENT_TYPES } from '../services/agent-conversation-turn.js';
@@ -3247,6 +3248,9 @@ export async function agentRoutes(
     });
     // Only a running agent (a current session) can be updated. The reason matches the POST refusal code.
     const updateAllowed = Boolean(session);
+    // The in-flight update, else the latest one, so a reload (or a failure that ended while the page was
+    // closed) still shows progress or the outcome. Plan section 6.2.
+    const lastUpdate = await new AgentRepository(db).getActiveOrLatestAgentUpdate(id);
     return reply.send({
       currentImageRef,
       currentImageDigest,
@@ -3255,6 +3259,7 @@ export async function agentRoutes(
       updateAvailable,
       updateAllowed,
       updateBlockedReason: updateAllowed ? null : 'agent.update_not_running',
+      update: lastUpdate ? toAgentUpdateDto(lastUpdate) : null,
     });
   });
 
@@ -3263,21 +3268,21 @@ export async function agentRoutes(
     const { id } = request.params;
     const result = await requestAgentUpdate(db, id, request.userId, agentUpdateTarget);
     if (!result.ok) return sendAgentUpdateError(reply, result.error);
-    return reply.status(result.data.created ? 201 : 200).send({ update: result.data.update });
+    return reply.status(result.data.created ? 201 : 200).send({ update: toAgentUpdateDto(result.data.update) });
   });
 
   app.get<{ Params: { id: string; updateId: string } }>('/agents/:id/update/:updateId', { preHandler: requireUserCaller }, async (request, reply) => {
     const { id, updateId } = request.params;
     const result = await getAgentUpdateForUser(db, id, request.userId, updateId);
     if (!result.ok) return sendAgentUpdateError(reply, result.error);
-    return reply.send({ update: result.data.update });
+    return reply.send({ update: toAgentUpdateDto(result.data.update) });
   });
 
   app.post<{ Params: { id: string; updateId: string } }>('/agents/:id/update/:updateId/cancel', { preHandler: requireUserCaller }, async (request, reply) => {
     const { id, updateId } = request.params;
     const result = await cancelAgentUpdate(db, id, request.userId, updateId);
     if (!result.ok) return sendAgentUpdateError(reply, result.error);
-    return reply.send({ update: result.data.update });
+    return reply.send({ update: toAgentUpdateDto(result.data.update) });
   });
 
   // The agent's own child allowance. An agent key may read only its own agent (requireSelfAgentOrUser);

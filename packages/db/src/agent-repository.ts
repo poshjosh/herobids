@@ -607,10 +607,15 @@ export class AgentRepository {
     return rows[0] ?? null;
   }
 
-  async getLastAgentUpdate(agentId: string): Promise<AgentUpdateRow | null> {
+  /**
+   * The agent's in-flight update, else its most recent one, else null. The status read uses it so a reload
+   * during an update, or after one that finished while the page was closed, can still show the outcome.
+   */
+  async getActiveOrLatestAgentUpdate(agentId: string): Promise<AgentUpdateRow | null> {
     const rows = await this.db.select().from(agentUpdates)
       .where(eq(agentUpdates.agentId, agentId))
-      .orderBy(desc(agentUpdates.createdAt))
+      // false sorts before true, so a non-terminal row comes first, then the newest.
+      .orderBy(asc(inArray(agentUpdates.state, AGENT_UPDATE_TERMINAL_STATES)), desc(agentUpdates.createdAt), desc(agentUpdates.id))
       .limit(1);
     return rows[0] ?? null;
   }
