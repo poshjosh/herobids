@@ -335,7 +335,7 @@ Nothing below has been implemented. Implementation starts only after the user gi
   - `agent-repository.ts`: `isSessionRetainedByUpdate` loses its `rollbackUntil` clause and keeps non-terminal and `update_failed` rows. Stop accepting `rollbackUntil` in the transition input. Leave the DB column (migration 0095 is on `main`) and note the later drop.
   - Config: remove `agentUpdate.rollbackWindowMs` from `packages/domain/src/config/schema.ts` (and the `agentUpdate` block if it becomes empty), `config/default.yaml`, the `AGENT_UPDATE_ROLLBACK_WINDOW_MS` mapping in `apps/worker/src/config.ts`, the wiring in `apps/worker/src/index.ts`, and the commented entry in `.env.example`.
   - Update the tests: orchestrator (drop the `rollbackUntil` assertion and window constant), handover, sweep, Docker manager and adapter, repository integration.
-- **R2 [PENDING]. Sweep: superseded containers.** In `agent-container-sweep.ts`, replace the "retained until `rollbackUntil`" branch with the rule in section 7: discard a container whose session is not current while the agent has a different current session, and keep `update_failed`-held sessions. Tests: retire-fallback leftover is discarded, a user-stopped agent's canonical container is kept, an `update_failed` source is kept, and an agent with a non-terminal update is skipped.
+- **R2 [DONE]. Sweep: superseded containers.** In `agent-container-sweep.ts`, replace the "retained until `rollbackUntil`" branch with the rule in section 7: discard a container whose session is not current while the agent has a different current session, and keep `update_failed`-held sessions. Tests: retire-fallback leftover is discarded, a user-stopped agent's canonical container is kept, an `update_failed` source is kept, and an agent with a non-terminal update is skipped.
 - **R3 [PENDING]. Candidate-aware `stopByAgentId`** (section 8.6). Implement discovery and removal for Docker and Nomad, with tests:
   - Nomad: purges `agent-<id>` and `agent-<id>-<8 hex>`, never a different agent's job, including an `abc` versus `abcd` case and a non-hex suffix.
   - Nomad: delete after promotion purges the live candidate job.
@@ -396,3 +396,10 @@ Non-blocking findings from code reviews. Grouped by item.
 - LOW: add a sweep test that an `update_failed` source with a canonical name is kept while stopped (R2 reworks this branch).
 - LOW: the `rollbackUntil` schema comment should reference the later cleanup migration that drops `rollback_until`.
 - LOW: re-flow an overlong comment at `docker-agent-manager.ts:538-540`, and restore two deleted blank lines (`agent-repository.ts` near the compare-and-set JSDoc, `handover.test.ts`).
+
+### R2 (sweep superseded containers)
+- MEDIUM: a promoted runtime that kept its staged name (retire failed, so no canonical rename) is discarded by the sweep if its agent later has no current session (user stop or crash). `isSessionRetainedByUpdate` also does not hold `candidateSessionId` or `promotedSessionId` of `update_failed` rows. Not a regression, and Docker Start recreates the container anyway. Either retain those sessions or pin the behaviour with a test and a section 13 note.
+- MEDIUM: no test pins the active-update skip against the new superseded branch. Add one with `inFlightAgents: ['x']`, a different current session and a superseded canonical container, stopped and running.
+- LOW: a live non-canonical leftover with no current session is force-removed without a graceful stop, unlike the superseded case.
+- LOW: no tests for a superseded container with status `crashed` or `unknown`, or a retained live superseded container.
+- LOW: `counts.stopped` and `counts.discarded` both increment for one stopped-then-discarded container. Note it in the `SweepCounts` comment.

@@ -124,15 +124,18 @@ export async function recoverInterruptedUpdates(repository: SweepRepository, now
  * Reconciles agent containers against the database. Runs at worker start and on an interval.
  *
  * Rules per container, in order:
- * - Agent has a non-terminal update: skip (the orchestrator owns it).
- * - Current session of its agent: keep.
- * - Session retained by an update (source or rollback session of a non-terminal or `update_failed` update): stop if still live, keep.
- * - Canonical stopped container with no update reference: keep, so Docker Start can restart a user-stopped
- *   agent (D4). Updates refuse stopped sources, so this keep is not for updates.
- * - Any other live container: stop (canonical) or discard (candidate or replaced container).
- * - Any other stopped container: discard (candidates and replaced containers).
- * - Unlabelled containers (no session label) are skipped and never reclaimed. They have no session to match
+ * - No session label: skip. Unlabelled containers are never reclaimed. They have no session to match
  *   against an update, so a safe discard path is a documented gap (plan section 13).
+ * - Agent has a non-terminal update: skip (the orchestrator owns it). Re-read per container.
+ * - Current session of its agent (read after the update check above): keep, whatever its name.
+ * - Session retained by an update (non-terminal or `update_failed`, so the operator can recover it): stop if
+ *   still live, keep. This holds even when the container has the canonical name.
+ * - Agent has a different current session: the container is superseded (for example the old container left
+ *   by a retire fallback). Stop it if live, then discard it, even when it has the canonical name.
+ * - Canonical stopped container, agent has no current session: keep, so Docker Start can restart a
+ *   user-stopped agent (D4).
+ * - Canonical live container, agent has no current session: stop, do not discard.
+ * - Any other container (no current session, non-canonical name): discard (candidates and leftovers).
  *
  * Logs IDs and counts only, never workspace contents.
  */
@@ -178,6 +181,19 @@ export async function sweepAgentContainers(deps: {
         } else {
           counts.kept += 1;
         }
+        continue;
+      }
+
+      // The agent has a different current session, so this container was replaced (for example a retire
+      // fallback that only stopped it, or failed to stop it). `current` was read after the active-update
+      // check above, so a promotion in flight is never mistaken for a replacement.
+      if (current) {
+        if (!isStopped) {
+          await manager.stopByContainerId(container.containerId);
+          counts.stopped += 1;
+        }
+        await manager.discardCandidate(container.containerId);
+        counts.discarded += 1;
         continue;
       }
 

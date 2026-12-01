@@ -109,8 +109,8 @@ describe('sweepAgentContainers', () => {
     expect(stopped).toEqual([]);
   });
 
-  it('discards an unreferenced candidate container and never stops it', async () => {
-    const repository = makeRepository({ currentSessionByAgent: { 'agent-e': 'sess-e' } });
+  it('discards an unreferenced staged-name candidate of an agent with no current session without stopping it', async () => {
+    const repository = makeRepository({});
     const { manager, stopped, discarded } = makeContainers([
       { containerId: 'leftover', name: 'herobids-agent-agent-e-deadbeef', agentId: 'agent-e', sessionId: 'sess-crash', status: 'running' },
     ]);
@@ -120,6 +120,132 @@ describe('sweepAgentContainers', () => {
     expect(discarded).toEqual(['leftover']);
     expect(stopped).toEqual([]);
     expect(counts.discarded).toBe(1);
+  });
+
+  it('discards a stopped non-canonical container no update references', async () => {
+    const repository = makeRepository({});
+    const { manager, stopped, discarded } = makeContainers([
+      { containerId: 'old-cand', name: 'herobids-agent-agent-s-deadbeef', agentId: 'agent-s', sessionId: 'sess-s', status: 'stopped' },
+    ]);
+
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
+
+    expect(discarded).toEqual(['old-cand']);
+    expect(stopped).toEqual([]);
+    expect(counts.discarded).toBe(1);
+  });
+
+  it('discards a stopped canonical container left by a retire fallback once another session is current', async () => {
+    const repository = makeRepository({ currentSessionByAgent: { 'agent-u': 'sess-new' } });
+    const { manager, stopped, discarded } = makeContainers([
+      { containerId: 'old-canon', name: 'herobids-agent-agent-u', agentId: 'agent-u', sessionId: 'sess-old', status: 'stopped' },
+    ]);
+
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
+
+    expect(discarded).toEqual(['old-canon']);
+    expect(stopped).toEqual([]);
+    expect(counts.discarded).toBe(1);
+    expect(counts.kept).toBe(0);
+  });
+
+  it('stops then discards a still-live canonical container of a superseded session', async () => {
+    const repository = makeRepository({ currentSessionByAgent: { 'agent-v': 'sess-new' } });
+    const { manager, stopped, discarded } = makeContainers([
+      { containerId: 'old-live', name: 'herobids-agent-agent-v', agentId: 'agent-v', sessionId: 'sess-old', status: 'running' },
+    ]);
+
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
+
+    expect(stopped).toEqual(['old-live']);
+    expect(discarded).toEqual(['old-live']);
+    expect(manager.stopByContainerId.mock.invocationCallOrder[0]).toBeLessThan(
+      manager.discardCandidate.mock.invocationCallOrder[0] as number,
+    );
+    expect(counts.stopped).toBe(1);
+    expect(counts.discarded).toBe(1);
+  });
+
+  it('keeps the canonical container of a user-stopped agent that has no current session', async () => {
+    const repository = makeRepository({});
+    const { manager, stopped, discarded } = makeContainers([
+      { containerId: 'user-stopped', name: 'herobids-agent-agent-w', agentId: 'agent-w', sessionId: 'sess-w', status: 'stopped' },
+    ]);
+
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
+
+    expect(counts.kept).toBe(1);
+    expect(stopped).toEqual([]);
+    expect(discarded).toEqual([]);
+  });
+
+  it('stops but does not discard a live canonical container of an agent with no current session', async () => {
+    const repository = makeRepository({});
+    const { manager, stopped, discarded } = makeContainers([
+      { containerId: 'live-canon', name: 'herobids-agent-agent-x', agentId: 'agent-x', sessionId: 'sess-x', status: 'running' },
+    ]);
+
+    await sweepAgentContainers({ repository: repository as never, manager: manager as never });
+
+    expect(stopped).toEqual(['live-canon']);
+    expect(discarded).toEqual([]);
+  });
+
+  it('keeps an update_failed source with a canonical name while stopped, even though another session is current', async () => {
+    const repository = makeRepository({
+      currentSessionByAgent: { 'agent-y': 'sess-promoted' },
+      retainedSessions: ['sess-held'],
+    });
+    const { manager, stopped, discarded } = makeContainers([
+      { containerId: 'held', name: 'herobids-agent-agent-y', agentId: 'agent-y', sessionId: 'sess-held', status: 'stopped' },
+    ]);
+
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
+
+    expect(counts.kept).toBe(1);
+    expect(stopped).toEqual([]);
+    expect(discarded).toEqual([]);
+  });
+
+  it('keeps the current session container whatever its name, including a staged candidate name', async () => {
+    const repository = makeRepository({ currentSessionByAgent: { 'agent-z': 'sess-promoted' } });
+    const { manager, stopped, discarded } = makeContainers([
+      { containerId: 'promoted', name: 'herobids-agent-agent-z-1a2b3c4d', agentId: 'agent-z', sessionId: 'sess-promoted', status: 'running' },
+    ]);
+
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
+
+    expect(counts.kept).toBe(1);
+    expect(stopped).toEqual([]);
+    expect(discarded).toEqual([]);
+  });
+
+  it('reads the current session only after confirming the agent has no active update', async () => {
+    const repository = makeRepository({ currentSessionByAgent: { 'agent-o2': 'sess-new' } });
+    const { manager } = makeContainers([
+      { containerId: 'c', name: 'herobids-agent-agent-o2', agentId: 'agent-o2', sessionId: 'sess-old', status: 'stopped' },
+    ]);
+
+    await sweepAgentContainers({ repository: repository as never, manager: manager as never });
+
+    expect(repository.getActiveAgentUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+      repository.getCurrentSession.mock.invocationCallOrder[0] as number,
+    );
+  });
+
+  it('continues with remaining containers when one container fails', async () => {
+    const repository = makeRepository({ currentSessionByAgent: { 'agent-er': 'sess-new' } });
+    const { manager, discarded } = makeContainers([
+      { containerId: 'bad', name: 'herobids-agent-agent-er', agentId: 'agent-er', sessionId: 'sess-old-1', status: 'stopped' },
+      { containerId: 'good', name: 'herobids-agent-agent-er-aaaa0000', agentId: 'agent-er', sessionId: 'sess-old-2', status: 'stopped' },
+    ]);
+    manager.discardCandidate.mockImplementationOnce(async () => { throw new Error('docker down'); });
+
+    const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
+
+    expect(counts.errors).toBe(1);
+    expect(counts.discarded).toBe(1);
+    expect(discarded).toEqual(['good']);
   });
 
   it('skips containers that carry no session label without touching them', async () => {
@@ -171,7 +297,7 @@ describe('sweepAgentContainers', () => {
     expect(discarded).toEqual([]);
   });
 
-  it('discards a live non-current container no update holds (a pre-upgrade `-retired-` name), without stopping it first', async () => {
+  it('stops then discards a live non-current container no update holds (a pre-upgrade `-retired-` name)', async () => {
     const repository = makeRepository({ currentSessionByAgent: { 'agent-r': 'sess-new-r' } });
     const { manager, stopped, discarded } = makeContainers([
       { containerId: 'src', name: 'herobids-agent-agent-r-retired-cafe1234', agentId: 'agent-r', sessionId: 'sess-old-r', status: 'running' },
@@ -179,8 +305,8 @@ describe('sweepAgentContainers', () => {
 
     const counts = await sweepAgentContainers({ repository: repository as never, manager: manager as never });
 
+    expect(stopped).toEqual(['src']);
     expect(discarded).toEqual(['src']);
-    expect(stopped).toEqual([]);
     expect(counts.discarded).toBe(1);
   });
 });
