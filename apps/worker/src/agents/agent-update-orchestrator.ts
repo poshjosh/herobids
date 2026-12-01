@@ -4,6 +4,8 @@ import type { Result, RuntimeCandidateLaunchConfig } from '@herobids/domain';
 import { err, ok, RUNTIME_ERROR_CODES } from '@herobids/domain';
 import { createLogger } from '../logger.js';
 import { getWorkspaceQuotaBytes } from '../tools/file-limits.js';
+import { canonicalContainerName } from './docker-agent-manager.js';
+import { agentJobId } from './nomad-runtime-adapter.js';
 import {
   errorKind,
   handoverAgentRuntime,
@@ -240,7 +242,7 @@ export class AgentUpdateOrchestrator {
 
     const source = await this.deps.repository.getCurrentSession(row.agentId);
     if (!source) return this.failBeforePromotion(id, 'agent.update_not_running');
-    const sourceRef = source.runtimeRef;
+    const sourceRef = source.runtimeRef ?? this.deriveSourceRef(row.agentId);
     if (!sourceRef) return this.failBeforePromotion(id, 'agent.update_source_unreadable');
 
     // Size pre-check runs before any candidate starts, so an oversized workspace is refused cheaply.
@@ -342,6 +344,16 @@ export class AgentUpdateOrchestrator {
       return this.failBeforePromotion(id, code);
     }
     return this.reverseAfterPromotion(row, failure, source.id);
+  }
+
+  /**
+   * Sessions launched before runtime refs were recorded have none. Their runtime still carries the backend's
+   * canonical name, so the ref is derived from it. Null when this backend has no such name.
+   */
+  private deriveSourceRef(agentId: string): string | null {
+    if (this.deps.runtimeBackend === 'docker') return canonicalContainerName(agentId);
+    if (this.deps.runtimeBackend === 'nomad') return agentJobId(agentId);
+    return null;
   }
 
   /**

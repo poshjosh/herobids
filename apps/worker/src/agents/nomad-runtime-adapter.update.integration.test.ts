@@ -550,7 +550,7 @@ describe.skipIf(!ENABLED)('NomadRuntimeAdapter update path (disposable local Nom
     expect((await readAllocations(candidate)).some((alloc) => alloc.ClientStatus === 'running')).toBe(true);
     expect((await jobIds()).filter((id) => id.startsWith(`agent-${agentId}`))).toEqual([candidate]);
 
-    // The repository saw the candidate's own job id and and the tag pin.
+    // The repository saw the candidate's own job id and the tag pin.
     expect(harness.promotions).toHaveLength(1);
     expect(harness.promotions[0]).toMatchObject({ runtimeRef: candidate, imageRef: IMAGE, imageDigest: null });
     expect(harness.sessions.get(result.data.candidateSessionId)?.runtimeRef).toBe(candidate);

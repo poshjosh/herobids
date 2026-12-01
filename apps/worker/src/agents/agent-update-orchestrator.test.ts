@@ -515,6 +515,40 @@ describe('AgentUpdateOrchestrator', () => {
     expect(ctx.buildCandidateConfig).toHaveBeenLastCalledWith(final!.rollbackSessionId, expect.any(String), OLD_TAG_REF);
   });
 
+  describe('a source session launched before runtime refs were recorded (runtimeRef is null)', () => {
+    it.each([
+      ['docker', CANONICAL],
+      ['nomad', `agent-${AGENT}`],
+    ])('derives the %s ref and hands it to the handover instead of failing as unreadable', async (backend, derivedRef) => {
+      ctx = setup({ runtimeBackend: backend });
+      ctx.repository.sessions.get('sess-old')!.runtimeRef = null;
+      ctx.workspaces.delete(CANONICAL);
+      ctx.workspaces.set(derivedRef, [ENTRY]);
+      const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+      if (!created.ok) throw new Error('setup failed');
+
+      const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+      expect(final?.state).toBe('done');
+      expect(ctx.runtime.computeWorkspaceManifest).toHaveBeenCalledWith(derivedRef);
+      expect(ctx.runtime.transferWorkspace).toHaveBeenCalledWith(derivedRef, expect.any(String));
+      expect(ctx.runtime.retire).toHaveBeenCalledWith(derivedRef);
+      expect(ctx.repository.agent).toMatchObject({ status: 'active', pauseState: null });
+    });
+
+    it('still fails as unreadable when the backend has no canonical name to derive', async () => {
+      ctx = setup({ runtimeBackend: 'stub' });
+      ctx.repository.sessions.get('sess-old')!.runtimeRef = null;
+      const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+      if (!created.ok) throw new Error('setup failed');
+
+      const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+      expect(final?.failureReason).toBe('agent.update_source_unreadable');
+      expect(ctx.runtime.startCandidate).not.toHaveBeenCalled();
+    });
+  });
+
   describe('on Nomad, where the image ref is the version identity', () => {
     beforeEach(() => {
       ctx = setup({ runtimeBackend: 'nomad' });

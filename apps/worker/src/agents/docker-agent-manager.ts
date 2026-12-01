@@ -10,6 +10,11 @@ import type { WorkspaceManifestEntry } from '@herobids/domain';
 const WORKSPACE_PATH = '/workspace';
 const WORKSPACE_TRANSFER_TIMEOUT_MS = 10 * 60_000;
 
+/** Canonical container name of an agent's live runtime. */
+export function canonicalContainerName(agentId: string): string {
+  return `herobids-agent-${agentId}`;
+}
+
 /** Non-canonical container name for an in-place update candidate (plan 8.1). */
 export function candidateContainerName(agentId: string, updateShortId: string): string {
   return `herobids-agent-${agentId}-${updateShortId}`;

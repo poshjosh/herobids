@@ -159,6 +159,21 @@ describe.skipIf(!BASE_URL)('AgentUpdateOrchestrator on a real database (integrat
     expect(current).toMatchObject({ status: 'starting', runtimeRef: CANONICAL, imageDigest: NEW_DIGEST });
   });
 
+  it('updates an agent launched before runtime refs were recorded, using the canonical name as the source ref', async () => {
+    await scratch.sql`UPDATE agent_runtime_sessions SET runtime_ref = NULL WHERE id = ${SOURCE_SESSION}`;
+    const ctx = makeRuntime();
+    const orchestrator = makeOrchestrator(ctx.runtime);
+    const updateId = await request(orchestrator);
+
+    await orchestrator.executeUpdate(updateId);
+
+    expect(await updateRow(updateId)).toMatchObject({ state: 'done', failure_reason: null });
+    expect(ctx.runtime.transferWorkspace).toHaveBeenCalledWith(CANONICAL, expect.any(String));
+    expect(ctx.runtime.retire).toHaveBeenCalledWith(CANONICAL);
+    expect(await agentFacts()).toEqual({ status: 'active', pause_state: null });
+    expect(await repository.getCurrentSession(AGENT_ID)).toMatchObject({ runtimeRef: CANONICAL, imageDigest: NEW_DIGEST });
+  });
+
   it('resumes the agent and discards the candidate when the agent was busy during the copy', async () => {
     const ctx = makeRuntime();
     ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {

@@ -107,6 +107,7 @@ describe('handoverAgentRuntime', () => {
       'transfer',
       'manifest:source',
       'manifest:candidate',
+      'manifest:source',
       'promote',
       'retire',
       'rename',
@@ -165,6 +166,77 @@ describe('handoverAgentRuntime', () => {
     expect(repository.promoteStandbySession).not.toHaveBeenCalled();
     expect(runtime.retire).not.toHaveBeenCalled();
     expect(runtime.stop).not.toHaveBeenCalled();
+  });
+
+  describe('the source manifest read just before promotion (M3)', () => {
+    // Calls 0-1 are M1 and M2, call 2 is the candidate manifest, call 3 is M3.
+    const mockUntilM3 = (runtime: ReturnType<typeof makeDeps>['runtime']) => {
+      for (let call = 0; call < 3; call++) {
+        runtime.computeWorkspaceManifest.mockResolvedValueOnce({ ok: true as const, data: MANIFEST });
+      }
+    };
+
+    it('aborts as busy, discarding the candidate, when the source wrote after the copy check', async () => {
+      const { deps, runtime, repository } = makeDeps(log);
+      mockUntilM3(runtime);
+      runtime.computeWorkspaceManifest.mockResolvedValueOnce({ ok: true as const, data: CHANGED_MANIFEST });
+
+      const result = await handoverAgentRuntime(deps, INPUT);
+
+      expect(result).toEqual({
+        ok: false,
+        error: { stage: 'verify', promoted: false, message: 'agent wrote to its workspace before promotion', code: UPDATE_AGENT_BUSY_CODE },
+      });
+      expect(runtime.transferWorkspace).toHaveBeenCalledTimes(1);
+      expect(runtime.discardCandidate).toHaveBeenCalledWith(CANDIDATE_REF);
+      expect(repository.updateSession).toHaveBeenCalledWith(CANDIDATE_SESSION, expect.objectContaining({ status: 'crashed' }));
+      expect(repository.promoteStandbySession).not.toHaveBeenCalled();
+      expect(runtime.retire).not.toHaveBeenCalled();
+    });
+
+    it('aborts without promoting when the read fails', async () => {
+      const { deps, runtime, repository } = makeDeps(log);
+      mockUntilM3(runtime);
+      runtime.computeWorkspaceManifest.mockResolvedValueOnce({
+        ok: false as const,
+        error: { code: RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED, message: 'exec failed' },
+      } as never);
+
+      const result = await handoverAgentRuntime(deps, INPUT);
+
+      expect(result).toEqual({
+        ok: false,
+        error: { stage: 'source_manifest', promoted: false, message: 'exec failed', code: RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED },
+      });
+      expect(runtime.discardCandidate).toHaveBeenCalledWith(CANDIDATE_REF);
+      expect(repository.promoteStandbySession).not.toHaveBeenCalled();
+      expect(runtime.retire).not.toHaveBeenCalled();
+    });
+
+    it('maps a source that changed under the read to the busy code', async () => {
+      const { deps, runtime } = makeDeps(log);
+      mockUntilM3(runtime);
+      runtime.computeWorkspaceManifest.mockResolvedValueOnce({
+        ok: false as const,
+        error: { code: RUNTIME_ERROR_CODES.WORKSPACE_CHANGED, message: 'workspace changed while it was read' },
+      } as never);
+
+      const result = await handoverAgentRuntime(deps, INPUT);
+
+      expect(result).toMatchObject({ ok: false, error: { stage: 'source_manifest', code: UPDATE_AGENT_BUSY_CODE, promoted: false } });
+    });
+
+    it('promotes when it equals the manifest the candidate was verified against', async () => {
+      const { deps, runtime, repository } = makeDeps(log);
+      mockUntilM3(runtime);
+      runtime.computeWorkspaceManifest.mockResolvedValueOnce({ ok: true as const, data: [...MANIFEST] });
+
+      const result = await handoverAgentRuntime(deps, INPUT);
+
+      expect(result).toEqual(SUCCESS);
+      expect(runtime.computeWorkspaceManifest).toHaveBeenCalledTimes(4);
+      expect(repository.promoteStandbySession).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('fails with the busy code, without a retry, when the source tar reports a changed file during the copy', async () => {

@@ -175,7 +175,7 @@ export interface NomadCandidateJob {
 
 const AGENT_JOB_PREFIX = 'agent-';
 
-function agentJobId(agentId: string): string {
+export function agentJobId(agentId: string): string {
   return `${AGENT_JOB_PREFIX}${agentId}`;
 }
 

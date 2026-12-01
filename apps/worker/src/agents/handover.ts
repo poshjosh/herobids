@@ -3,6 +3,7 @@ import type {
   Result,
   RuntimeCandidateLaunchConfig,
   RuntimePort,
+  WorkspaceManifestEntry,
 } from '@herobids/domain';
 import { err, ok, RUNTIME_ERROR_CODES } from '@herobids/domain';
 import { createLogger } from '../logger.js';
@@ -160,7 +161,8 @@ async function attemptWithRetries(step: () => Promise<void>): Promise<string | n
  * The candidate starts in standby while the agent is paused, and its start-up waits for the resume, so it does
  * nothing until the caller resumes the agent. The caller has paused the agent, so the source takes no new work, but
  * its runtime is not stopped and a task already in flight can still write: the workspace is copied once, then a
- * busy check (M1 versus M2) decides whether the copy is trustworthy. This function never pauses or resumes
+ * busy check (M1 versus M2) decides whether the copy is trustworthy, and a last read (M3) just before promotion
+ * covers writes after M2. This function never pauses or resumes
  * the agent; the caller does.
  */
 export async function handoverAgentRuntime(
@@ -250,6 +252,7 @@ export async function handoverAgentRuntime(
   // wrote during the copy, so the copy may be incomplete.
   if (!(await gate('transfer'))) return abortBeforePromotion('transfer', 'update stage refused');
   let copied = false;
+  let verifiedSourceManifest: WorkspaceManifestEntry[] = [];
   let lastTransferError = 'workspace transfer did not complete';
   for (let attempt = 1; attempt <= MAX_TRANSFER_ATTEMPTS; attempt++) {
     if (attempt > 1) {
@@ -305,6 +308,7 @@ export async function handoverAgentRuntime(
       { agentId, sourceSessionId, candidateSessionId, attempt, files: after.data.length, bytes: transfer.data.bytes },
       'workspace verified',
     );
+    verifiedSourceManifest = after.data;
     copied = true;
     break;
   }
@@ -316,6 +320,16 @@ export async function handoverAgentRuntime(
 
   const stagedSessionId: string = candidateSessionId;
   const stagedRef: string = candidateRef;
+
+  // M3: the source manifest just before promotion. A task already running when the agent was paused can keep writing
+  // after M2; promotion retires the source, so any such write would be lost.
+  const beforePromotion = await runtime.computeWorkspaceManifest(sourceRuntimeRef);
+  if (!beforePromotion.ok) {
+    return abortBeforePromotion('source_manifest', beforePromotion.error.message, sourceReadCode(beforePromotion.error));
+  }
+  if (!manifestsEqual(verifiedSourceManifest, beforePromotion.data)) {
+    return abortBeforePromotion('verify', 'agent wrote to its workspace before promotion', UPDATE_AGENT_BUSY_CODE);
+  }
 
   if (!(await gate('promote'))) return abortBeforePromotion('promote', 'update cancelled before promotion');
 
