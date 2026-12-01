@@ -521,7 +521,7 @@ describe.skipIf(!ENABLED)('NomadRuntimeAdapter update path (disposable local Nom
     expect(await archiveListing(candidate)).toEqual(await archiveListing(source));
   }, 240_000);
 
-  it('hands over end to end: verified copy, promotion, source job purged, candidate keeps its job id, gate opened', async () => {
+  it('hands over end to end: verified copy, promotion, source job purged, old allocations exited, candidate keeps its job id', async () => {
     const agentId = newAgent();
     const source = await launchSource(agentId);
     expect((await execJob(source, FIDELITY_SETUP)).code).toBe(0);
@@ -544,6 +544,8 @@ describe.skipIf(!ENABLED)('NomadRuntimeAdapter update path (disposable local Nom
 
     // Retire purged the old job. The candidate keeps its ID and is running.
     expect(await readJob(source)).toBeNull();
+    // Retire waits for the old allocation to exit, so none can still run (an empty list means it was already collected).
+    expect((await readAllocations(source)).filter((alloc) => !['complete', 'failed', 'lost'].includes(alloc.ClientStatus))).toEqual([]);
     expect(await readJob(candidate)).not.toBeNull();
     expect((await readAllocations(candidate)).some((alloc) => alloc.ClientStatus === 'running')).toBe(true);
     expect((await jobIds()).filter((id) => id.startsWith(`agent-${agentId}`))).toEqual([candidate]);
