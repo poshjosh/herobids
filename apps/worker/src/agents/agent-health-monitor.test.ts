@@ -91,6 +91,78 @@ describe('AgentHealthMonitor', () => {
     expect(sessionManager.markUnhealthy).not.toHaveBeenCalled();
   });
 
+  describe('start timeout for a session promoted from standby', () => {
+    const MINUTE_MS = 60_000;
+
+    function buildSeededMonitor(rows: Array<Record<string, unknown>>) {
+      const sessionManager = {
+        markUnhealthy: vi.fn().mockResolvedValue(undefined),
+        handleStartTimeout: vi.fn().mockResolvedValue(undefined),
+      };
+      const monitor = new AgentHealthMonitor(seededDb(rows) as any, sessionManager as any, {
+        checkIntervalMs: 1000,
+        heartbeatTimeoutMs: 30_000,
+        startTimeoutMs: MINUTE_MS,
+      });
+      return { monitor, sessionManager };
+    }
+
+    it('does not time out a candidate promoted just now, even though it was created minutes earlier', async () => {
+      // promoteStandbySession stamps startedAt at promotion and clears lastHeartbeatAt, so the
+      // standby row's creation time (10 minutes ago) no longer shows on the promoted row.
+      const promotedAt = new Date(Date.now() - 2_000);
+      const { monitor, sessionManager } = buildSeededMonitor([
+        { id: 'sess-promoted', agentId: 'agent-1', status: 'starting', startedAt: promotedAt, lastHeartbeatAt: null },
+      ]);
+
+      await (monitor as any).checkHealth();
+
+      expect(sessionManager.handleStartTimeout).not.toHaveBeenCalled();
+      expect(sessionManager.markUnhealthy).not.toHaveBeenCalled();
+    });
+
+    it('still times out a starting session whose start is older than the budget', async () => {
+      const { monitor, sessionManager } = buildSeededMonitor([
+        { id: 'sess-stale', agentId: 'agent-1', status: 'starting', startedAt: new Date(Date.now() - 10 * MINUTE_MS), lastHeartbeatAt: null },
+        { id: 'sess-fresh', agentId: 'agent-2', status: 'starting', startedAt: new Date(Date.now() - 2_000), lastHeartbeatAt: null },
+      ]);
+
+      await (monitor as any).checkHealth();
+
+      expect(sessionManager.handleStartTimeout).toHaveBeenCalledTimes(1);
+      expect(sessionManager.handleStartTimeout).toHaveBeenCalledWith('sess-stale');
+    });
+
+    it('does not time out a promoted candidate under the capacity-aware gate either', async () => {
+      const sessionManager = { markUnhealthy: vi.fn(), handleStartTimeout: vi.fn().mockResolvedValue(undefined) };
+      const launcher = {
+        supportsStartupObservation: () => true,
+        getActiveRuntimes: () => [],
+        observeStartup: vi.fn(),
+      };
+      const rows = [
+        { id: 'sess-promoted', agentId: 'agent-1', status: 'starting', startedAt: new Date(Date.now() - 2_000), lastHeartbeatAt: null },
+      ];
+      const monitor = new AgentHealthMonitor(
+        seededDb(rows) as any,
+        sessionManager as any,
+        {
+          checkIntervalMs: 1000,
+          heartbeatTimeoutMs: 30_000,
+          startTimeoutMs: MINUTE_MS,
+          capacityAwareStart: { enabled: true, capacityWaitTimeoutMs: 600_000, placedStartTimeoutMs: 120_000 },
+        },
+        launcher as any,
+      );
+
+      await (monitor as any).checkHealth();
+
+      expect(sessionManager.handleStartTimeout).not.toHaveBeenCalled();
+      // Only 'launching' sessions are observed; a promoted session is 'starting'.
+      expect(launcher.observeStartup).not.toHaveBeenCalled();
+    });
+  });
+
   it('routes stale running sessions to markUnhealthy', async () => {
     const { monitor, sessionManager } = buildMonitor([
       [{ id: 'sess-running', agentId: 'agent-1', lastHeartbeatAt: new Date('2026-06-02T00:00:00.000Z') }],

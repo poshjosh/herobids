@@ -310,6 +310,35 @@ describe.skipIf(!BASE_URL)('AgentRepository startup facts (integration)', () => 
       expect(candidate.imageRef).toBe('ghcr.io/poshjosh/herobids-agent:sha-new');
       expect(candidate.runtimeRef).toBe('herobids-agent-agent-1-abc123');
     });
+    it('judges the promoted session from the promotion time, not the standby creation time', async () => {
+      await setRowStatus(sessionId, 'running');
+      const candidateId = await repo.createSession({ agentId: 'agent-1', status: 'standby' });
+      const createdLongAgo = new Date(Date.now() - 10 * 60_000);
+      await scratch.sql`UPDATE agent_runtime_sessions
+        SET started_at = ${createdLongAgo}, last_heartbeat_at = ${createdLongAgo} WHERE id = ${candidateId}`;
+
+      const before = Date.now();
+      await repo.promoteStandbySession({
+        agentId: 'agent-1',
+        fromSessionId: sessionId,
+        toSessionId: candidateId,
+        imageRef: 'ghcr.io/poshjosh/herobids-agent:sha-new',
+        imageDigest: 'sha256:new',
+        runtimeRef: 'ref-new',
+      });
+      const after = Date.now();
+
+      const [row] = await scratch.sql`SELECT started_at, last_heartbeat_at FROM agent_runtime_sessions WHERE id = ${candidateId}`;
+      const startedAtMs = (row.started_at as Date).getTime();
+      expect(startedAtMs).toBeGreaterThanOrEqual(before);
+      expect(startedAtMs).toBeLessThanOrEqual(after);
+      expect(row.last_heartbeat_at).toBeNull();
+
+      // The retired source stops at the same instant the candidate starts.
+      const [source] = await scratch.sql`SELECT stopped_at FROM agent_runtime_sessions WHERE id = ${sessionId}`;
+      expect((source.stopped_at as Date).getTime()).toBe(startedAtMs);
+    });
+
     it('records a Nomad tag pin by its ref with no digest', async () => {
       await setRowStatus(sessionId, 'running');
       const candidateId = await repo.createSession({ agentId: 'agent-1', status: 'standby' });

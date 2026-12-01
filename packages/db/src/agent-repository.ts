@@ -940,9 +940,10 @@ export class AgentRepository {
   async promoteStandbySession(input: PromoteStandbySessionInput): Promise<PromoteStandbySessionResult> {
     try {
       await this.db.transaction(async (tx) => {
+        const now = new Date();
         const retired = await tx.update(agentRuntimeSessions).set({
           status: 'stopped',
-          stoppedAt: new Date(),
+          stoppedAt: now,
         }).where(and(
           eq(agentRuntimeSessions.id, input.fromSessionId),
           eq(agentRuntimeSessions.agentId, input.agentId),
@@ -955,6 +956,11 @@ export class AgentRepository {
           imageRef: input.imageRef,
           imageDigest: input.imageDigest,
           runtimeRef: input.runtimeRef,
+          // The start-timeout check measures from startedAt to the first heartbeat. The standby row's
+          // startedAt is the candidate's creation time, which can be minutes before promotion, and
+          // standby heartbeats are ignored, so judge the promoted session from the promotion time.
+          startedAt: now,
+          lastHeartbeatAt: null,
         }).where(and(
           eq(agentRuntimeSessions.id, input.toSessionId),
           eq(agentRuntimeSessions.agentId, input.agentId),
