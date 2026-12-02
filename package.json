@@ -1,6 +1,6 @@
 {
   "name": "herobids",
-  "version": "0.11.6",
+  "version": "0.12.0",
   "private": true,
   "description": "AI first trading",
   "type": "module",
