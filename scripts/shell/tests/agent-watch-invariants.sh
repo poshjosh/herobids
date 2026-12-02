@@ -57,7 +57,7 @@ COMPOSE_FILE="${REPO_ROOT}/docker-compose.yaml"
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 REDIS_HOST="${REDIS_HOST:-localhost}"
-REDIS_PORT="${REDIS_PORT:-6379}"
+REDIS_PORT="${REDIS_PORT:-${REDIS_HOST_PORT:-6379}}"   # REDIS_HOST_PORT: the host port docker compose publishes Redis on
 
 # redis-cli may not be installed locally — fall back to docker exec against the compose redis container
 if command -v redis-cli &>/dev/null; then

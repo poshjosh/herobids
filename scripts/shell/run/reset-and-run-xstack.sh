@@ -23,8 +23,9 @@
 #
 # PORT DECONFLICTION (the whole reason a plain `docker compose up` on both
 # stacks collides — they share 5432/6379, and herobids' dev web takes 8080):
-#   herobids : postgres 5432 · redis 6379 · api 3000 · web 8090 (WEB_PORT)
-#   traderton: boundary 8080 · postgres 5433 · redis 6380
+#   herobids : postgres 5432 (POSTGRES_HOST_PORT) · redis 6379 (REDIS_HOST_PORT) · api 3000 · web 8090 (WEB_PORT)
+#   traderton: boundary 8080 · postgres 5433 · redis 6380   (defaults; see the
+#              TRADERTON_POSTGRES_HOST_PORT / TRADERTON_REDIS_HOST_PORT overrides below)
 #   → 8080 is reserved for the traderton BOUNDARY (herobids' consume contract);
 #     herobids web is moved to 8090 via WEB_PORT (which also moves
 #     AUTH_FRONTEND_ORIGIN — they are coupled in docker-compose.dev.yaml, and
@@ -44,6 +45,9 @@
 #   scripts/shell/run/reset-and-run-xstack.sh --skip-setup # skip herobids quick-setup/agents
 #   scripts/shell/run/reset-and-run-xstack.sh --down       # tear BOTH stacks down
 #   WEB_PORT=8091 scripts/shell/run/reset-and-run-xstack.sh # override herobids web port
+#   POSTGRES_HOST_PORT=5434 REDIS_HOST_PORT=6382 scripts/shell/run/reset-and-run-xstack.sh # move herobids' Postgres and Redis host ports
+#   TRADERTON_POSTGRES_HOST_PORT=5435 TRADERTON_REDIS_HOST_PORT=6381 \
+#     scripts/shell/run/reset-and-run-xstack.sh             # move traderton's pg/redis host ports
 #
 # WARNING: the default (non---down) path DESTROYS local data volumes on BOTH
 #   stacks (traderton `down -v`; herobids reset-and-run). Do not run against
@@ -58,6 +62,19 @@ TRADERTON_ROOT="$(cd "$HEROBIDS_ROOT/../traderton" && pwd)"
 # herobids web port (also drives AUTH_FRONTEND_ORIGIN via docker-compose.dev.yaml).
 # Default 8090 so it does NOT collide with the traderton boundary on 8080.
 export WEB_PORT="${WEB_PORT:-8090}"
+
+# herobids Postgres host port (docker-compose.yaml publishes ${POSTGRES_HOST_PORT:-5432}:5432). Override it when
+# 5432 is taken on this machine. build-and-run.sh derives its admin-seed DATABASE_URL from it. Set it in the shell
+# or in .env.ops.dev (both docker compose and build-and-run.sh read that file's exports).
+export POSTGRES_HOST_PORT="${POSTGRES_HOST_PORT:-5432}"
+# herobids Redis host port (docker-compose.yaml publishes ${REDIS_HOST_PORT:-6379}:6379). Same idea as above.
+export REDIS_HOST_PORT="${REDIS_HOST_PORT:-6379}"
+
+# traderton host ports for Postgres and Redis, published through the overlay
+# docker/traderton-xstack.override.yml. Override them when another stack on this
+# machine already uses 5433 or 6380. Only the host side moves.
+export TRADERTON_POSTGRES_HOST_PORT="${TRADERTON_POSTGRES_HOST_PORT:-5433}"
+export TRADERTON_REDIS_HOST_PORT="${TRADERTON_REDIS_HOST_PORT:-6380}"
 
 # traderton compose invocation: its own compose + the herobids-side host-port
 # remap overlay, under a dedicated project name so it never fights herobids.
@@ -126,7 +143,7 @@ fi
 log "Step 1a: Tearing down any prior traderton xstack (clean slate)..."
 "${TRADERTON_COMPOSE[@]}" down -v --remove-orphans 2>&1 | sed 's/^/  /' || log "WARNING: prior traderton teardown reported errors (continuing)"
 
-log "Step 1b: Bringing up traderton (boundary :8080, postgres :5433, redis :6380)..."
+log "Step 1b: Bringing up traderton (boundary :8080, postgres :${TRADERTON_POSTGRES_HOST_PORT}, redis :${TRADERTON_REDIS_HOST_PORT})..."
 "${TRADERTON_COMPOSE[@]}" up -d --build || error_exit "traderton stack failed to start"
 
 # ---------------------------------------------------------------------------
@@ -182,7 +199,7 @@ fi
 cat <<EOF
 [$(date '+%Y-%m-%d %H:%M:%S')] Cross-stack up.
   herobids web : http://localhost:${WEB_PORT}
-  herobids api : http://localhost:3000
-  traderton    : boundary http://localhost:8080 (pg :5433, redis :6380)
+  herobids api : http://localhost:3000 (pg :${POSTGRES_HOST_PORT}, redis :${REDIS_HOST_PORT})
+  traderton    : boundary http://localhost:8080 (pg :${TRADERTON_POSTGRES_HOST_PORT}, redis :${TRADERTON_REDIS_HOST_PORT})
 Tear down BOTH with: scripts/shell/run/reset-and-run-xstack.sh --down
 EOF

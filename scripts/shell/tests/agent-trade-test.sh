@@ -193,7 +193,7 @@ fi
 # Export DATABASE_URL for the TS script (used to promote admin user if needed)
 # ---------------------------------------------------------------------------
 
-: "${DATABASE_URL:=postgres://herobids:herobids@localhost:5432/herobids}"
+: "${DATABASE_URL:=postgres://herobids:herobids@localhost:${POSTGRES_HOST_PORT:-5432}/herobids}"
 export DATABASE_URL
 
 # ---------------------------------------------------------------------------

@@ -408,6 +408,12 @@ fi
 
 # ─── Apply defaults for vars not set in env file ─────────────────────────────
 
+# Host-side URLs for the TypeScript test scripts under scripts/ts, which otherwise fall back to localhost:5432 / 6379.
+# They follow the ports docker compose publishes Postgres and Redis on (default 5432 and 6379). A value set in the
+# env file or the shell wins.
+export DATABASE_URL="${DATABASE_URL:-postgres://herobids:herobids@localhost:${POSTGRES_HOST_PORT:-5432}/herobids}"
+export REDIS_URL="${REDIS_URL:-redis://localhost:${REDIS_HOST_PORT:-6379}}"
+
 : "${API_BASE_URL:=http://localhost:3000}"
 : "${TEST_EMAIL:=trade-test@local.test}"
 : "${TEST_PASSWORD:=TradeTest123!}"

@@ -48,7 +48,11 @@ infra/hetzner/scripts/release-agent-image.sh --env staging
 ```
 
 Run both herobids and the external trading service it depends
+
 ```sh
+cd /Users/chinomso.ikwuagwu/dev_ai/herobids
+POSTGRES_HOST_PORT=5434 REDIS_HOST_PORT=6382 \
+TRADERTON_POSTGRES_HOST_PORT=5435 TRADERTON_REDIS_HOST_PORT=6381 \
 scripts/shell/run/reset-and-run-xstack.sh
 ```
 
@@ -58,8 +62,19 @@ scripts/shell/run/dev-with-stripe-webhook.sh
 ```
 
 Tag release the specified version, updating changelog and package.json
+
 ```sh
+cd /Users/chinomso.ikwuagwu/dev_ai/herobids
+POSTGRES_HOST_PORT=5434 REDIS_HOST_PORT=6382 \
+TRADERTON_POSTGRES_HOST_PORT=5435 TRADERTON_REDIS_HOST_PORT=6381 \
 scripts/shell/ops/release.sh <version> --all
+```
+
+```sh
+cd /Users/chinomso.ikwuagwu/dev_ai/herobids
+POSTGRES_HOST_PORT=5434 REDIS_HOST_PORT=6382 \
+TRADERTON_POSTGRES_HOST_PORT=5435 TRADERTON_REDIS_HOST_PORT=6381 \
+scripts/shell/ops/release-xstack.sh --tv <traderton-version> --hv <herobids-version>
 ```
 
 ## staging|production

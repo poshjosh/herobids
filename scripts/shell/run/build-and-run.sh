@@ -106,7 +106,8 @@ fi
 # 5. Seed admin user (optional — skipped if ADMIN_EMAIL is not set)
 log "Step 5: Seeding admin user..."
 # Default to the local dev postgres URL if not explicitly provided
-export DATABASE_URL="${DATABASE_URL:-postgres://herobids:herobids@localhost:5432/herobids}"
+# The host port follows POSTGRES_HOST_PORT (the port docker-compose.yaml publishes Postgres on, default 5432).
+export DATABASE_URL="${DATABASE_URL:-postgres://herobids:herobids@localhost:${POSTGRES_HOST_PORT:-5432}/herobids}"
 pnpm --filter scripts seed-admin || error_exit "Failed to seed admin user"
 
 if should_preload_ollama; then

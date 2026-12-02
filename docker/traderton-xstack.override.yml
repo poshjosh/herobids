@@ -21,6 +21,15 @@
 # with only the remapped entry. Verified against the collision bug where both
 # 5432 AND 5433 (and 6379 AND 6380) got published.
 #
+# The remapped host ports are configurable, so a machine where 5433 or 6380 is
+# already taken (another stack's Postgres, for example) can pick others without
+# editing this file. Set them in the shell, or in traderton/.env (compose reads
+# the .env next to the first -f file):
+#   TRADERTON_POSTGRES_HOST_PORT   host port for traderton's Postgres (default 5433)
+#   TRADERTON_REDIS_HOST_PORT      host port for traderton's Redis    (default 6380)
+# Only the host side changes. Inside the compose network the boundary still
+# reaches postgres:5432 and redis:6379.
+#
 # Applied when bringing the traderton stack up from herobids:
 #   docker compose -p traderton_xstack \
 #     -f ../traderton/docker-compose.yml \
@@ -37,11 +46,11 @@
 services:
   postgres:
     ports: !override
-      - "5433:5432"
+      - "${TRADERTON_POSTGRES_HOST_PORT:-5433}:5432"
 
   redis:
     ports: !override
-      - "6380:6379"
+      - "${TRADERTON_REDIS_HOST_PORT:-6380}:6379"
 
 networks:
   default:

@@ -2,7 +2,8 @@ services:
   postgres:
     image: postgres:17-alpine
     ports:
-      - '5432:5432'
+      # Host side is configurable (POSTGRES_HOST_PORT, default 5432) for machines where 5432 is taken. The container side stays 5432.
+      - '${POSTGRES_HOST_PORT:-5432}:5432'
     # max_connections is left at the image default (100) on purpose. The primary
     # mitigation for the agent fan-out is the small per-agent pool (max 2) added in
     # packages/db createDatabase. Raising max_connections costs ~10 MB of backend
@@ -30,7 +31,8 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - '6379:6379'
+      # Host side is configurable (REDIS_HOST_PORT, default 6379) for machines where 6379 is taken. The container side stays 6379.
+      - '${REDIS_HOST_PORT:-6379}:6379'
     # maxmemory/maxmemory-policy is a defense-in-depth safety net, not the primary
     # fix — agent stream growth is bounded at the application layer via MAXLEN
     # (see AGENT_STREAM_MAXLEN in packages/domain/src/agent-protocol.ts).

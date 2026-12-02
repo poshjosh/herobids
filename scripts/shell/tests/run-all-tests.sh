@@ -256,8 +256,10 @@ docker compose -f "${ROOT}/docker-compose.yaml" build migrate 2>&1 | tail -1
 docker compose -f "${ROOT}/docker-compose.yaml" run --rm migrate 2>/dev/null || \
   docker compose -f "${ROOT}/docker-compose.yaml" up --no-deps --build --exit-code-from migrate migrate
 
-DATABASE_URL="postgres://herobids:herobids@localhost:5432/herobids"
-REDIS_URL="redis://localhost:6379"
+# Always the local compose services (the integration tests truncate tables, so a DATABASE_URL set elsewhere is
+# deliberately NOT honoured). The host ports follow the compose port settings, default 5432 and 6379.
+DATABASE_URL="postgres://herobids:herobids@localhost:${POSTGRES_HOST_PORT:-5432}/herobids"
+REDIS_URL="redis://localhost:${REDIS_HOST_PORT:-6379}"
 export DATABASE_URL REDIS_URL
 
 # Load CREDENTIAL_ENCRYPTION_KEY from .env if not already set in the environment

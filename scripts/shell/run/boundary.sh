@@ -156,7 +156,7 @@ ensure_boundary_up() {
     if [[ "${pre_existed}" == "false" ]]; then
       TRADERTON_CREATED=true
     fi
-    boundary_log "Building and starting the traderton boundary stack (host ports remapped: pg 5433, redis 6380)…"
+    boundary_log "Building and starting the traderton boundary stack (host ports remapped: pg ${TRADERTON_POSTGRES_HOST_PORT:-5433}, redis ${TRADERTON_REDIS_HOST_PORT:-6380})…"
     boundary_compose up -d --build
   fi
 
