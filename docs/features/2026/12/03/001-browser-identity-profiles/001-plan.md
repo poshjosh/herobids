@@ -1,6 +1,6 @@
 # Implementation Plan: Browser Identity Profiles for Agent Web Tools
 
-Status: draft for review.
+Status: decisions confirmed by the owner (2026-12-03). The update script is implemented; the rest is not.
 
 ## 1. Problem and goal
 
@@ -28,6 +28,10 @@ Goal: every tool that talks to a third-party site presents one consistent, belie
 | D5 | `make_http_request` | Add the profile UA and `Accept-Language` only when the agent did not set them. Do not add `Accept`. | It is an API client. A browser `Accept: text/html` could change content negotiation and make JSON APIs return HTML. The agent's explicit headers always win. |
 | D6 | `browse_interactive` | Apply the profile through CDP `Emulation.setUserAgentOverride` (UA, `acceptLanguage`, `platform`, `userAgentMetadata`) before the first navigation | Changes the UA header, `navigator.userAgent`, `navigator.platform` and the `Sec-CH-UA*` hints together. A UA string alone is easy to catch because the hints and `navigator.platform` would disagree with it. |
 | D7 | New env var | None | The file path comes from `MONOREPO_CONFIG_DIR`, like `providers.yaml`. No env override is justified, so no `.example` file changes. |
+| D8 | Selection scope (owner decision) | **Per agent**, not per runtime session | Confirmed in section 9, question 1. |
+| D9 | Fetch metadata headers (owner decision) | `browse_url` and `read_document` also send `Sec-Fetch-*` and `Upgrade-Insecure-Requests`. `make_http_request` does not. | Confirmed in section 9, question 2. Real browsers send them on page loads, and a browser UA without them is easy to spot. API calls from `make_http_request` are not page loads, so they stay without them (same reasoning as D5). |
+| D10 | `agent-browser` gap (owner decision) | If the spike finds no way to set a UA on that CLI, **ship anyway and document the gap** | Confirmed in section 9, question 3. The other tools get the identity now. Agents are steered to `browse_interactive` where a skill allows it. |
+| D11 | Keeping the list current (owner decision) | A script, `scripts/ts/update-browser-profiles.ts`, rewrites the version-dependent fields. The startup staleness warning names the script. No owner rota, no scheduled job. | Confirmed in section 9, question 4. See section 3.1. |
 
 Open questions are in section 9.
 
@@ -37,55 +41,84 @@ Operator config, deploy/restart lifecycle, inline comments as documentation.
 
 ```yaml
 # Curated browser identities for agent web tools (browse_url, read_document,
-# make_http_request, browse_interactive). Each agent gets ONE profile, chosen by a
-# stable hash of its agentId and weighted by `weight`.
-# Keep this list current: refresh versions from the stable channels and update reviewedAt.
-reviewedAt: 2026-12-03        # date the UA versions were last checked against current stable releases
-staleAfterDays: 90            # the worker logs a warning at startup when reviewedAt is older than this
-
+# make_http_request, browse_interactive). Each agent gets ONE profile, chosen by a stable
+# hash of its agentId and weighted by `weight`.
+#
+# Operator-owned fields: id, weight, browser, os, acceptLanguage, sendsFetchMetadata, sendsFetchUser.
+# Derived fields (userAgent, platform, clientHints) and reviewedAt are rewritten by:
+#   pnpm --filter @herobids/scripts run update-browser-profiles
+# Do not edit derived fields by hand.
+reviewedAt: 2026-12-03          # set by the script; the worker warns at startup when older than staleAfterDays
+staleAfterDays: 90
 profiles:
   - id: chrome-windows
-    weight: 4                 # relative selection weight
-    userAgent: "<Chrome stable UA on Windows 10/11>"
-    platform: Win32           # navigator.platform
-    acceptLanguage: "en-US,en;q=0.9"
-    clientHints:              # Chromium only. Omit for Firefox and Safari, which do not send Sec-CH-UA.
-      brands:
-        - { brand: Chromium, version: "<major>" }
-        - { brand: Google Chrome, version: "<major>" }
-        - { brand: Not.A/Brand, version: "99" }
-      fullVersion: "<full version>"
+    weight: 4                   # relative selection weight
+    browser: chrome             # chrome | edge | firefox | safari (used by the update script)
+    os: windows                 # windows | macos | linux (used by the update script)
+    acceptLanguage: en-US,en;q=0.9
+    # sendsFetchMetadata: true  # optional, default true. false = send no Sec-Fetch-* and no Upgrade-Insecure-Requests
+    # sendsFetchUser: true      # optional, default true. false = omit Sec-Fetch-User only (Safari does this)
+    userAgent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36
+    platform: Win32             # navigator.platform
+    clientHints:                # Chromium browsers only. Firefox and Safari send no Sec-CH-UA.
+      brands:                   # order and the "Not.A/Brand" entry follow Chromium's rules for this major version
+        - { brand: Google Chrome, version: "159" }
+        - { brand: Not/A)Brand, version: "8" }
+        - { brand: Chromium, version: "159" }
+      fullVersionList:
+        - { brand: Google Chrome, version: 159.0.8154.59 }
+        - { brand: Not/A)Brand, version: 8.0.0.0 }
+        - { brand: Chromium, version: 159.0.8154.59 }
       platform: Windows
-      platformVersion: "10.0.0"
+      platformVersion: 15.0.0
       architecture: x86
       bitness: "64"
       mobile: false
-  - id: chrome-macos
-    # ...
-  - id: chrome-linux
-    # ...
-  - id: firefox-windows       # no clientHints
-    # ...
-  - id: safari-macos          # no clientHints
-    # ...
-  - id: edge-windows
-    # ...
+      model: ""
+      wow64: false
+  # chrome-macos, chrome-linux, edge-windows, firefox-windows, firefox-macos, safari-macos follow the same shape.
 ```
 
-The `<...>` values are placeholders. Fill them from the current stable releases when implementing, not from memory. Target 6 to 10 profiles across Chrome, Edge, Firefox and Safari on Windows, macOS and Linux. Desktop only.
+The values above are real output of the update script on 2026-12-03 (Chrome 159). Do not copy them by hand: run the script. Default set: 7 desktop profiles (Chrome on Windows, macOS and Linux; Edge on Windows; Firefox on Windows and macOS; Safari on macOS). Firefox uses `Accept-Language: en-US,en;q=0.5` and Safari sets `sendsFetchUser: false`, because that is how those browsers behave.
+
+### 3.1 Keeping the file current: `update-browser-profiles` script (D11)
+
+Script: `scripts/ts/update-browser-profiles.ts`. Package script: `update-browser-profiles` in `scripts/package.json`. New dependency: `yaml@^2.9.0` in the `@herobids/scripts` package, the same version the domain package already uses. It is needed to edit the file while keeping comments and operator edits.
+
+```bash
+pnpm --filter @herobids/scripts run update-browser-profiles                       # refresh and write
+pnpm --filter @herobids/scripts run update-browser-profiles -- --check            # no write; exit 1 if out of date
+pnpm --filter @herobids/scripts run update-browser-profiles -- --dry-run          # print the result
+pnpm --filter @herobids/scripts run update-browser-profiles -- --safari-version 26.1
+```
+
+What it does:
+
+- Looks up the current stable versions: Chrome (Google Version History API, per OS), Edge (Microsoft Edge updates API), Firefox (Mozilla product-details). All three are public, read-only GET requests that send no project data. Each lookup times out after 15 seconds. Any failed lookup aborts the run without touching the file.
+- Rewrites only the derived fields of each profile (`userAgent`, `platform`, `clientHints`) and sets `reviewedAt` to today. It never changes `id`, `weight`, `browser`, `os`, `acceptLanguage` or the fetch-metadata flags. YAML comments survive.
+- Builds the Chromium `Sec-CH-UA` brand list with the same rules Chromium uses: the "Not A Brand" entry and the order of the three brands depend on the major version. I checked the rules against the current Chromium source (`user_agent_utils.cc`).
+- Creates the file with the default profiles when it does not exist.
+- Safari has no public version feed. Without `--safari-version` the script leaves existing Safari profiles as they are and prints a note. When the Safari profile is created for the first time, the flag is required.
+- Writes atomically (temp file, then rename).
+
+Staleness warning (section 4.2): the worker's startup log names this command, for example `config/browser-profiles.yaml was last reviewed 2026-12-03 (limit 90 days). Run: pnpm --filter @herobids/scripts run update-browser-profiles`.
+
+Static values the script does not fetch (OS version in client hints, CPU architecture) live in one table at the top of the script. Review them if the OS landscape changes.
+
+Tested manually on 2026-12-03 against a temp file: creates the file; a second `--check` exits 0; after editing a User-Agent, `--check` exits 1; a normal run restores it and keeps an operator's changed `weight` and trailing comment; `pnpm lint` passes.
 
 ## 4. Code changes
 
 ### 4.1 Domain (`packages/domain`)
 
-- `src/models/browser-profiles.ts` (new): Zod schemas `BrowserProfileSchema`, `BrowserProfilesYamlSchema` and types. Validation: unique `id`, `weight` is a positive int, at least one profile, `clientHints` optional, `reviewedAt` is a date.
+- `src/models/browser-profiles.ts` (new): Zod schemas `BrowserProfileSchema`, `BrowserProfilesYamlSchema` and types. Validation: unique `id`, `weight` is a positive int, at least one profile, `browser` and `os` enums, `clientHints` optional (brands, fullVersionList, platform, platformVersion, architecture, bitness, mobile, model, wow64), `sendsFetchMetadata` and `sendsFetchUser` optional booleans defaulting to true, `reviewedAt` a `YYYY-MM-DD` string, `staleAfterDays` a positive int.
 - `src/config/load-browser-profiles.ts` (new): `loadBrowserProfilesConfig(path)`, same shape as `loadProvidersConfig` (`readFileSync`, `parseYaml`, `Schema.parse`). Exported through the same subpath as `load-providers`.
 - `src/models/browser-profiles.ts`: pure `selectBrowserProfile(profiles, agentId)`. It hashes `agentId` with sha256, maps the hash into the weighted range and returns the profile. Deterministic, no `Math.random`.
-- `src/models/browser-profiles.ts`: `isBrowserProfilesStale(config, now)` for the startup warning.
+- `src/models/browser-profiles.ts`: `isBrowserProfilesStale(config, now)` for the startup warning. The forwarded profile (`BROWSER_PROFILE_JSON`) carries the fields the tools use and omits `weight`, `browser` and `os`.
 
 ### 4.2 Worker launch path (`apps/worker`)
 
-- `src/index.ts`: load `browser-profiles.yaml` next to `providers.yaml` (`resolve(MONOREPO_CONFIG_DIR, 'browser-profiles.yaml')`). Fail fast on parse or validation errors, per "validate at config load". Log a warning when stale. Pass the loaded config into the Docker manager config and the Nomad/runtime-lifecycle config.
+- `src/index.ts`: load `browser-profiles.yaml` next to `providers.yaml` (`resolve(MONOREPO_CONFIG_DIR, 'browser-profiles.yaml')`). Fail fast on parse or validation errors, per "validate at config load". Log a warning when stale. The message names the update script (section 3.1). Pass the loaded config into the Docker manager config and the Nomad/runtime-lifecycle config.
 - `src/agents/runtime-lifecycle.ts` (`buildAgentEnv`): add `browserProfiles` to `AgentEnvConfig`. When present, set `envOut['BROWSER_PROFILE_JSON'] = JSON.stringify(selectBrowserProfile(profiles, agentId))`. `agentId` is already a parameter.
 - `src/agents/docker-agent-manager.ts` (env array, ~L326): add the same entry beside `EXTERNAL_BACKEND_CONFIG_JSON`. Use one shared helper so the Docker and Nomad paths cannot drift.
 - `docker-compose.yaml`: no change. `BROWSER_PROFILE_JSON` is an internal container payload field and must not appear there.
@@ -94,17 +127,18 @@ The `<...>` values are placeholders. Fill them from the current stable releases 
 
 - Reads and Zod-parses `BROWSER_PROFILE_JSON` lazily at call time, like `file-limits.ts`, so tests can override the env.
 - `getBrowserProfile(): BrowserProfile | undefined`. Logs a single warning when it is absent (D4).
-- `buildNavigationHeaders(profile, { accept })`: returns `User-Agent`, `Accept-Language`, the per-tool `Accept`, and `Sec-CH-UA`, `Sec-CH-UA-Mobile`, `Sec-CH-UA-Platform` for Chromium profiles only.
+- `buildNavigationHeaders(profile, { accept, fetchSite })`: returns `User-Agent`, `Accept-Language`, the per-tool `Accept`, and `Sec-CH-UA`, `Sec-CH-UA-Mobile`, `Sec-CH-UA-Platform` for Chromium profiles only. When the profile's `sendsFetchMetadata` is not false it also returns `Upgrade-Insecure-Requests: 1`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate`, `Sec-Fetch-User: ?1` (skipped when `sendsFetchUser` is false) and `Sec-Fetch-Site` set from `fetchSite`.
+- `fetchSite` is `none` on the first request (as if the user typed the URL). On a redirect hop it is `same-origin` when the host is unchanged and `cross-site` when it changes. Same-site subdomain cases are approximated as `cross-site` in the first version.
 - `applyDefaultIdentityHeaders(profile, headers)`: for `make_http_request`. Adds `User-Agent` and `Accept-Language` only when the caller has not set them (case-insensitive check).
 
 ### 4.4 Tools
 
 | Tool | Change |
 |---|---|
-| `browse_url` (`web-access.ts` ~L344) | Replace the hardcoded `User-Agent` with `buildNavigationHeaders(profile, { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' })`. Keep the existing `Accept` value. SSRF, redirect and size handling stay unchanged. |
-| `read_document` (`web-access.ts` ~L603) | Same, with `accept: 'application/pdf,*/*;q=0.8'`. |
+| `browse_url` (`web-access.ts` ~L344) | Replace the hardcoded `User-Agent` with `buildNavigationHeaders(profile, { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', fetchSite })`. Keep the existing `Accept` value. The call sits inside the manual redirect loop, so `fetchSite` is recomputed for each hop. SSRF, redirect and size handling stay unchanged. |
+| `read_document` (`web-access.ts` ~L603) | Same, with `accept: 'application/pdf,*/*;q=0.8'`. Opening a PDF link is a navigation, so it gets the same `Sec-Fetch-*` set. |
 | `make_http_request` (`http-client.ts`) | Apply `applyDefaultIdentityHeaders` to the first request. On redirect hops, `currentHeaders` is currently reset to `undefined` (~L352). Keep dropping the agent's own headers (they may carry credentials), but re-apply the identity headers on every hop so the UA does not vanish mid-redirect. |
-| `browse_interactive` (`browser.ts` ~L264) | After `cdp.connect(...)` and before `Page.navigate`, send `Emulation.setUserAgentOverride` built from the profile. Failure to apply is warn-and-continue. `Network.enable` is not needed for this call. |
+| `browse_interactive` (`browser.ts` ~L264) | After `cdp.connect(...)` and before `Page.navigate`, send `Emulation.setUserAgentOverride` built from the profile: `userAgent`, `acceptLanguage`, `platform`, and `userAgentMetadata` taken from `clientHints` (omitted for Firefox and Safari). Failure to apply is warn-and-continue. `Network.enable` is not needed for this call. |
 | `search_web` | No change. |
 
 ### 4.5 `agent-browser` CLI (spike first)
@@ -113,7 +147,7 @@ The CLI connects to the same Browserless pool over CDP (`AGENT_BROWSER_CDP_URL`)
 
 1. Spike: run `agent-browser --help` in the built agent image and check the keys accepted by `~/.agent-browser/config.json`.
 2. If a config key or flag exists and works over CDP: have the worker also pass the UA, and have `scripts/agent-entrypoint.sh` write it into the two `config.json` files it already creates. Parse `BROWSER_PROFILE_JSON` with `node -e`, because the Alpine image may not have `jq`.
-3. If not supported: ship without it, and record the gap here and in the tool docs. Check whether the Browserless version in use accepts a per-connection user-agent launch argument on the CDP URL before choosing that route.
+3. If not supported (D10): **ship without it and document the gap** here, in `docs/tech/` tool notes and in the operator guide. Agents keep using it with the Browserless default identity. Check whether the Browserless version in use accepts a per-connection user-agent launch argument on the CDP URL before choosing that route.
 
 This step does not block 4.1 to 4.4.
 
@@ -139,8 +173,10 @@ Faking the UA only works if the rest of the browser agrees with it.
 Tests are behavior-focused.
 
 - `selectBrowserProfile` is stable for the same `agentId` and respects weights over a large sample.
+- `isBrowserProfilesStale` is true only after `staleAfterDays`, and the worker warning text contains the script command.
 - Schema rejects duplicate ids, an empty list, a bad `weight`, and a Chromium-style `clientHints` block with missing fields.
 - `browse_url` and `read_document` send the profile UA and no `OpenAIdom` string.
+- `browse_url` sends `Sec-Fetch-*` and `Upgrade-Insecure-Requests` with `Sec-Fetch-Site: none` on the first request and `cross-site` after a redirect to another host. A profile with `sendsFetchMetadata: false` sends none of them, and one with `sendsFetchUser: false` omits only `Sec-Fetch-User`. `make_http_request` never sends them.
 - `make_http_request` keeps an agent-supplied `User-Agent`, adds the profile UA when none is given, does not add `Accept`, and re-applies identity headers across a redirect without forwarding the agent's `Authorization`.
 - `browse_interactive` sends `Emulation.setUserAgentOverride` before `Page.navigate` (CDP stub), and continues when the call fails.
 - `buildAgentEnv` and the Docker manager both set `BROWSER_PROFILE_JSON`, and the value matches `selectBrowserProfile(profiles, agentId)`.
@@ -149,17 +185,17 @@ Tests are behavior-focused.
 
 ## 8. Rollout
 
-1. Merge domain schema, loader and the `browser-profiles.yaml` file. Nothing reads them yet.
+1. Merge the domain schema and loader, the update script, and `config/browser-profiles.yaml` (created by running the script). Nothing reads them yet.
 2. Merge the worker launch changes (`BROWSER_PROFILE_JSON`). Agents on the old image ignore the new env var.
 3. Merge the agent-side tool changes. Per D4, an agent image that is newer than its worker payload keeps working without a UA override.
 4. Relaunch one dev agent and verify the manual check in section 7 before wider rollout. Agents pick up the identity on their next relaunch or update, not live.
 
 ## 9. Open questions
 
-1. Per agent (D2) or per runtime session? Per agent keeps one stable identity for the agent's lifetime. Per session rotates on every relaunch. Default in this plan: per agent.
-2. Should `Sec-Fetch-*` headers (`Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Upgrade-Insecure-Requests`) be added to `browse_url`? Real browsers send them, but the first version leaves them out to keep the change small.
-3. Does the `agent-browser` spike (4.5) produce a usable option, or do we accept the gap for now?
-4. Who owns refreshing the profile versions? The `reviewedAt` warning only prompts. Needs an owner or a periodic task.
+1. **Resolved: per agent** (D2, D8). One stable identity for the agent's lifetime, kept across restarts and software updates.
+2. **Resolved: include `Sec-Fetch-*` and `Upgrade-Insecure-Requests`** on `browse_url` and `read_document` (D9, sections 3, 4.3, 4.4, 7).
+3. **Resolved: ship and document the gap** if the spike finds no UA option for `agent-browser` (D10, section 4.5).
+4. **Resolved: a refresh script**, with the startup warning pointing to it (D11, section 3.1). No owner rota or scheduled job for now.
 
 ## 10. Out of scope
 

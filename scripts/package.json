@@ -14,13 +14,15 @@
     "upsert-system-skills": "tsx ts/upsert-system-skills.ts",
     "agent-trade-test": "tsx ts/agent-trade-test.ts",
     "build-docs-index": "tsx ts/build-docs-index.ts",
-    "generate-signing-vectors": "tsx ts/generate-signing-vectors.ts"
+    "generate-signing-vectors": "tsx ts/generate-signing-vectors.ts",
+    "update-browser-profiles": "tsx ts/update-browser-profiles.ts"
   },
   "dependencies": {
     "@herobids/db": "workspace:*",
     "@herobids/domain": "workspace:*",
     "drizzle-orm": "^0.44.0",
-    "viem": "^2.28.0"
+    "viem": "^2.28.0",
+    "yaml": "^2.9.0"
   },
   "devDependencies": {
     "@types/node": "^25.9.1",
