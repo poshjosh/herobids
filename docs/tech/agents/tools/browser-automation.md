@@ -143,6 +143,14 @@ The CLI supports sessions (`--session <name>`), accessibility snapshots, element
 
 If `browserPool.enabled` is false, `SANDBOX_ALLOWED_HOSTS` is not set and the sandbox blocks all internal addresses — `agent-browser` cannot reach Browserless.
 
+### Known gap: no browser identity profile
+
+The other agent web tools present the agent's browser identity profile (`BROWSER_PROFILE_JSON`; see `docs/features/2026/12/03/001-browser-identity-profiles/001-plan.md`). The `agent-browser` CLI does **not**. It shows the Browserless default identity: the User-Agent of the Chrome that the pool launches. Neither the pool config in this repo nor the CLI changes it (`DEFAULT_LAUNCH_ARGS` in `infra/nomad/browser-pool.nomad.hcl` and `docker-compose.dev.yaml` is only `--no-sandbox --disable-dev-shm-usage`), so it is probably `HeadlessChrome/<version>` (not verified against the deployed pool).
+
+Why it cannot be set today: in `agent-browser@0.14.0`, `--user-agent`, `AGENT_BROWSER_USER_AGENT` and the `userAgent` key in `config.json` are only passed to Playwright when the CLI launches its own browser. When it attaches with `--cdp` or the `cdp` config key (our setup), `connectViaCDP` reuses the browser's existing context and ignores them. A test (local headless Chrome 156 on darwin-arm64, not Browserless or the agent image) showed that all three leave both `navigator.userAgent` and the request `User-Agent` unchanged, and that the same option does work when the CLI launches its own browser; the `connectViaCDP` source agrees. The CLI has no dedicated option for `navigator.platform` or client hints either. The `set headers` command was not tested as a workaround, and it would change only request headers, not `navigator.*` or `Sec-CH-UA*`. `scripts/agent-entrypoint.sh` therefore writes only the `cdp` key, and `BROWSER_PROFILE_JSON` is not read by it.
+
+Where a skill allows it, agents should prefer `browse_interactive`, which applies the profile (not to popups or new tabs: the CDP override covers one page target). Skills that call `Bash(agent-browser:*)` cannot switch tools. Revisit when upgrading `agent-browser` (check whether `connectViaCDP` applies `userAgent`). Passing a launch argument to Browserless per connection was not evaluated.
+
 ## `make_http_request` Tool
 
 A structured HTTP client for calling external APIs. Gated behind the `system/web-access` skill.

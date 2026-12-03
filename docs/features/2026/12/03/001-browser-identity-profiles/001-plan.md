@@ -143,11 +143,13 @@ Tested manually on 2026-12-03 against a temp file: creates the file; a second `-
 
 ### 4.5 `agent-browser` CLI (spike first)
 
-The CLI connects to the same Browserless pool over CDP (`AGENT_BROWSER_CDP_URL`), so it bypasses the `browse_interactive` code path. I did not confirm whether `agent-browser@0.14.0` supports a user-agent option, or whether such an option applies when attaching over CDP (upstream issue #34 asks for `--user-agent`, but I did not confirm its status). Plan:
+The CLI connects to the same Browserless pool over CDP (`AGENT_BROWSER_CDP_URL`), so it bypasses the `browse_interactive` code path. Before the spike, it was not confirmed whether `agent-browser@0.14.0` supports a user-agent option, or whether such an option applies when attaching over CDP. Plan:
 
 1. Spike: run `agent-browser --help` in the built agent image and check the keys accepted by `~/.agent-browser/config.json`.
 2. If a config key or flag exists and works over CDP: have the worker also pass the UA, and have `scripts/agent-entrypoint.sh` write it into the two `config.json` files it already creates. Parse `BROWSER_PROFILE_JSON` with `node -e`, because the Alpine image may not have `jq`.
 3. If not supported (D10): **ship without it and document the gap** here, in `docs/tech/` tool notes and in the operator guide. Agents keep using it with the Browserless default identity. Check whether the Browserless version in use accepts a per-connection user-agent launch argument on the CDP URL before choosing that route.
+
+**Outcome (W7 spike, 2026-12-03, `agent-browser@0.14.0`):** the CLI has a user-agent option (`--user-agent`, `AGENT_BROWSER_USER_AGENT`, config key `userAgent`), but it is applied only when the CLI launches its own browser. When attached over CDP (`--cdp` or the config `cdp` key, our setup), `connectViaCDP` ignores it. Confirmed in the v0.14.0 source and with a local headless Chrome 156 (darwin-arm64): `navigator.userAgent` and the request `User-Agent` stayed at the browser default, while a control run without CDP applied the UA. There is no option for `Accept-Language`, platform or client hints. Per D10 we ship without it: `scripts/agent-entrypoint.sh` is unchanged and the gap is documented in `docs/tech/agents/tools/browser-automation.md`. Not evaluated: a per-connection Browserless launch argument, the `set headers` command, the Linux/Alpine build. The Browserless pool sets no UA (`DEFAULT_LAUNCH_ARGS` is `--no-sandbox --disable-dev-shm-usage`). Revisit on an `agent-browser` upgrade.
 
 This step does not block 4.1 to 4.4.
 
@@ -217,7 +219,7 @@ The update script (section 3.1) is already implemented and committed. The items 
 | W4 | `browse_url` and `read_document` use the profile (UA, `Accept-Language`, client hints, `Sec-Fetch-*`), `fetchSite` per redirect hop. Remove `OpenAIdom-Agent/1.0`. Tests. | 4.4, 7 | DONE |
 | W5 | `make_http_request`: default UA and `Accept-Language` only when absent, re-applied on redirect hops, no `Accept` added. Tests. | 4.4, 7 | DONE |
 | W6 | `browse_interactive`: `Emulation.setUserAgentOverride` before the first navigation (warn-and-continue), `Browser.getVersion` major-version mismatch warning. Tests with a CDP stub. | 4.4, 5, 7 | DONE |
-| W7 | `agent-browser` spike: check whether `agent-browser@0.14.0` supports a UA over CDP. Implement through the entrypoint if it does; otherwise document the gap (D10). | 4.5 | PENDING |
+| W7 | `agent-browser` spike: check whether `agent-browser@0.14.0` supports a UA over CDP. Implement through the entrypoint if it does; otherwise document the gap (D10). | 4.5 | DONE |
 | W8 | Documentation (`docs/best-practices/configuration.md`, `docs/tech/configuration.md`) and `CHANGELOG.md`. | 6 | PENDING |
 
 ## 12. Outstanding Issues
@@ -304,4 +306,15 @@ Low:
 6. The version-mismatch warning fires on every new session, which can be noisy with many agents on one stale profile. Optionally dedupe by `profileId` and `browserMajor`.
 7. Older `open` tests in `browser.test.ts` do not clear `BROWSER_PROFILE_JSON`; delete it in the file-level `beforeEach`.
 8. Not verified against a real Browserless instance: that `Browser.getVersion` and the override work on its proxied page endpoint (checked only on raw headless Chrome 156), and what a page sees in `navigator.userAgent` and `Sec-CH-UA*` (manual check in section 7).
+
+### W7: `agent-browser` spike
+
+Medium:
+1. The operator guide still has no note about the `agent-browser` gap (plan 4.5 step 3 names the plan, the `docs/tech/` tool notes and the operator guide). Add it with W8 or accept the tool note as sufficient.
+
+Low:
+2. The "prefer `browse_interactive`" advice has no link to where `browse_interactive` is described, and skills from skills.sh that call `Bash(agent-browser:*)` cannot switch tools.
+3. Optional back-links to the new section from `docs/tech/architecture/browser-pool.md` (~L9, ~L49) and `docs/best-practices/docker.md` (~L69).
+4. Unrelated doc errors found: `docs/features/2026/08/31/002-agent-browser-cli/000-notes.md` says the `agent-browser` daemon is Rust, but 0.14.0's daemon is Node/Playwright (`dist/daemon.js`); the entrypoint snippet in `browser-automation.md` omits the root-home config write the real script does.
+5. Not evaluated: a per-connection Browserless launch argument, the `set headers` command, the Linux/Alpine binary. The Browserless image is `ghcr.io/browserless/chromium:latest` (unpinned), so its default UA can change.
 
