@@ -6,6 +6,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 ### Changed
+- `browse_interactive` sends the profile's languages as a plain list (Chrome adds the q-weights).
 - Agent web tools present a curated browser identity instead of `OpenAIdom-Agent/1.0`; see `docs/tech/configuration.md`. The worker now requires a valid `config/browser-profiles.yaml`: a missing or invalid file stops it at startup.
 - Without a profile, `browse_url` and `read_document` send only their `Accept`; `make_http_request` sends only the agent's headers and `browse_interactive` keeps the Browserless default.
 - `make_http_request`: after any redirect other than 307/308 an agent-supplied `User-Agent` or `Accept-Language` is replaced by the profile value, because the agent's headers are dropped on those hops.

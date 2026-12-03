@@ -212,7 +212,7 @@ Each agent has one browser identity profile: a User-Agent, `Accept-Language`, pl
 
 `browse_url` and `read_document`:
 - Chromium profiles add `Sec-CH-UA`, `Sec-CH-UA-Mobile` and `Sec-CH-UA-Platform`.
-- Unless the profile sets `sendsFetchMetadata: false`, they also send `Upgrade-Insecure-Requests`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Site`. `Sec-Fetch-User` is added too unless the profile sets `sendsFetchUser: false`.
+- Unless the profile sets `sendsFetchMetadata: false`, they also send `Upgrade-Insecure-Requests`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate` (it reaches the server as `cors`, see the limits below) and `Sec-Fetch-Site`. `Sec-Fetch-User` is added too unless the profile sets `sendsFetchUser: false`.
 - `Sec-Fetch-Site` is `none` on the first request, then `same-origin` on a redirect hop to the same origin (scheme, host, port) and `cross-site` on a hop to another origin. Once a hop is cross-site, every later hop of that navigation stays `cross-site`. A move between subdomains of one site counts as cross-site.
 
 `make_http_request`:
@@ -221,15 +221,28 @@ Each agent has one browser identity profile: a User-Agent, `Accept-Language`, pl
 - On any redirect other than 307 or 308 the agent's own headers are dropped (they may carry credentials), so an agent-supplied `User-Agent` or `Accept-Language` is replaced by the profile value from the first redirect hop on. On 307 and 308 the agent's headers are kept.
 
 `browse_interactive`:
-- The override runs after the page, runtime and DOM domains are enabled and before the first navigation. It carries the profile's `userAgent`, `acceptLanguage`, `platform` and, for Chromium profiles, `userAgentMetadata`, so the request header, `navigator.userAgent`, `navigator.platform` and the `Sec-CH-UA*` hints agree. The call uses the default 10 s CDP timeout. A failed call is logged and the session continues with the browser default.
+- The override runs after the page, runtime and DOM domains are enabled and before the first navigation. It carries the profile's `userAgent`, `platform`, the profile's languages and, for Chromium profiles, `userAgentMetadata`, so the request header, `navigator.userAgent`, `navigator.platform` and the `Sec-CH-UA*` hints agree. The languages go as a plain list without q-weights (profile `en-US,en;q=0.9` becomes `en-US,en`). Chrome adds its own q-weights (`en-US,en;q=0.9`), so a Firefox-style `q=0.5` cannot be reproduced here. This is expected from the pre-fix observation (`en-US,en;q=0.9;q=0.9` on the wire) and a raw probe (`en-US,en` gave `en-US,en;q=0.9`), but the wire value was not re-verified after the fix. The call uses the default 10 s CDP timeout. A failed call is logged and the session continues with the browser default.
 - For a Chromium profile the tool then calls `Browser.getVersion` and logs a warning when the browser's Chrome major version differs from the profile's. This diagnostic has a 2 s timeout and never delays `open` beyond that. It only logs.
 - Chromium-only client hints are enforced by the profile schema: `clientHints` is required for Chrome and Edge profiles and rejected for Firefox and Safari profiles, so a Firefox or Safari profile sends no `Sec-CH-UA*`.
 
 Limits of `browse_interactive`:
 - The override applies to the one page target the session opened. Popups and new tabs opened by a page are not covered.
-- A Firefox or Safari profile sends no client hints, but the browser is Chrome, so a page may still read Chrome's `navigator.userAgentData`. This is not confirmed.
-- The override lives on the CDP socket. Each new session applies it again on `open`.
-- It was checked against headless Chrome 156 only, not against a deployed Browserless pool. What a page sees in `navigator.userAgent` and `Sec-CH-UA*` there is not yet verified.
+- A Firefox or Safari profile sends no `Sec-CH-UA*`, but the browser is Chrome, so on secure origins `navigator.userAgentData` is still defined (empty brands and platform). A real Firefox or Safari does not define it.
+- `sendsFetchMetadata` and `sendsFetchUser` are ignored. For the profiles tried, Chrome adds its own `Sec-Fetch-User` and `Upgrade-Insecure-Requests`.
+- On a non-secure HTTP origin Chrome sends no `Sec-CH-UA*` and has no `navigator.userAgentData`, with or without a profile.
+- The override lives on the CDP socket and is applied once per session. Each new session applies it again on `open`.
+
+Verified on 2026-12-03 against `ghcr.io/browserless/chromium:latest` (digest `sha256:15bf73bd6bc10f6b5fd690ee350c4a7afd1109783f54a7c593e6a1c5c7beb28d`, Chrome 159.0.8154.6):
+- Four profiles were tried (Chrome/Windows, Edge/Windows, Firefox/Windows, Safari/macOS), plus a no-profile control.
+- Browserless accepts the override. A page sees the profile in `navigator.userAgent`, `navigator.platform` and the request `User-Agent`.
+- For the Chromium profiles, `Sec-CH-UA*` and `navigator.userAgentData` matched the profile's `clientHints`. The Firefox and Safari profiles sent no `Sec-CH-UA*`.
+- `Browser.getVersion` works on the page-target websocket through the Browserless proxy. Its `userAgent` field still shows the default HeadlessChrome string, while `navigator.userAgent` and the request header carry the profile.
+- Harness deviations: the SSRF guard resolution was patched for `localhost` and `host.docker.internal`; a TCP forwarder inside the container made the echo server a secure origin; `fetch` and `WebSocket` were wrapped to record what the tools sent. The tool code was unmodified.
+- Not verified: other Chrome versions, the `Browser.getVersion` timeout path, popups and new tabs, `browse_url` redirect hops, the Node version in the agent image, the `read_document` header echo, `agent-browser`, and the wire `Accept-Language` after the R8 fix.
+
+Limits of `browse_url` and `read_document`:
+- Node's built-in fetch overwrites `Sec-Fetch-Mode` with `cors`. This was observed for `browse_url` (Node v22.22.3 in the harness; the agent image uses `node:22-alpine`, version not verified). The server sees `Sec-Fetch-Mode: cors` next to `Sec-Fetch-Dest: document` and `Sec-Fetch-User: ?1`. `read_document` uses the same code path, but the server-side header was not echoed for it. Fixing it needs a different HTTP client for these two tools.
+- Undici's `Accept-Encoding` (`br, gzip, deflate` seen on https), not a browser's, was observed on `browse_url` and `make_http_request`. `read_document` uses the same fetch path, but its header echo was not verified.
 
 Without a profile (`BROWSER_PROFILE_JSON` missing or invalid) the tools send no identity. The tool code inside the agent container logs a warning for this: once per process when the variable is absent, and once per distinct invalid value. The worker is not involved: it only warns at startup about a stale or future-dated `config/browser-profiles.yaml`, and it refuses to start on an invalid or missing file.
 - `browse_url` and `read_document` send only their own `Accept`, so the runtime's default `User-Agent` applies (Node's `fetch` default).
