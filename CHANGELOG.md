@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+## v0.12.2 - 2026-12-03
 ### Changed
 - `browse_interactive` sends the profile's languages as a plain list (Chrome adds the q-weights).
 - Agent web tools present a curated browser identity instead of `OpenAIdom-Agent/1.0`; see `docs/tech/configuration.md`. The worker now requires a valid `config/browser-profiles.yaml`: a missing or invalid file stops it at startup.
