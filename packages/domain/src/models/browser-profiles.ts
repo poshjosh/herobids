@@ -168,10 +168,30 @@ export function toForwardedBrowserProfile(profile: BrowserProfile): ForwardedBro
   return forwarded;
 }
 
+/** Bytes of the sha256 digest used per (agent, profile) pair. */
+const SELECTION_HASH_BYTES = 6;
+/** 2^48: number of distinct values in SELECTION_HASH_BYTES bytes. Exact in a double. */
+const SELECTION_HASH_RANGE = 2 ** (SELECTION_HASH_BYTES * 8);
+
+/** Deterministic uniform value strictly inside (0, 1) for an (agent, profile) pair. */
+function hashToOpenUnitInterval(agentId: string, profileId: string): number {
+  const digest = crypto.createHash('sha256').update(`${agentId}:${profileId}`).digest();
+  // The +0.5 offset keeps the result away from exactly 0 and 1, so Math.log(u) is finite and non-zero.
+  return (digest.readUIntBE(0, SELECTION_HASH_BYTES) + 0.5) / SELECTION_HASH_RANGE;
+}
+
 /**
- * Picks one profile for an agent. Pure and deterministic: sha256(agentId) is mapped into the
- * cumulative weight range, so an agent keeps its identity across restarts and software updates
- * while different agents spread over the set in proportion to `weight`.
+ * Picks one profile for an agent by weighted rendezvous (highest random weight) hashing. Pure and
+ * deterministic: every profile gets the score `-weight / ln(u)`, where `u` is a uniform value
+ * derived from sha256(`agentId:profileId`), and the highest score wins. The chance of winning is
+ * proportional to `weight`. The result depends only on the profile ids and weights, never on their
+ * order, so an agent keeps its identity across restarts and updates, and adding, removing or
+ * reweighting a profile only moves the agents whose winner changes (to or from that profile).
+ *
+ * Changing this algorithm or the hash input reassigns every agent. Profile ids are part of the
+ * hash input, so renaming a profile counts as removing it and adding a new one.
+ *
+ * Expects what the schema guarantees: unique ids and positive integer weights.
  *
  * @throws {Error} when `profiles` is empty (a validated config never is).
  */
@@ -179,21 +199,21 @@ export function selectBrowserProfile(
   profiles: readonly BrowserProfile[],
   agentId: string,
 ): BrowserProfile {
-  const totalWeight = profiles.reduce((sum, profile) => sum + profile.weight, 0);
-  if (profiles.length === 0 || totalWeight <= 0) {
-    throw new Error('selectBrowserProfile requires at least one profile with a positive weight');
-  }
-
-  // 48 bits stay exactly representable in a double; modulo bias is negligible for small weights.
-  const digest = crypto.createHash('sha256').update(agentId).digest();
-  let slot = digest.readUIntBE(0, 6) % totalWeight;
-
+  let best: BrowserProfile | undefined;
+  let bestScore = -Infinity;
   for (const profile of profiles) {
-    if (slot < profile.weight) return profile;
-    slot -= profile.weight;
+    const score = -profile.weight / Math.log(hashToOpenUnitInterval(agentId, profile.id));
+    const isBetter =
+      best === undefined || score > bestScore || (score === bestScore && profile.id < best.id);
+    if (isBetter) {
+      best = profile;
+      bestScore = score;
+    }
   }
-  // Unreachable: slot < totalWeight guarantees a match above.
-  throw new Error('selectBrowserProfile failed to map the hash into the weight range');
+  if (best === undefined) {
+    throw new Error('selectBrowserProfile requires at least one profile');
+  }
+  return best;
 }
 
 function startOfUtcDay(date: Date): number {

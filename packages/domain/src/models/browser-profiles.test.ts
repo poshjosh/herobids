@@ -372,6 +372,45 @@ describe('toForwardedBrowserProfile', () => {
 });
 
 describe('selectBrowserProfile', () => {
+  const agentIds = (count: number) => Array.from({ length: count }, (_, i) => `agent-${i}`);
+  const selectAll = (set: readonly BrowserProfile[], ids: readonly string[]) =>
+    ids.map((id) => selectBrowserProfile(set, id).id);
+
+  // Golden values. They pin the algorithm (weighted rendezvous over sha256 of
+  // `agentId:profileId`), so a change to any of them means every deployed agent gets a
+  // different browser identity. Update them only for a deliberate, announced identity reset.
+  describe('golden assignments', () => {
+    const fixture = profiles({
+      'chrome-windows': 40,
+      'chrome-macos': 25,
+      'edge-windows': 15,
+      'firefox-linux': 12,
+      'safari-macos': 8,
+    });
+    const GOLDEN: ReadonlyArray<readonly [string, string]> = [
+      ['agent-1', 'safari-macos'],
+      ['agent-2', 'chrome-windows'],
+      ['agent-3', 'chrome-windows'],
+      ['agent-4', 'chrome-windows'],
+      ['agent-5', 'firefox-linux'],
+      ['agent-6', 'edge-windows'],
+      ['agent-7', 'chrome-windows'],
+      ['agent-8', 'chrome-macos'],
+      ['agent-9', 'chrome-windows'],
+      ['agent-10', 'chrome-macos'],
+      ['agent-11', 'chrome-windows'],
+      ['agent-12', 'chrome-macos'],
+    ];
+
+    it.each(GOLDEN)('keeps %s on profile %s', (agentId, expectedProfileId) => {
+      expect(selectBrowserProfile(fixture, agentId).id).toBe(expectedProfileId);
+    });
+
+    it('covers every profile of the fixture', () => {
+      expect(new Set(GOLDEN.map(([, profileId]) => profileId)).size).toBe(fixture.length);
+    });
+  });
+
   it('returns the same profile for the same agentId on every call', () => {
     const set = profiles({ a: 3, b: 2, c: 1, d: 1 });
     const first = selectBrowserProfile(set, 'agent-42');
@@ -380,34 +419,111 @@ describe('selectBrowserProfile', () => {
     }
   });
 
+  it('returns the same profile whatever the order of the profile list', () => {
+    const set = profiles({ a: 5, b: 3, c: 2, d: 1, e: 4 });
+    const reversed = [...set].reverse();
+    const rotated = [...set.slice(2), ...set.slice(0, 2)];
+    const ids = agentIds(500);
+
+    const expected = selectAll(set, ids);
+
+    expect(selectAll(reversed, ids)).toEqual(expected);
+    expect(selectAll(rotated, ids)).toEqual(expected);
+  });
+
   it('respects weights over a large sample', () => {
     const set = profiles({ heavy: 6, medium: 3, light: 1 });
     const counts: Record<string, number> = { heavy: 0, medium: 0, light: 0 };
     const sample = 20_000;
 
-    for (let i = 0; i < sample; i++) {
-      const id = selectBrowserProfile(set, `agent-${i}`).id;
-      counts[id] = (counts[id] ?? 0) + 1;
-    }
+    for (const id of selectAll(set, agentIds(sample))) counts[id] = (counts[id] ?? 0) + 1;
 
-    expect(counts['heavy']! / sample).toBeGreaterThan(0.57);
-    expect(counts['heavy']! / sample).toBeLessThan(0.63);
-    expect(counts['medium']! / sample).toBeGreaterThan(0.27);
-    expect(counts['medium']! / sample).toBeLessThan(0.33);
-    expect(counts['light']! / sample).toBeGreaterThan(0.07);
-    expect(counts['light']! / sample).toBeLessThan(0.13);
+    // Standard deviation of a share is at most sqrt(0.25 / 20000) = 0.0035; 0.02 is about 5.7 sigma.
+    const tolerance = 0.02;
+    expect(Math.abs(counts['heavy']! / sample - 0.6)).toBeLessThan(tolerance);
+    expect(Math.abs(counts['medium']! / sample - 0.3)).toBeLessThan(tolerance);
+    expect(Math.abs(counts['light']! / sample - 0.1)).toBeLessThan(tolerance);
   });
 
   it('spreads different agentIds across every profile', () => {
     const set = profiles({ a: 1, b: 1, c: 1, d: 1, e: 1 });
-    const seen = new Set<string>();
-    for (let i = 0; i < 200; i++) seen.add(selectBrowserProfile(set, `agent-${i}`).id);
-    expect(seen.size).toBe(set.length);
+    expect(new Set(selectAll(set, agentIds(200))).size).toBe(set.length);
+  });
+
+  it('moves only the agents that pick a newly added profile', () => {
+    const before = profiles({ a: 4, b: 3, c: 2, d: 1 });
+    const after = [...before, ...profiles({ e: 2 })];
+    const ids = agentIds(6000);
+    const selectedBefore = selectAll(before, ids);
+    const selectedAfter = selectAll(after, ids);
+
+    const moved = ids.filter((_, i) => selectedBefore[i] !== selectedAfter[i]);
+
+    for (const agentId of moved) {
+      expect(selectBrowserProfile(after, agentId).id).toBe('e');
+    }
+    // The new profile holds 2 of 12 weight units. Standard deviation of the share is about 0.005.
+    expect(Math.abs(moved.length / ids.length - 2 / 12)).toBeLessThan(0.03);
+  });
+
+  it('moves only the agents of a removed profile', () => {
+    const before = profiles({ a: 4, b: 3, c: 2, d: 1 });
+    const after = before.filter((profile) => profile.id !== 'b');
+    const ids = agentIds(3000);
+    const selectedBefore = selectAll(before, ids);
+    const selectedAfter = selectAll(after, ids);
+
+    ids.forEach((_, i) => {
+      if (selectedBefore[i] === 'b') {
+        expect(selectedAfter[i]).not.toBe('b');
+      } else {
+        expect(selectedAfter[i]).toBe(selectedBefore[i]);
+      }
+    });
+    expect(selectedBefore).toContain('b');
+  });
+
+  it.each([
+    ['raised', 6],
+    ['lowered', 1],
+  ])('moves agents only to or from a profile whose weight is %s', (_label, newWeight) => {
+    const before = profiles({ a: 4, b: 3, c: 2, d: 1 });
+    const after = profiles({ a: 4, b: newWeight, c: 2, d: 1 });
+    const ids = agentIds(3000);
+    const selectedBefore = selectAll(before, ids);
+    const selectedAfter = selectAll(after, ids);
+
+    let movedCount = 0;
+    ids.forEach((_, i) => {
+      if (selectedBefore[i] === selectedAfter[i]) return;
+      movedCount += 1;
+      const touchesReweighted = selectedBefore[i] === 'b' || selectedAfter[i] === 'b';
+      expect(touchesReweighted).toBe(true);
+      // A heavier profile only attracts agents, a lighter one only loses them.
+      expect(newWeight > 3 ? selectedAfter[i] : selectedBefore[i]).toBe('b');
+    });
+    expect(movedCount).toBeGreaterThan(0);
   });
 
   it('always returns the only profile when there is one', () => {
     const set = profiles({ only: 5 });
     expect(selectBrowserProfile(set, 'any-agent').id).toBe('only');
+  });
+
+  it('handles the maximum weight without breaking the numbers', () => {
+    const set = profiles({
+      a: MAX_BROWSER_PROFILE_WEIGHT,
+      b: MAX_BROWSER_PROFILE_WEIGHT,
+      c: 1,
+    });
+    const sample = 4000;
+    const counts: Record<string, number> = { a: 0, b: 0, c: 0 };
+
+    for (const id of selectAll(set, agentIds(sample))) counts[id] = (counts[id] ?? 0) + 1;
+
+    expect(counts['a']! + counts['b']! + counts['c']!).toBe(sample);
+    expect(Math.abs(counts['a']! / sample - 0.5)).toBeLessThan(0.04);
+    expect(Math.abs(counts['b']! / sample - 0.5)).toBeLessThan(0.04);
   });
 
   it('throws on an empty profile list', () => {
