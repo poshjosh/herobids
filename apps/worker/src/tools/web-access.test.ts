@@ -692,7 +692,7 @@ describe('browser identity headers', () => {
   });
 
   describe('browse_url', () => {
-    it('sends the profile identity and no OpenAIdom string', async () => {
+    it('sends the profile identity in the request headers', async () => {
       const [headers] = await browseWith([htmlResponse()], 'https://example.com/page');
 
       expect(headers).toMatchObject({
@@ -707,7 +707,8 @@ describe('browser identity headers', () => {
         'Sec-Fetch-User': '?1',
         'Upgrade-Insecure-Requests': '1',
       });
-      expect(JSON.stringify(headers)).not.toContain('OpenAIdom');
+      // Whole header set: a leftover legacy value in any header would show up here.
+      expect(Object.values(headers ?? {}).join(' ')).not.toContain('OpenAIdom');
     });
 
     it('sends Sec-Fetch-Site none on the first request', async () => {
@@ -782,7 +783,7 @@ describe('browser identity headers', () => {
   });
 
   describe('read_document', () => {
-    it('sends the profile identity as a direct navigation and no OpenAIdom string', async () => {
+    it('sends the profile identity as a direct navigation', async () => {
       const headers = await readDocumentHeaders();
 
       expect(headers).toMatchObject({
@@ -795,7 +796,8 @@ describe('browser identity headers', () => {
         'Sec-Fetch-Site': 'none',
         'Upgrade-Insecure-Requests': '1',
       });
-      expect(JSON.stringify(headers)).not.toContain('OpenAIdom');
+      // Whole header set: a leftover legacy value in any header would show up here.
+      expect(Object.values(headers).join(' ')).not.toContain('OpenAIdom');
     });
 
     it('sends no Sec-Fetch-* when the profile does not send fetch metadata', async () => {

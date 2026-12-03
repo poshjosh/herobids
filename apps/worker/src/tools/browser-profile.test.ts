@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { toForwardedBrowserProfile, type ForwardedBrowserProfile } from '@herobids/domain';
+import { ForwardedBrowserProfileSchema, toForwardedBrowserProfile, type ForwardedBrowserProfile } from '@herobids/domain';
 import { loadBrowserProfilesConfig } from '@herobids/domain/config/load-browser-profiles';
 
 const { mockLogger } = vi.hoisted(() => ({
@@ -13,10 +13,47 @@ type BrowserProfileModule = typeof import('./browser-profile.js');
 const COMMITTED_CONFIG = fileURLToPath(new URL('../../../../config/browser-profiles.yaml', import.meta.url));
 const HTML_ACCEPT = 'text/html,application/xhtml+xml';
 
-function committedProfile(id: string): ForwardedBrowserProfile {
-  const profile = loadBrowserProfilesConfig(COMMITTED_CONFIG).profiles.find((p) => p.id === id);
-  if (!profile) throw new Error(`profile ${id} missing from config/browser-profiles.yaml`);
-  return toForwardedBrowserProfile(profile);
+// Inline fixtures: synthetic values on purpose, so a refresh of config/browser-profiles.yaml
+// (update-browser-profiles) can never change what these tests expect.
+const CHROMIUM_PROFILE: ForwardedBrowserProfile = {
+  id: 'fixture-chromium',
+  userAgent: 'Mozilla/5.0 (FixtureOS) FixtureKit/1.0 (KHTML, like Gecko) Chrome/77.0.0.0 Safari/537.36',
+  platform: 'FixturePlatform',
+  acceptLanguage: 'xx-YY,xx;q=0.9',
+  clientHints: {
+    brands: [
+      { brand: 'Fixture Browser', version: '77' },
+      { brand: 'Not/A)Brand', version: '3' },
+      { brand: 'Chromium', version: '77' },
+    ],
+    fullVersionList: [
+      { brand: 'Fixture Browser', version: '77.1.2.3' },
+      { brand: 'Not/A)Brand', version: '3.0.0.0' },
+      { brand: 'Chromium', version: '77.1.2.3' },
+    ],
+    platform: 'FixtureOS',
+    platformVersion: '1.2.3',
+    architecture: 'fixture-arch',
+    bitness: '64',
+    mobile: false,
+    model: '',
+    wow64: false,
+  },
+  sendsFetchMetadata: true,
+  sendsFetchUser: true,
+};
+
+const { clientHints: _clientHints, ...GECKO_PROFILE_BASE } = CHROMIUM_PROFILE;
+const GECKO_PROFILE: ForwardedBrowserProfile = {
+  ...GECKO_PROFILE_BASE,
+  id: 'fixture-gecko',
+  userAgent: 'Mozilla/5.0 (FixtureOS; rv:5.0) Gecko/20100101 FixtureFox/5.0',
+  acceptLanguage: 'xx-YY,xx;q=0.5',
+};
+
+/** The Sec-CH-UA value a profile must produce: its brands in order, each as "brand";v="version". */
+function expectedSecChUa(profile: ForwardedBrowserProfile): string {
+  return profile.clientHints!.brands.map(({ brand, version }) => `"${brand}";v="${version}"`).join(', ');
 }
 
 /** A fresh module instance, so the warn-once state does not leak between tests. */
@@ -41,7 +78,7 @@ describe('browser-profile', () => {
   describe('getBrowserProfile', () => {
     it('returns the profile parsed from BROWSER_PROFILE_JSON', async () => {
       const { getBrowserProfile } = await loadModule();
-      const profile = committedProfile('chrome-windows');
+      const profile = CHROMIUM_PROFILE;
       process.env['BROWSER_PROFILE_JSON'] = JSON.stringify(profile);
 
       expect(getBrowserProfile()).toEqual(profile);
@@ -71,7 +108,7 @@ describe('browser-profile', () => {
 
     it('returns undefined and names the failing field when the profile violates the schema', async () => {
       const { getBrowserProfile } = await loadModule();
-      const { userAgent: _userAgent, ...withoutUserAgent } = committedProfile('chrome-windows');
+      const { userAgent: _userAgent, ...withoutUserAgent } = CHROMIUM_PROFILE;
       process.env['BROWSER_PROFILE_JSON'] = JSON.stringify(withoutUserAgent);
 
       expect(getBrowserProfile()).toBeUndefined();
@@ -82,8 +119,8 @@ describe('browser-profile', () => {
 
     it('reflects env changes between calls', async () => {
       const { getBrowserProfile } = await loadModule();
-      const chrome = committedProfile('chrome-windows');
-      const firefox = committedProfile('firefox-windows');
+      const chrome = CHROMIUM_PROFILE;
+      const firefox = GECKO_PROFILE;
 
       process.env['BROWSER_PROFILE_JSON'] = JSON.stringify(chrome);
       expect(getBrowserProfile()?.id).toBe(chrome.id);
@@ -99,28 +136,28 @@ describe('browser-profile', () => {
   describe('buildNavigationHeaders', () => {
     it('sends the identity, per-tool Accept and Sec-CH-UA hints for a Chromium profile', async () => {
       const { buildNavigationHeaders } = await loadModule();
-      const profile = committedProfile('chrome-windows');
+      const profile = CHROMIUM_PROFILE;
 
       const headers = buildNavigationHeaders(profile, { accept: HTML_ACCEPT, fetchSite: 'none' });
 
       expect(headers['User-Agent']).toBe(profile.userAgent);
       expect(headers['Accept-Language']).toBe(profile.acceptLanguage);
       expect(headers['Accept']).toBe(HTML_ACCEPT);
-      expect(headers['Sec-CH-UA']).toBe('"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"');
-      expect(headers['Sec-CH-UA-Mobile']).toBe('?0');
-      expect(headers['Sec-CH-UA-Platform']).toBe('"Windows"');
+      expect(headers['Sec-CH-UA']).toBe(expectedSecChUa(profile));
+      expect(headers['Sec-CH-UA-Mobile']).toBe(profile.clientHints!.mobile ? '?1' : '?0');
+      expect(headers['Sec-CH-UA-Platform']).toBe(`"${profile.clientHints!.platform}"`);
     });
 
     it('keeps the brand order of the profile and escapes quotes in brand names', async () => {
       const { buildNavigationHeaders } = await loadModule();
-      const base = committedProfile('chrome-windows');
+      const base = CHROMIUM_PROFILE;
       const profile: ForwardedBrowserProfile = {
         ...base,
         clientHints: {
           ...base.clientHints!,
           mobile: true,
           brands: [
-            { brand: 'Chromium', version: '159' },
+            { brand: 'Chromium', version: '77' },
             { brand: 'Odd "Brand"', version: '24' },
           ],
         },
@@ -128,21 +165,22 @@ describe('browser-profile', () => {
 
       const headers = buildNavigationHeaders(profile, { accept: HTML_ACCEPT, fetchSite: 'none' });
 
-      expect(headers['Sec-CH-UA']).toBe('"Chromium";v="159", "Odd \\"Brand\\"";v="24"');
+      expect(headers['Sec-CH-UA']).toBe('"Chromium";v="77", "Odd \\"Brand\\"";v="24"');
       expect(headers['Sec-CH-UA-Mobile']).toBe('?1');
     });
 
-    it.each(['firefox-windows', 'safari-macos'])('sends no Sec-CH-UA headers for %s', async (id) => {
+    it('sends no Sec-CH-UA headers for a profile without client hints', async () => {
       const { buildNavigationHeaders } = await loadModule();
 
-      const headers = buildNavigationHeaders(committedProfile(id), { accept: HTML_ACCEPT, fetchSite: 'none' });
+      const headers = buildNavigationHeaders(GECKO_PROFILE, { accept: HTML_ACCEPT, fetchSite: 'none' });
 
+      expect(headers['User-Agent']).toBe(GECKO_PROFILE.userAgent);
       expect(Object.keys(headers).filter((name) => name.startsWith('Sec-CH-UA'))).toEqual([]);
     });
 
     it('sends fetch metadata with the given Sec-Fetch-Site for profiles that send it', async () => {
       const { buildNavigationHeaders } = await loadModule();
-      const profile = committedProfile('chrome-windows');
+      const profile = CHROMIUM_PROFILE;
 
       const headers = buildNavigationHeaders(profile, { accept: HTML_ACCEPT, fetchSite: 'cross-site' });
 
@@ -156,7 +194,7 @@ describe('browser-profile', () => {
     it('sends no fetch metadata at all, including Sec-Fetch-User, when sendsFetchMetadata is false', async () => {
       const { buildNavigationHeaders } = await loadModule();
       const profile: ForwardedBrowserProfile = {
-        ...committedProfile('chrome-windows'),
+        ...CHROMIUM_PROFILE,
         sendsFetchMetadata: false,
       };
 
@@ -171,7 +209,7 @@ describe('browser-profile', () => {
     it('omits only Sec-Fetch-User when sendsFetchUser is false', async () => {
       const { buildNavigationHeaders } = await loadModule();
       const profile: ForwardedBrowserProfile = {
-        ...committedProfile('chrome-windows'),
+        ...CHROMIUM_PROFILE,
         sendsFetchUser: false,
       };
 
@@ -183,9 +221,9 @@ describe('browser-profile', () => {
       expect(headers['Upgrade-Insecure-Requests']).toBe('1');
     });
 
-    it('applies the committed Safari rules: fetch metadata without Sec-Fetch-User', async () => {
+    it('sends fetch metadata without Sec-Fetch-User for a profile with sendsFetchUser false', async () => {
       const { buildNavigationHeaders } = await loadModule();
-      const profile = committedProfile('safari-macos');
+      const profile: ForwardedBrowserProfile = { ...GECKO_PROFILE, sendsFetchMetadata: true, sendsFetchUser: false };
 
       const headers = buildNavigationHeaders(profile, { accept: HTML_ACCEPT, fetchSite: 'none' });
 
@@ -238,7 +276,7 @@ describe('browser-profile', () => {
   describe('applyDefaultIdentityHeaders', () => {
     it('adds the profile User-Agent and Accept-Language when the caller sent no headers', async () => {
       const { applyDefaultIdentityHeaders } = await loadModule();
-      const profile = committedProfile('chrome-windows');
+      const profile = CHROMIUM_PROFILE;
 
       expect(applyDefaultIdentityHeaders(profile)).toEqual({
         'User-Agent': profile.userAgent,
@@ -250,7 +288,7 @@ describe('browser-profile', () => {
       'keeps the caller %s value and casing instead of the profile one',
       async (name) => {
         const { applyDefaultIdentityHeaders } = await loadModule();
-        const profile = committedProfile('chrome-windows');
+        const profile = CHROMIUM_PROFILE;
 
         const result = applyDefaultIdentityHeaders(profile, { [name]: 'my-client/1.0' });
 
@@ -262,7 +300,7 @@ describe('browser-profile', () => {
 
     it('keeps a caller accept-language in any casing', async () => {
       const { applyDefaultIdentityHeaders } = await loadModule();
-      const profile = committedProfile('chrome-windows');
+      const profile = CHROMIUM_PROFILE;
 
       const result = applyDefaultIdentityHeaders(profile, { 'accept-language': 'de' });
 
@@ -274,7 +312,7 @@ describe('browser-profile', () => {
     it('never adds Accept, Sec-Fetch-* or Sec-CH-UA headers', async () => {
       const { applyDefaultIdentityHeaders } = await loadModule();
 
-      const names = Object.keys(applyDefaultIdentityHeaders(committedProfile('chrome-windows'), { 'X-Test': '1' }));
+      const names = Object.keys(applyDefaultIdentityHeaders(CHROMIUM_PROFILE, { 'X-Test': '1' }));
 
       expect(names.sort()).toEqual(['Accept-Language', 'User-Agent', 'X-Test']);
     });
@@ -283,7 +321,7 @@ describe('browser-profile', () => {
       const { applyDefaultIdentityHeaders } = await loadModule();
       const input = { Authorization: 'Bearer t' };
 
-      const result = applyDefaultIdentityHeaders(committedProfile('chrome-windows'), input);
+      const result = applyDefaultIdentityHeaders(CHROMIUM_PROFILE, input);
 
       expect(result).not.toBe(input);
       expect(input).toEqual({ Authorization: 'Bearer t' });
@@ -298,6 +336,24 @@ describe('browser-profile', () => {
       expect(result).toEqual(input);
       expect(result).not.toBe(input);
       expect(applyDefaultIdentityHeaders(undefined)).toEqual({});
+    });
+  });
+
+  describe('committed config/browser-profiles.yaml', () => {
+    // Invariants only. Generated values (versions, brands, ids) change on every refresh
+    // with update-browser-profiles and must not be asserted here.
+    it('holds the invariants every refresh must preserve', () => {
+      const config = loadBrowserProfilesConfig(COMMITTED_CONFIG);
+
+      expect(config.profiles.length).toBeGreaterThan(0);
+      const ids = config.profiles.map((profile) => profile.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      for (const profile of config.profiles) {
+        const isChromium = profile.browser === 'chrome' || profile.browser === 'edge';
+        expect(profile.clientHints !== undefined, `clientHints presence for ${profile.id}`).toBe(isChromium);
+        expect(profile.userAgent, `userAgent of ${profile.id}`).not.toContain('OpenAIdom');
+        expect(ForwardedBrowserProfileSchema.safeParse(toForwardedBrowserProfile(profile)).success).toBe(true);
+      }
     });
   });
 });
