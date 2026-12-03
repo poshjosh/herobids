@@ -10,6 +10,7 @@ import { countCodePoints, sliceCodePoints } from './file-text.js';
 import { limitTooLarge, readFilePagedHint } from './file-messages.js';
 import { toolUse } from './tool-signature.js';
 import { saveToWebCache } from './web-cache.js';
+import { applyDefaultIdentityHeaders, getBrowserProfile } from './browser-profile.js';
 
 const logger = createLogger('tools:http-client');
 
@@ -283,12 +284,15 @@ async function executeHttpRequest(
       : undefined;
     let currentHeaders = parsed.headers;
 
+    // Browser identity (plan D5). Without a profile (D4) headers go out exactly as the agent set them.
+    const profile = getBrowserProfile();
+
     let response: Response | undefined;
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const fetchInit: RequestInit = {
         method: currentMethod,
-        headers: currentHeaders,
+        headers: profile ? applyDefaultIdentityHeaders(profile, currentHeaders) : currentHeaders,
         signal: controller.signal,
         redirect: 'manual',  // handle redirects ourselves for SSRF re-validation
       };
@@ -347,6 +351,9 @@ async function executeHttpRequest(
       if (response.status === 307 || response.status === 308) {
         // Preserve method and body
       } else {
+        // The agent's own headers (may carry credentials) are not forwarded on a hop. The profile
+        // identity headers are re-applied per request above, so the UA does not vanish mid-redirect.
+        // An agent-supplied User-Agent is therefore replaced by the profile UA on these hops.
         currentMethod = 'GET';
         currentBody = undefined;
         currentHeaders = undefined;

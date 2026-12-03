@@ -215,7 +215,7 @@ The update script (section 3.1) is already implemented and committed. The items 
 | W2 | Worker launch path: load the file in `apps/worker/src/index.ts` (fail fast, stale warning naming the script), shared helper, `BROWSER_PROFILE_JSON` in `buildAgentEnv` and the Docker manager. Tests. | 4.2, 7 | DONE |
 | W3 | Agent-side module `apps/worker/src/tools/browser-profile.ts`: `getBrowserProfile`, `buildNavigationHeaders`, `applyDefaultIdentityHeaders`. Tests. | 4.3, 7 | DONE |
 | W4 | `browse_url` and `read_document` use the profile (UA, `Accept-Language`, client hints, `Sec-Fetch-*`), `fetchSite` per redirect hop. Remove `OpenAIdom-Agent/1.0`. Tests. | 4.4, 7 | DONE |
-| W5 | `make_http_request`: default UA and `Accept-Language` only when absent, re-applied on redirect hops, no `Accept` added. Tests. | 4.4, 7 | PENDING |
+| W5 | `make_http_request`: default UA and `Accept-Language` only when absent, re-applied on redirect hops, no `Accept` added. Tests. | 4.4, 7 | DONE |
 | W6 | `browse_interactive`: `Emulation.setUserAgentOverride` before the first navigation (warn-and-continue), `Browser.getVersion` major-version mismatch warning. Tests with a CDP stub. | 4.4, 5, 7 | PENDING |
 | W7 | `agent-browser` spike: check whether `agent-browser@0.14.0` supports a UA over CDP. Implement through the entrypoint if it does; otherwise document the gap (D10). | 4.5 | PENDING |
 | W8 | Documentation (`docs/best-practices/configuration.md`, `docs/tech/configuration.md`) and `CHANGELOG.md`. | 6 | PENDING |
@@ -279,4 +279,15 @@ Low:
 4. Sticky-logic test gaps: same-origin hop then cross-site hop, and cross-site hop then a hop back to the original origin.
 5. Cosmetic: the redirect loop uses `hopFetchSite`, `chainIsCrossSite ||=` and a ternary; a single `fetchSite` variable would be simpler.
 6. `read_document` hardcodes `fetchSite: 'none'` (it rejects redirects). Revisit if it ever follows redirects.
+
+### W5: `make_http_request`
+
+Medium:
+1. Pre-existing, not introduced by W5: 307/308 redirects keep the agent's headers (including `Authorization`) even when the redirect target is a different origin (`http-client.ts` ~L351-353). Possible follow-up (separate change or bug report): strip `Authorization` and `Cookie` on a cross-origin 307/308. No test documents it today.
+
+Low:
+2. On 301/302/303 hops the agent's own `User-Agent` and `Accept-Language` are replaced by the profile values (the agent's headers are dropped). Plan-conformant and tested, but it is a small tension with D5 ("the agent's explicit headers always win"). Note it in the CHANGELOG (W8), or carry only those two non-credential headers across hops.
+3. `http-client.ts` (~L295): the `profile ? apply(...) : currentHeaders` ternary needs a comment. It keeps `headers` as `undefined` rather than `{}` when there is no profile.
+4. The test "returns a non-fault failure when fetch rejects with a TypeError" only exercises the existing catch block. Rename it, or replace it with a test for the header-safe schema refinement (W3 issue 4).
+5. Missing tests: non-mutation of the agent's headers (frozen input), and `it.each` over 301/302/303 and 307/308.
 

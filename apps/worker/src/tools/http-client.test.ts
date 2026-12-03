@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import type { ToolContext } from '@herobids/domain';
+import type { ForwardedBrowserProfile, ToolContext } from '@herobids/domain';
 
 // Mock DNS resolution so tests do not make real network calls.
 vi.mock('node:dns/promises', () => ({
@@ -44,6 +44,8 @@ function makeCapabilityEngine(overrides: Partial<ToolContext['capabilityEngine']
 beforeEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  // No browser identity unless a test opts in.
+  delete process.env['BROWSER_PROFILE_JSON'];
   // Default: public IPs so SSRF checks pass unless overridden
   vi.mocked(resolve4).mockResolvedValue(['93.184.216.34']);
   vi.mocked(resolve6).mockResolvedValue([]);
@@ -765,6 +767,290 @@ describe('make_http_request tool — timeout handling', () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain('ECONNREFUSED');
+  });
+});
+
+// ── Browser identity headers ────────────────────────────────────────────────
+
+describe('make_http_request tool — browser identity headers', () => {
+  const originalProfileEnv = process.env['BROWSER_PROFILE_JSON'];
+
+  const PROFILE: ForwardedBrowserProfile = {
+    id: 'test-chromium',
+    userAgent: 'Mozilla/5.0 (TestOS) TestKit/1.0 (KHTML, like Gecko) Chrome/1.0.0.0 Safari/537.36',
+    platform: 'TestPlatform',
+    acceptLanguage: 'en-GB,en;q=0.8',
+    sendsFetchMetadata: true,
+    sendsFetchUser: true,
+    clientHints: {
+      brands: [
+        { brand: 'Chromium', version: '1' },
+        { brand: 'Not/A)Brand', version: '8' },
+      ],
+      fullVersionList: [
+        { brand: 'Chromium', version: '1.0.0.0' },
+        { brand: 'Not/A)Brand', version: '8.0.0.0' },
+      ],
+      platform: 'TestOS',
+      platformVersion: '1.0.0',
+      architecture: 'x86',
+      bitness: '64',
+      mobile: false,
+      model: '',
+      wow64: false,
+    },
+  };
+
+  function useProfile(profile: ForwardedBrowserProfile | undefined): void {
+    if (profile) process.env['BROWSER_PROFILE_JSON'] = JSON.stringify(profile);
+    else delete process.env['BROWSER_PROFILE_JSON'];
+  }
+
+  function okResponse() {
+    return {
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers({ 'content-type': 'text/plain' }),
+      text: async () => 'ok',
+    };
+  }
+
+  function redirectResponse(status: number, location: string) {
+    return {
+      status,
+      statusText: 'Redirect',
+      headers: new Headers({ location }),
+      text: async () => '',
+    };
+  }
+
+  function sentHeaders(fetchMock: ReturnType<typeof vi.fn>, call: number): Record<string, string> {
+    const init = fetchMock.mock.calls[call]![1] as RequestInit;
+    return (init.headers ?? {}) as Record<string, string>;
+  }
+
+  function headerNames(headers: Record<string, string>): string[] {
+    return Object.keys(headers).map((name) => name.toLowerCase());
+  }
+
+  beforeEach(() => {
+    useProfile(PROFILE);
+  });
+
+  afterEach(() => {
+    if (originalProfileEnv === undefined) delete process.env['BROWSER_PROFILE_JSON'];
+    else process.env['BROWSER_PROFILE_JSON'] = originalProfileEnv;
+  });
+
+  it('adds the profile User-Agent and Accept-Language when the agent sets neither', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await httpRequestTool.execute({ method: 'GET', url: 'https://api.example.com/data' }, makeContext());
+
+    expect(sentHeaders(fetchMock, 0)).toEqual({
+      'User-Agent': PROFILE.userAgent,
+      'Accept-Language': PROFILE.acceptLanguage,
+    });
+  });
+
+  it.each(['User-Agent', 'user-agent', 'USER-AGENT'])(
+    'keeps an agent-supplied %s and does not add a second User-Agent',
+    async (name) => {
+      const fetchMock = vi.fn().mockResolvedValue(okResponse());
+      vi.stubGlobal('fetch', fetchMock);
+
+      await httpRequestTool.execute(
+        { method: 'GET', url: 'https://api.example.com/data', headers: { [name]: 'agent-client/2.0' } },
+        makeContext(),
+      );
+
+      const headers = sentHeaders(fetchMock, 0);
+      expect(headers[name]).toBe('agent-client/2.0');
+      expect(headerNames(headers).filter((n) => n === 'user-agent')).toHaveLength(1);
+      expect(headers['Accept-Language']).toBe(PROFILE.acceptLanguage);
+    },
+  );
+
+  it('keeps an agent-supplied accept-language', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await httpRequestTool.execute(
+      { method: 'GET', url: 'https://api.example.com/data', headers: { 'accept-language': 'de' } },
+      makeContext(),
+    );
+
+    const headers = sentHeaders(fetchMock, 0);
+    expect(headers['accept-language']).toBe('de');
+    expect(headerNames(headers).filter((n) => n === 'accept-language')).toHaveLength(1);
+    expect(headers['User-Agent']).toBe(PROFILE.userAgent);
+  });
+
+  it('never adds Accept, Sec-Fetch-*, Sec-CH-UA* or Upgrade-Insecure-Requests', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(redirectResponse(302, 'https://other.example.com/next'))
+      .mockResolvedValueOnce(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await httpRequestTool.execute({ method: 'GET', url: 'https://api.example.com/data' }, makeContext());
+
+    for (const call of [0, 1]) {
+      const names = headerNames(sentHeaders(fetchMock, call));
+      expect(names).not.toContain('accept');
+      expect(names).not.toContain('upgrade-insecure-requests');
+      expect(names.filter((n) => n.startsWith('sec-fetch-') || n.startsWith('sec-ch-ua'))).toEqual([]);
+    }
+  });
+
+  it('keeps the profile User-Agent on a redirect hop without forwarding the agent headers', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(redirectResponse(302, 'https://other.example.com/next'))
+      .mockResolvedValueOnce(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await httpRequestTool.execute(
+      {
+        method: 'GET',
+        url: 'https://api.example.com/data',
+        headers: { Authorization: 'Bearer secret', 'X-Custom': '1' },
+      },
+      makeContext(),
+    );
+
+    expect(sentHeaders(fetchMock, 0)).toEqual({
+      Authorization: 'Bearer secret',
+      'X-Custom': '1',
+      'User-Agent': PROFILE.userAgent,
+      'Accept-Language': PROFILE.acceptLanguage,
+    });
+    expect(sentHeaders(fetchMock, 1)).toEqual({
+      'User-Agent': PROFILE.userAgent,
+      'Accept-Language': PROFILE.acceptLanguage,
+    });
+  });
+
+  it('falls back to the profile User-Agent on a redirect hop when the agent supplied its own', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(redirectResponse(301, 'https://other.example.com/next'))
+      .mockResolvedValueOnce(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await httpRequestTool.execute(
+      { method: 'GET', url: 'https://api.example.com/data', headers: { 'User-Agent': 'agent-client/2.0' } },
+      makeContext(),
+    );
+
+    expect(sentHeaders(fetchMock, 0)['User-Agent']).toBe('agent-client/2.0');
+    expect(sentHeaders(fetchMock, 1)['User-Agent']).toBe(PROFILE.userAgent);
+  });
+
+  it('sends identity headers on every hop of a longer redirect chain', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(redirectResponse(302, 'https://b.example.com/'))
+      .mockResolvedValueOnce(redirectResponse(302, 'https://c.example.com/'))
+      .mockResolvedValueOnce(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await httpRequestTool.execute({ method: 'GET', url: 'https://a.example.com/' }, makeContext());
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    for (const call of [0, 1, 2]) {
+      expect(sentHeaders(fetchMock, call)['User-Agent']).toBe(PROFILE.userAgent);
+      expect(sentHeaders(fetchMock, call)['Accept-Language']).toBe(PROFILE.acceptLanguage);
+    }
+  });
+
+  it('adds no headers when there is no browser profile', async () => {
+    useProfile(undefined);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(redirectResponse(302, 'https://other.example.com/next'))
+      .mockResolvedValueOnce(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await httpRequestTool.execute(
+      { method: 'GET', url: 'https://api.example.com/data', headers: { Authorization: 'Bearer secret' } },
+      makeContext(),
+    );
+
+    expect(sentHeaders(fetchMock, 0)).toEqual({ Authorization: 'Bearer secret' });
+    expect((fetchMock.mock.calls[1]![1] as RequestInit).headers).toBeUndefined();
+  });
+
+  it('adds no headers when there is no profile and the agent sent none', async () => {
+    useProfile(undefined);
+    const fetchMock = vi.fn().mockResolvedValue(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await httpRequestTool.execute({ method: 'GET', url: 'https://api.example.com/data' }, makeContext());
+
+    expect((fetchMock.mock.calls[0]![1] as RequestInit).headers).toBeUndefined();
+  });
+
+  it('keeps method, body and agent headers on a first POST and adds identity headers', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await httpRequestTool.execute(
+      {
+        method: 'POST',
+        url: 'https://api.example.com/items',
+        body: '{"name":"test"}',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer secret' },
+      },
+      makeContext(),
+    );
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://api.example.com/items',
+      expect.objectContaining({
+        method: 'POST',
+        body: '{"name":"test"}',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer secret',
+          'User-Agent': PROFILE.userAgent,
+          'Accept-Language': PROFILE.acceptLanguage,
+        },
+      }),
+    );
+  });
+
+  it('keeps the agent headers and the identity on a 307 hop (method and body preserved)', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(redirectResponse(307, 'https://new.example.com/submit'))
+      .mockResolvedValueOnce(okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await httpRequestTool.execute(
+      {
+        method: 'POST',
+        url: 'https://old.example.com/submit',
+        body: '{"data":"value"}',
+        headers: { 'Content-Type': 'application/json' },
+      },
+      makeContext(),
+    );
+
+    const secondInit = fetchMock.mock.calls[1]![1] as RequestInit;
+    expect(secondInit.method).toBe('POST');
+    expect(secondInit.body).toBe('{"data":"value"}');
+    expect(secondInit.headers).toEqual({
+      'Content-Type': 'application/json',
+      'User-Agent': PROFILE.userAgent,
+      'Accept-Language': PROFILE.acceptLanguage,
+    });
+  });
+
+  it('returns a non-fault failure when fetch rejects with a TypeError (for example an invalid header value)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Headers.append: "bad\\nvalue" is an invalid header value.')));
+
+    const result = await httpRequestTool.execute({ method: 'GET', url: 'https://api.example.com/data' }, makeContext());
+
+    expect(result.success).toBe(false);
+    expect(result.fault).toBe(false);
+    expect(result.error).toContain('make_http_request failed');
+    expect(result.error).toContain('invalid header value');
   });
 });
 
