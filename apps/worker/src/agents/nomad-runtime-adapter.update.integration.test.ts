@@ -338,20 +338,21 @@ interface TruncateState {
   /** How many streams were really cut, so a test can prove the fault was injected. */
   applied: number;
 }
-/** Passes `keepBytes`, then drains and drops the rest, like Nomad's exit frame overtaking the last stdout frames. */
+/**
+ * Passes `keepBytes`, then ends the stream early, like the tail of a stdout stream going missing. It stops reading
+ * at the cut: the source script now waits for stdin to close, so its stdout does not end by itself.
+ */
 async function* dropTail(source: AsyncIterable<Uint8Array>, state: TruncateState): AsyncGenerator<Uint8Array> {
   let kept = 0;
-  let cut = false;
   for await (const chunk of source) {
-    if (cut) continue;
     if (kept + chunk.length <= state.keepBytes) {
       kept += chunk.length;
       yield chunk;
       continue;
     }
-    cut = true;
     state.applied += 1;
     yield chunk.subarray(0, state.keepBytes - kept);
+    return;
   }
 }
 
@@ -495,6 +496,40 @@ describe.skipIf(!ENABLED)('NomadRuntimeAdapter update path (disposable local Nom
     // Executable bit and content are usable, not just listed.
     expect((await execJob(candidate, '/workspace/run.sh')).stdout.trim()).toBe('run');
   }, 240_000);
+
+  /**
+   * Regression for the staging failure of 2026-12-03: Nomad 1.9.7 exec can send its exit frame before the last
+   * stdout frames, so a read of a few MiB came back short (agent.update_source_unreadable, ~7 reads in 8). The
+   * source script now stays alive until the caller closes stdin. Many small files plus MiB-sized ones, read
+   * repeatedly: every read must be complete and identical, and the copy must match the source.
+   */
+  it('reads and copies a multi-MiB workspace completely every time', async () => {
+    const READS = 12;
+    const agentId = newAgent();
+    const source = await launchSource(agentId);
+    const setup = [
+      'set -e',
+      'mkdir -p /workspace/data',
+      'i=0; while [ $i -lt 300 ]; do head -c 8192 /dev/urandom > /workspace/data/small-$i.bin; i=$((i+1)); done',
+      'head -c 6291456 /dev/urandom > /workspace/data/medium.bin',
+      'head -c 20971520 /dev/urandom > /workspace/data/large.bin',
+    ].join('\n');
+    expect((await execJob(source, setup)).code).toBe(0);
+
+    const first = unwrap(await adapter.computeWorkspaceManifest(source));
+    expect(first.reduce((sum, entry) => sum + entry.size, 0)).toBeGreaterThan(28 * MIB);
+    for (let read = 2; read <= READS; read++) {
+      const again = await adapter.computeWorkspaceManifest(source);
+      expect(again.ok, `read ${read} failed: ${again.ok ? '' : again.error.message}`).toBe(true);
+      if (again.ok) expect(manifestsEqual(first, again.data)).toBe(true);
+    }
+
+    const short = shortId();
+    unwrap(await adapter.startCandidate(candidateConfig(agentId, short)));
+    const candidate = `agent-${agentId}-${short}`;
+    unwrap(await adapter.transferWorkspace(source, candidate));
+    expect(manifestsEqual(first, unwrap(await adapter.computeWorkspaceManifest(candidate)))).toBe(true);
+  }, 300_000);
 
   it('keeps long names and hard links through the busybox tar round trip', async () => {
     const agentId = newAgent();

@@ -249,13 +249,14 @@ export class AgentUpdateOrchestrator {
     const manifest = await this.deps.runtime.computeWorkspaceManifest(sourceRef);
     if (!manifest.ok) {
       if (manifest.error.code === RUNTIME_ERROR_CODES.WORKSPACE_TOO_LARGE) {
-        return this.failBeforePromotion(id, 'agent.update_workspace_too_large', { code: manifest.error.code });
+        return this.failBeforePromotion(id, 'agent.update_workspace_too_large', { code: manifest.error.code, message: manifest.error.message });
       }
       // The agent wrote while its workspace was read: the same outcome as a busy agent at the M1 versus M2 check.
       if (manifest.error.code === RUNTIME_ERROR_CODES.WORKSPACE_CHANGED) {
-        return this.failBeforePromotion(id, 'agent.update_agent_busy', { code: manifest.error.code });
+        return this.failBeforePromotion(id, 'agent.update_agent_busy', { code: manifest.error.code, message: manifest.error.message });
       }
-      return this.failBeforePromotion(id, 'agent.update_source_unreadable', { code: manifest.error.code });
+      // The inner message is only in this log line: the row keeps the bounded reason, so no workspace data reaches it.
+      return this.failBeforePromotion(id, 'agent.update_source_unreadable', { code: manifest.error.code, message: manifest.error.message });
     }
     const totalBytes = manifest.data.reduce((sum, entry) => sum + entry.size, 0);
     const quota = (this.deps.workspaceQuotaBytes ?? getWorkspaceQuotaBytes)();
@@ -341,7 +342,7 @@ export class AgentUpdateOrchestrator {
         : failure.code === UPDATE_TRANSFER_FAILED_CODE
           ? 'agent.update_workspace_transfer_failed'
           : 'agent.update_handover_failed';
-      return this.failBeforePromotion(id, code);
+      return this.failBeforePromotion(id, code, { stage: failure.stage, errorCode: failure.code, message: failure.message });
     }
     return this.reverseAfterPromotion(row, failure, source.id);
   }

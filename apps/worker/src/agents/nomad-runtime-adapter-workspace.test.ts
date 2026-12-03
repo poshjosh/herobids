@@ -422,6 +422,42 @@ describe('NomadRuntimeAdapter source tar "file changed" mapping', () => {
     if (!result.ok) expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_MANIFEST_FAILED);
   });
 
+  describe('a source tar that exited before the stdin close', () => {
+    /** Complete empty archive, then exit 2, with the socket already gone when the caller closes stdin. */
+    function exitedSession(): NomadExecSession {
+      return { ...sessionWith(2, new Uint8Array(1024)), closeStdin: async () => { throw new Error('exec connection is not open'); } };
+    }
+    function execWithExitedSource(): ReturnType<typeof vi.fn> {
+      return vi.fn(async (options: NomadExecOptions) =>
+        options.allocId === SOURCE_ALLOC ? exitedSession() : sessionWith(0),
+      );
+    }
+
+    it('reports tar’s exit code in the manifest failure, not the failed stdin close', async () => {
+      const adapter = buildAdapter(fakeNomad(runningAllocations()), execWithExitedSource());
+
+      const result = await adapter.computeWorkspaceManifest(sourceRef);
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_MANIFEST_FAILED);
+        expect(result.error.message).toContain('tar exited with 2');
+      }
+    });
+
+    it('reports the source exit code in the transfer failure, not the failed stdin close', async () => {
+      const adapter = buildAdapter(fakeNomad(runningAllocations()), execWithExitedSource());
+
+      const result = await adapter.transferWorkspace(sourceRef, candidateRef);
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error.code).toBe(RUNTIME_ERROR_CODES.WORKSPACE_TRANSFER_FAILED);
+        expect(result.error.message).toContain('source=2');
+      }
+    });
+  });
+
   it('reads the source through the changed-file wrapper, with plain tar semantics for a quiet workspace', async () => {
     const nomad = fakeNomad(runningAllocations());
     const exec = localExecSeam({ [SOURCE_ALLOC]: sourceRoot, [CANDIDATE_ALLOC]: candidateRoot });

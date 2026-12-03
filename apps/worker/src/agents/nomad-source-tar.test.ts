@@ -206,6 +206,60 @@ describe('source tar changed-file wrapper', () => {
     expect(await leftoverFiles()).toEqual([]);
   });
 
+  describe('after a clean tar, the exit waits for stdin to close', () => {
+    /** Starts the wrapper with a real stdin pipe, so the caller decides when it closes. */
+    function startWithStdin(env: Record<string, string>): { child: ChildProcess; closed: () => boolean; result: Promise<RunResult> } {
+      const [command, ...args] = SOURCE_TAR_COMMAND;
+      const child = spawn(command!, args, {
+        env: { PATH: `${stubDir}:/usr/bin:/bin`, STUB_SCRATCH: scratchDir, TMPDIR: scratchDir, ...env },
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      let done = false;
+      let stdout = '';
+      child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+      const result = new Promise<RunResult>((resolve, reject) => {
+        child.on('error', reject);
+        child.on('close', (code, signal) => { done = true; resolve({ code: code ?? (signal ? 128 : null), stdout }); });
+      });
+      return { child, closed: () => done, result };
+    }
+
+    it('keeps running after the archive is written, and exits with tar’s code once stdin closes', async () => {
+      const run = startWithStdin({});
+      await waitForStubTar();
+      await new Promise((resolve) => setTimeout(resolve, 300)); // far longer than a clean exit takes
+
+      expect(run.closed()).toBe(false);
+
+      run.child.stdin?.end();
+      const result = await run.result;
+      expect(result.code).toBe(0);
+      expect(result.stdout).toBe('ARCHIVE');
+      expect(await leftoverFiles()).toEqual([]);
+    });
+
+    it('exits at once when tar failed, without waiting for stdin, and keeps the changed-file code', async () => {
+      const run = startWithStdin({ STUB_STDERR: 'tar: short read', STUB_EXIT: '1' });
+
+      const result = await run.result; // stdin is never closed here
+
+      expect(result.code).toBe(SOURCE_CHANGED_EXIT_CODE);
+      expect(await leftoverFiles()).toEqual([]);
+    });
+
+    it('exits with the signal code and leaves nothing behind when the shell is signalled while it waits', async () => {
+      const run = startWithStdin({});
+      await waitForStubTar();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+
+      run.child.kill('SIGTERM');
+      const result = await run.result;
+
+      expect(result.code).toBe(143);
+      expect(await leftoverFiles()).toEqual([]);
+    });
+  });
+
   it('falls back to plain tar when mktemp is unavailable, keeping tar’s own exit code', async () => {
     await writeFile(join(stubDir, 'mktemp'), '#!/bin/sh\nexit 1\n');
     await chmod(join(stubDir, 'mktemp'), 0o755);

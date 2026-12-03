@@ -277,6 +277,10 @@ const TAR_WORKSPACE_ARGS = 'tar -cf - -C / workspace';
  * instead of after tar ends. A trap that only ran `rm` would resume the shell and swallow the signal, so HUP, INT
  * and TERM each exit with the usual 128 + n code, and the EXIT trap then kills tar and removes the temp file.
  * Plain POSIX sh, so it runs on dash and busybox ash.
+ *
+ * After a clean tar the script waits for stdin to close before it exits, so the exit frame cannot overtake the
+ * last stdout frames (the Nomad 1.9.7 exec behaviour that cut the staging workspace read of 3.6 MB short).
+ * Callers must close stdin once they have read the end-of-archive marker.
  */
 const SOURCE_TAR_SCRIPT = [
   `err=$(mktemp 2>/dev/null) || err=''`,
@@ -292,6 +296,17 @@ const SOURCE_TAR_SCRIPT = [
   'rc=$?',
   `pid=''`,
   `if [ "$rc" -ne 0 ] && [ -n "$err" ] && grep -qiE '${SOURCE_CHANGED_MESSAGE_PATTERN}' "$err"; then rc=${SOURCE_CHANGED_EXIT_CODE}; fi`,
+  // After a clean tar, stay alive until the caller closes stdin (it does so once it has read the whole archive).
+  // Nomad exec can drop the unsent tail of stdout when the process exits, so an exit right after the last write
+  // loses data. A failed tar exits at once: its archive is cut anyway and the caller only needs the exit code.
+  // fd 3 keeps the real stdin, because a background job otherwise gets /dev/null as stdin.
+  'if [ "$rc" -eq 0 ]; then',
+  '  exec 3<&0',
+  '  cat <&3 >/dev/null &',
+  '  pid=$!',
+  '  wait "$pid"',
+  `  pid=''`,
+  'fi',
   'exit "$rc"',
 ].join('\n');
 export const SOURCE_TAR_COMMAND: readonly string[] = ['sh', '-c', SOURCE_TAR_SCRIPT];
@@ -531,11 +546,18 @@ function sourceChangedError(jobId: string): RuntimeError {
 
 /** Exit code of an exec whose stdout reader already failed. Drains stdout so the process can finish. Null when unknown. */
 async function readExitCodeAfterFailure(session: NomadExecSession): Promise<number | null> {
+  const exitWaitMs = 15_000;
+  let timer: NodeJS.Timeout | undefined;
   try {
     session.discardStdout();
-    return await session.exitCode;
+    // A clean tar waits for stdin to close before it exits. A failed one has already exited, so closing may fail.
+    await session.closeStdin().catch(() => undefined);
+    const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), exitWaitMs); });
+    return await Promise.race([session.exitCode, timeout]);
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -1204,12 +1226,23 @@ export class NomadRuntimeAdapter implements RuntimePort {
         command: ['sh', '-c', 'cd /workspace && tar -xf - --strip-components=1; rc=$?; cat >/dev/null; exit $rc'],
       });
 
+      // The source does not exit until its stdin closes, so its stdout has no end marker of its own. The tar
+      // parser reads the archive up to its end-of-archive marker, and each chunk goes to the candidate on the way.
+      const sourceSession = source;
+      const targetSession = target;
       let bytes = 0;
-      for await (const chunk of capByteStream(source.stdout, capBytes)) {
-        bytes += chunk.length;
-        await target.write(chunk);
-      }
-      await target.closeStdin();
+      const forwarded = async function* (): AsyncGenerator<Uint8Array> {
+        for await (const chunk of capByteStream(sourceSession.stdout, capBytes)) {
+          bytes += chunk.length;
+          await targetSession.write(chunk);
+          yield chunk;
+        }
+      };
+      await computeTarWorkspaceManifest(forwarded());
+      source.discardStdout();
+      // A failed source tar has already exited, so its close can fail; its exit code below tells what happened.
+      // The candidate still drains stdin after tar, so its close must succeed.
+      await Promise.all([source.closeStdin().catch(() => undefined), target.closeStdin()]);
 
       const [sourceExit, targetExit] = await Promise.all([source.exitCode, target.exitCode]);
       // Checked first: a source that changed mid-read also leaves the candidate with a short archive.
@@ -1221,10 +1254,13 @@ export class NomadRuntimeAdapter implements RuntimePort {
       logger.info({ sourceJob, candidateJob, bytes }, 'Workspace transferred to update candidate');
       return ok({ bytes });
     } catch (error) {
+      // A source that changed mid-read ends tar early, so the parser sees a short archive: the exit code tells.
+      const changed = error instanceof SourceChangedError
+        || (!(error instanceof ByteCapExceededError) && source !== null && (await readExitCodeAfterFailure(source)) === SOURCE_CHANGED_EXIT_CODE);
       source?.close();
       target?.close();
       await this.discardCandidate(candidateRuntimeRef).catch(() => undefined);
-      if (error instanceof SourceChangedError) {
+      if (changed) {
         return err(sourceChangedError(sourceJob));
       }
       if (error instanceof ByteCapExceededError) {
@@ -1263,8 +1299,12 @@ export class NomadRuntimeAdapter implements RuntimePort {
         command: [...SOURCE_TAR_COMMAND],
       });
       const entries = await computeTarWorkspaceManifest(capByteStream(session.stdout, capBytes));
-      // The parser stops at end-of-archive. Drop the padding so tar can exit.
+      // The parser stops at end-of-archive. Drop the padding, then tell the script it may exit: it waits for
+      // stdin to close so no stdout is lost to the exit frame.
       session.discardStdout();
+      // A failed tar has already exited and its socket may be closed, so the close can fail. The exit code
+      // below is the real outcome; a failed close must not replace it in the error message.
+      await session.closeStdin().catch(() => undefined);
       const exitCode = await session.exitCode;
       if (exitCode === SOURCE_CHANGED_EXIT_CODE) throw new SourceChangedError();
       if (exitCode !== 0) throw new Error(`tar exited with ${exitCode}`);
