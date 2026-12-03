@@ -336,3 +336,28 @@ Low:
 11. `docs/tech/configuration.md`: the `browser-profiles.yaml` section is long next to the `providers.yaml` one; "`clientHints` for Chromium browsers only" is a convention, not enforced by the schema (W1 issue 3); `--file <path>` is not listed.
 12. Cosmetic: the new line in the `docs/best-practices/configuration.md` file tree breaks the arrow column. The `agent-browser` row of the component table in `docs/tech/architecture/browser-pool.md` has no link to the known gap.
 
+### Final review of W1 to W8 (gaps vs the plan)
+
+No critical findings. Gaps found are tracked as rework items R1 to R7 in section 13. Findings that are not part of the rework:
+
+- Pre-existing, separate from this feature (W5 #1): `make_http_request` forwards `Authorization` on a cross-origin 307/308. Needs its own bug report and fix.
+- Plan 4.5 step 3 asked for an operator-guide note about the `agent-browser` gap. No operator guide for it exists; the tool note, `docker.md` and `browser-pool.md` carry it. Accepted unless an operator guide is created.
+- `docs/runbooks/useful-commands.md` does not list `update-browser-profiles` (handled in R6).
+- Generated data: `edge-windows` has a `158.0.0.0` Chromium full version; Chrome Linux and Edge are one major behind Windows and macOS; Safari 27.2 has no feed to confirm it.
+- Plan wording: `resolveFetchSite` compares `origin` (scheme, host, port), the plan says "host unchanged" (handled in R6).
+- Nits left as they are: `read_document` hardcodes `fetchSite: 'none'`, `getBrowserProfile` returns the cached object by reference, mixed header-name casing, per-session mismatch-warning noise, older `open` tests do not clear `BROWSER_PROFILE_JSON`, `Sec-CH-UA*` and `Sec-Fetch-*` are sent for any scheme.
+
+## 13. Rework items from the final review
+
+Order matters: R2 before R3, so the golden tests use the final schema. Each item is implemented, reviewed and committed on its own.
+
+| # | Item | Source | Status |
+|---|---|---|---|
+| R1 | `browser-profile.test.ts`: stop asserting generated values from `config/browser-profiles.yaml` (the literal `Sec-CH-UA` string and fixed profile ids). Build expectations from the profile's own `clientHints`, or use inline fixtures. Keep a committed-config test for invariants only. Also make the two "no OpenAIdom" assertions in `web-access.test.ts` meaningful (assert the exact fixture UA). | Final review High #2, W3 #1, W4 #3 | PENDING |
+| R2 | Schema: `superRefine` requiring `clientHints` for chrome and edge and forbidding it for firefox and safari; header-safe validation (printable ASCII, no control characters) on `userAgent`, `acceptLanguage`, `platform` and every client-hint string, so a bad value fails fast at worker start and `getBrowserProfile` falls back to D4. Replace the weak `TypeError` test in `http-client.test.ts` with schema tests. Also: `.strict()` on the schemas, `weight` upper bound, whole-UTC-day stale check, name the hash constants, remove the unreachable throw. | Final review Medium #4, #5, Low #11, #15; W1 #3 to #8; W3 #4; W5 #4 | PENDING |
+| R3 | `selectBrowserProfile`: weighted rendezvous hashing (score from sha256 of `agentId:profileId`, `-ln(u) / weight`, highest wins), so editing profiles or weights moves only the agents whose winner changed. Golden tests pinning several agent ids to profile ids, a test that adding a profile moves only a small share of agents, and a test that weights are respected. Update the docs sentence that states the old limitation. | Final review Medium #3, W1 #1, #2 | PENDING |
+| R4 | Wiring: make `browserProfiles` required in `AgentEnvConfig` (compile error if `index.ts` drops it); `AgentRuntimeLauncher` tests that `launch()` and `buildCandidateConfig()` output `BROWSER_PROFILE_JSON` equal to `toForwardedBrowserProfile(selectBrowserProfile(...))`; decode-and-compare assertion in the Docker manager parity test; one shared test fixture instead of three copies; startup info log with the number of profiles loaded; move the misplaced banner comment in `docker-agent-manager.test.ts`. | Final review Medium #6, #7; W2 #1 to #3 | PENDING |
+| R5 | `browse_interactive`: call `Browser.getVersion` with a short timeout (about 2000 ms) so the diagnostic cannot delay `open`; fake-timer test where a method never replies (`open` still succeeds, session kept); assert `Browser.getVersion` is sent when majors match and cover a reply with no `product`; full-sequence ordering assertion; comment on the spread in `browser.ts`; clear `BROWSER_PROFILE_JSON` in the file-level `beforeEach`. | Final review Medium #8; W6 #1 to #4, #7 | PENDING |
+| R6 | Documentation: fix every inaccuracy listed under W8 (who logs the missing-payload warning, `staleAfterDays` has no schema default, the container-payload sentence, the CHANGELOG bullets, `file-tools.md`, the CDP override sentence, 301/302/303 wording); add `update-browser-profiles` to `docs/runbooks/useful-commands.md`; correct plan 4.3 to say `resolveFetchSite` compares origin; record the D5 note about agent-supplied headers on redirect hops in D5; update the docs that described the old selection limitation after R3. | Final review Medium #9, Low #12 to #14, #17; W8 #1 to #12 | PENDING |
+| R7 | Manual verification against a real Browserless (section 7, last bullet; section 8 step 4): run a Browserless container and a local echo server, exercise `browse_interactive` (UA, `navigator.platform`, `Sec-CH-UA*`, `Browser.getVersion` on the proxied page endpoint), `browse_url`, `read_document` and `make_http_request` with one profile, and record the result in the plan. Runs after R1 to R6 so it tests the final code. | Final review High #1; W6 #8 | PENDING |
+
