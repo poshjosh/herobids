@@ -112,7 +112,7 @@ Tested manually on 2026-12-03 against a temp file: creates the file; a second `-
 ### 4.1 Domain (`packages/domain`)
 
 - `src/models/browser-profiles.ts` (new): Zod schemas `BrowserProfileSchema`, `BrowserProfilesYamlSchema` and types. Validation: unique `id`, `weight` is a positive int, at least one profile, `browser` and `os` enums, `clientHints` optional (brands, fullVersionList, platform, platformVersion, architecture, bitness, mobile, model, wow64), `sendsFetchMetadata` and `sendsFetchUser` optional booleans defaulting to true, `reviewedAt` a `YYYY-MM-DD` string, `staleAfterDays` a positive int.
-- `src/config/load-browser-profiles.ts` (new): `loadBrowserProfilesConfig(path)`, same shape as `loadProvidersConfig` (`readFileSync`, `parseYaml`, `Schema.parse`). Exported through the same subpath as `load-providers`.
+- `src/config/load-browser-profiles.ts` (new): `loadBrowserProfilesConfig(path)`, same shape as `loadProvidersConfig` (`readFileSync`, `parseYaml`, `Schema.parse`). Exported through its own subpath `@herobids/domain/config/load-browser-profiles`, the same pattern as `load-providers`.
 - `src/models/browser-profiles.ts`: pure `selectBrowserProfile(profiles, agentId)`. It hashes `agentId` with sha256, maps the hash into the weighted range and returns the profile. Deterministic, no `Math.random`.
 - `src/models/browser-profiles.ts`: `isBrowserProfilesStale(config, now)` for the startup warning. The forwarded profile (`BROWSER_PROFILE_JSON`) carries the fields the tools use and omits `weight`, `browser` and `os`.
 
@@ -204,3 +204,39 @@ Tests are behavior-focused.
 - Proxy, IP rotation and any other fingerprint evasion.
 - Changing SSRF protection, the deny list or redirect limits. This change does not affect them.
 - Honoring site terms or `robots.txt`. A browser UA does not change those obligations.
+
+## 11. Work items and status
+
+The update script (section 3.1) is already implemented and committed. The items below cover everything else. Each item is implemented, reviewed and committed on its own, in this order.
+
+| # | Item | Plan sections | Status |
+|---|---|---|---|
+| W1 | Domain: Zod schemas, `loadBrowserProfilesConfig`, `selectBrowserProfile`, `isBrowserProfilesStale`, exports. Generate and commit `config/browser-profiles.yaml` by running the update script (`--safari-version` is needed for Safari). Unit tests. | 3, 3.1, 4.1, 7 | DONE |
+| W2 | Worker launch path: load the file in `apps/worker/src/index.ts` (fail fast, stale warning naming the script), shared helper, `BROWSER_PROFILE_JSON` in `buildAgentEnv` and the Docker manager. Tests. | 4.2, 7 | PENDING |
+| W3 | Agent-side module `apps/worker/src/tools/browser-profile.ts`: `getBrowserProfile`, `buildNavigationHeaders`, `applyDefaultIdentityHeaders`. Tests. | 4.3, 7 | PENDING |
+| W4 | `browse_url` and `read_document` use the profile (UA, `Accept-Language`, client hints, `Sec-Fetch-*`), `fetchSite` per redirect hop. Remove `OpenAIdom-Agent/1.0`. Tests. | 4.4, 7 | PENDING |
+| W5 | `make_http_request`: default UA and `Accept-Language` only when absent, re-applied on redirect hops, no `Accept` added. Tests. | 4.4, 7 | PENDING |
+| W6 | `browse_interactive`: `Emulation.setUserAgentOverride` before the first navigation (warn-and-continue), `Browser.getVersion` major-version mismatch warning. Tests with a CDP stub. | 4.4, 5, 7 | PENDING |
+| W7 | `agent-browser` spike: check whether `agent-browser@0.14.0` supports a UA over CDP. Implement through the entrypoint if it does; otherwise document the gap (D10). | 4.5 | PENDING |
+| W8 | Documentation (`docs/best-practices/configuration.md`, `docs/tech/configuration.md`) and `CHANGELOG.md`. | 6 | PENDING |
+
+## 12. Outstanding Issues
+
+Issues from each item's last code review (no critical or high issues), grouped by item.
+
+### W1: Domain schema, loader, config file
+
+Medium:
+1. `packages/domain/src/models/browser-profiles.ts` (~L123-129): selection by cumulative weight is order- and weight-dependent. Adding, removing, reordering or reweighting profiles reshuffles many agents, which weakens D2 (stable identity). Option: weighted rendezvous hashing (score from sha256 of `agentId:profileId`), or document the limitation.
+2. `browser-profiles.test.ts` (~L169-211): no golden test pinning a few agent ids to profile ids. A hash change would silently change every agent's identity.
+3. `browser-profiles.ts` (~L46-61): the schema does not require `clientHints` for chrome/edge or forbid it for firefox/safari (section 5). Only the committed-config test enforces it. Add a `superRefine` and tests.
+4. `browser-profiles.ts` (~L139-141) and its test (~L216-220): the stale check uses fractional days from UTC midnight; the test title "last day inside the limit" is misleading. Prefer whole UTC days.
+
+Low:
+5. Schemas strip unknown keys, so a typo in an optional flag (for example `sendsFetchMetdata`) is ignored. Consider `.strict()`.
+6. `weight` has no upper bound. Add `.max` or `.safe()`.
+7. `reviewedAt` can be in the future, which disables the stale warning.
+8. Magic constants `6` and "48 bits" in the hash slice should be named. The final throw in `selectBrowserProfile` is unreachable.
+9. Test gaps: no invalid-YAML-syntax loader test. The distribution band of 3% is looser than needed.
+10. Generated YAML (script, not W1): `edge-windows` Chromium full version is `158.0.0.0`, a likely tell. Chrome Linux and Edge are on 158 while Windows and macOS are on 159. Chrome macOS `platformVersion` is 26.1.0 while the Safari profile is 27.2. Safari 27.2 itself came from Apple's security releases page and has no feed to confirm it.
+11. `selectBrowserProfile` is exported from the domain barrel that `apps/web` imports. It uses `node:crypto` (default import, same as `config/presets.ts`). It is tree-shaken out of the web bundle, but web code calling it later would fail at runtime. Optionally keep it off the barrel.

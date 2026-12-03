@@ -13,6 +13,10 @@
       "import": "./dist/config/load-providers.js",
       "types": "./dist/config/load-providers.d.ts"
     },
+    "./config/load-browser-profiles": {
+      "import": "./dist/config/load-browser-profiles.js",
+      "types": "./dist/config/load-browser-profiles.d.ts"
+    },
     "./config/presets-loader": {
       "import": "./dist/config/presets-loader.js",
       "types": "./dist/config/presets-loader.d.ts"
