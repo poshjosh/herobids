@@ -240,3 +240,19 @@ Low:
 9. Test gaps: no invalid-YAML-syntax loader test. The distribution band of 3% is looser than needed.
 10. Generated YAML (script, not W1): `edge-windows` Chromium full version is `158.0.0.0`, a likely tell. Chrome Linux and Edge are on 158 while Windows and macOS are on 159. Chrome macOS `platformVersion` is 26.1.0 while the Safari profile is 27.2. Safari 27.2 itself came from Apple's security releases page and has no feed to confirm it.
 11. `selectBrowserProfile` is exported from the domain barrel that `apps/web` imports. It uses `node:crypto` (default import, same as `config/presets.ts`). It is tree-shaken out of the web bundle, but web code calling it later would fail at runtime. Optionally keep it off the barrel.
+
+### W2: Worker launch path
+
+Medium:
+1. `apps/worker/src/index.ts` (~L364, ~L422): `browserProfiles` is optional on `AgentEnvConfig` and `DockerAgentManagerConfig`. Removing either line in `index.ts` still compiles and passes every test, and would silently turn on the D4 no-override fallback for every agent. Add a wiring guard (a testable assembly function or a launcher-env test), or a startup info log with the number of profiles loaded.
+2. The `BROWSER_PROFILES` test fixture is copied into three test files (`browser-profile-payload.test.ts`, `runtime-lifecycle.test.ts`, `docker-agent-manager.test.ts`). Share one fixture. The Docker parity test compares two outputs of the same helper, so it proves wiring only: add an assertion that decodes the Docker value and compares it to `toForwardedBrowserProfile(selectBrowserProfile(...))`.
+
+Low:
+3. `docker-agent-manager.test.ts` (~L455-461): the new `describe` was inserted under the banner comment of the orphan-detection block. Move it above that banner.
+4. `index.ts` (~L111): the stale warning is a bare interpolated string. Consider `logger.warn({ reviewedAt, staleAfterDays }, ...)`.
+5. The fail-fast error from `loadBrowserProfilesConfig` does not name the file (same as `providers.yaml`). Optionally wrap it once in `index.ts`.
+6. The file is loaded for every runtime backend, including `stub`, so a broken file also stops local dev that never launches an agent. Consistent with `providers.yaml`; known behavior.
+7. In production the Docker branch builds the container env from `envConfig` through `AgentRuntimeLauncher`, so the manager's own `browserProfiles` path is only used on the legacy `dockerConfig` path. Nothing to change.
+8. The forwarded payload includes `id` (the plan omits only `weight`, `browser`, `os`). The agent-side parser (W3) must accept it.
+9. Not verified: Hetzner deploy scripts and CI image builds were not checked for `config/browser-profiles.yaml` (the root and worker Dockerfiles copy the whole `config/` directory).
+

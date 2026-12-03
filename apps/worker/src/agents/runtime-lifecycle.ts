@@ -1,6 +1,7 @@
-import type { RuntimeResourceProfile, RuntimeLaunchConfig, SharedServicesConfig } from '@herobids/domain';
+import type { BrowserProfilesYaml, RuntimeResourceProfile, RuntimeLaunchConfig, SharedServicesConfig } from '@herobids/domain';
 import { scaleTimeoutForOutput } from '@herobids/llm';
 import { z } from 'zod';
+import { buildBrowserProfileJson } from './browser-profile-payload.js';
 
 // ── Agent Env Config ────────────────────────────────────────────────────────
 
@@ -44,6 +45,11 @@ export interface AgentEnvConfig {
    * crosses into the agent container (never to a tool).
    */
   externalBackendConfigJson?: string;
+  /**
+   * Loaded config/browser-profiles.yaml. The agent's own profile is picked per agentId at
+   * launch and forwarded as BROWSER_PROFILE_JSON; the full list never leaves the worker.
+   */
+  browserProfiles?: BrowserProfilesYaml;
   /** Browser pool URL forwarded to agent containers when browser pool is enabled. */
   browserPoolUrl?: string;
   /** Platform API base URL the agent calls for create_child_agent and creator tools (sharedServices.apiBaseUrl). */
@@ -220,6 +226,10 @@ export function buildAgentEnv(
 
   // Resolved trading backend — forwarded so agents route trading tools over the backend.
   if (config.externalBackendConfigJson) envOut['EXTERNAL_BACKEND_CONFIG_JSON'] = config.externalBackendConfigJson;
+
+  // Browser identity — the agent's stable profile, forwarded so web tools present one consistent browser.
+  const browserProfileJson = buildBrowserProfileJson(config.browserProfiles, agentId);
+  if (browserProfileJson) envOut['BROWSER_PROFILE_JSON'] = browserProfileJson;
 
   // Browser pool URL — forwarded so agents can use the browse_interactive tool.
   if (config.browserPoolUrl) {

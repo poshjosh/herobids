@@ -8,6 +8,8 @@ import { ConversationService, DEFAULT_EXTERNAL_BACKEND_REQUEST_TIMEOUT_MS, PeerM
 import { announceSessionStarted } from './session-started-message.js';
 
 import { loadProvidersConfig } from '@herobids/domain/config/load-providers';
+import { loadBrowserProfilesConfig } from '@herobids/domain/config/load-browser-profiles';
+import { getBrowserProfilesStaleWarning } from './browser-profiles-startup.js';
 import crypto from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { readFileSync } from 'node:fs';
@@ -101,6 +103,12 @@ const tradingBackendTimeoutMs =
 
 // Load provider registry — used by UsageBillingRepository for per-model rate card seeding
 const providersYaml = loadProvidersConfig(resolve(MONOREPO_CONFIG_DIR, 'providers.yaml'));
+
+// Curated browser identities — each agent gets one, forwarded as BROWSER_PROFILE_JSON.
+// A parse or validation error throws here (fail fast); a stale file only warns.
+const browserProfiles = loadBrowserProfilesConfig(resolve(MONOREPO_CONFIG_DIR, 'browser-profiles.yaml'));
+const browserProfilesStaleWarning = getBrowserProfilesStaleWarning(browserProfiles, new Date());
+if (browserProfilesStaleWarning) logger.warn(browserProfilesStaleWarning);
 
 // Parse Redis connection from operator config URL — preserving auth, TLS, and DB index
 const parsedRedisUrl = new URL(appConfig.redis.url);
@@ -353,6 +361,7 @@ const agentRuntimeLauncher = await (async () => {
     // agent can route trading tools over the backend. Absent when unresolved;
     // the agent then gates its ports off (and on ownerId).
     ...(tradingBackend.ok ? { externalBackendConfigJson: JSON.stringify(tradingBackend.data) } : {}),
+    browserProfiles,
     ...(resolvedBrowserPoolUrl
       ? { browserPoolUrl: resolvedBrowserPoolUrl }
       : {}),
@@ -410,6 +419,7 @@ const agentRuntimeLauncher = await (async () => {
           ? { externalSkillsConfigJson: JSON.stringify(appConfig.externalSkills) }
           : {}),
         ...(tradingBackend.ok ? { externalBackendConfigJson: JSON.stringify(tradingBackend.data) } : {}),
+        browserProfiles,
         ...(resolvedBrowserPoolUrl
           ? { browserPoolUrl: resolvedBrowserPoolUrl }
           : {}),

@@ -5,6 +5,33 @@ import {
   buildRuntimeLaunchConfig,
 } from './runtime-lifecycle.js';
 import type { AgentEnvConfig, RuntimeResourceProfile, SharedServicesConfig } from '@herobids/domain';
+import { BrowserProfilesYamlSchema, selectBrowserProfile, toForwardedBrowserProfile } from '@herobids/domain';
+
+const BROWSER_PROFILES = BrowserProfilesYamlSchema.parse({
+  reviewedAt: '2026-12-03',
+  staleAfterDays: 90,
+  profiles: [
+    {
+      id: 'firefox-windows',
+      weight: 1,
+      browser: 'firefox',
+      os: 'windows',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0',
+      platform: 'Win32',
+      acceptLanguage: 'en-US,en;q=0.5',
+    },
+    {
+      id: 'safari-macos',
+      weight: 3,
+      browser: 'safari',
+      os: 'macos',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/27.2 Safari/605.1.15',
+      platform: 'MacIntel',
+      acceptLanguage: 'en-US,en;q=0.9',
+      sendsFetchUser: false,
+    },
+  ],
+});
 
 const BASE_ENV_CONFIG: AgentEnvConfig = {
   redisUrl: 'redis://localhost:6379',
@@ -245,6 +272,20 @@ describe('buildAgentEnv', () => {
   it('omits EXTERNAL_BACKEND_CONFIG_JSON when externalBackendConfigJson is undefined', () => {
     const env = buildAgentEnv('agent-1', 'sess-1', '{}', '{}', { ...BASE_ENV_CONFIG });
     expect(env['EXTERNAL_BACKEND_CONFIG_JSON']).toBeUndefined();
+  });
+
+  it('sets BROWSER_PROFILE_JSON to the forwarded profile selected for the agent when browserProfiles is set', () => {
+    const config: AgentEnvConfig = { ...BASE_ENV_CONFIG, browserProfiles: BROWSER_PROFILES };
+
+    const env = buildAgentEnv('agent-1', 'sess-1', '{}', '{}', config);
+
+    const expected = toForwardedBrowserProfile(selectBrowserProfile(BROWSER_PROFILES.profiles, 'agent-1'));
+    expect(JSON.parse(env['BROWSER_PROFILE_JSON']!)).toEqual(expected);
+  });
+
+  it('omits BROWSER_PROFILE_JSON when browserProfiles is undefined', () => {
+    const env = buildAgentEnv('agent-1', 'sess-1', '{}', '{}', { ...BASE_ENV_CONFIG });
+    expect(env['BROWSER_PROFILE_JSON']).toBeUndefined();
   });
 
   it('includes OPENROUTER_PROVIDER_CONTROLS when openRouterProviderControlsJson is set', () => {
