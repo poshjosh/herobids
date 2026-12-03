@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { DockerAgentManager } from './docker-agent-manager.js';
 import { DockerRuntimeAdapter } from './docker-runtime-adapter.js';
-import { buildAgentEnv } from './runtime-lifecycle.js';
-import { BrowserProfilesYamlSchema } from '@herobids/domain';
+import { selectBrowserProfile, toForwardedBrowserProfile } from '@herobids/domain';
+import type { BrowserProfilesYaml } from '@herobids/domain';
+import { BROWSER_PROFILES } from './browser-profiles.fixture.js';
 
 // Records every log call so the putArchive tests can assert what reaches the log sink.
 const logOutput = vi.hoisted(() => ({ lines: [] as string[] }));
@@ -450,44 +451,10 @@ describe('DockerAgentManager — LLM env forwarding (bug #22)', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Reconcile — orphan container detection
-//
-// A container may be running while the agents table has no matching active row.
-// This happens when the DB is truncated/re-seeded while containers keep running,
-// or when a container is launched outside the API provisioning flow.
-// The reconcile loop should stop such orphan containers and log a warning.
-// ---------------------------------------------------------------------------
 describe('DockerAgentManager — browser identity forwarding', () => {
-  const BROWSER_PROFILES = BrowserProfilesYamlSchema.parse({
-    reviewedAt: '2026-12-03',
-    staleAfterDays: 90,
-    profiles: [
-      {
-        id: 'firefox-windows',
-        weight: 1,
-        browser: 'firefox',
-        os: 'windows',
-        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0',
-        platform: 'Win32',
-        acceptLanguage: 'en-US,en;q=0.5',
-      },
-      {
-        id: 'safari-macos',
-        weight: 3,
-        browser: 'safari',
-        os: 'macos',
-        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/27.2 Safari/605.1.15',
-        platform: 'MacIntel',
-        acceptLanguage: 'en-US,en;q=0.9',
-        sendsFetchUser: false,
-      },
-    ],
-  });
-
   afterEach(() => { vi.restoreAllMocks(); });
 
-  async function startAndReadEnv(config: typeof BASE_CONFIG & { browserProfiles?: typeof BROWSER_PROFILES }, agentId: string): Promise<string[]> {
+  async function startAndReadEnv(config: typeof BASE_CONFIG & { browserProfiles?: BrowserProfilesYaml }, agentId: string): Promise<string[]> {
     const fetchMock = makeFetchForStart();
     vi.stubGlobal('fetch', fetchMock);
     const manager = new DockerAgentManager(config, makeAgentRepo() as any);
@@ -496,27 +463,40 @@ describe('DockerAgentManager — browser identity forwarding', () => {
     return (JSON.parse((createCall![1] as RequestInit).body as string) as { Env: string[] }).Env;
   }
 
-  it('sets BROWSER_PROFILE_JSON to the same value buildAgentEnv produces for the same agent', async () => {
-    for (const agentId of ['agent-001', 'agent-002', 'agent-003', 'agent-004']) {
-      const dockerEnv = await startAndReadEnv({ ...BASE_CONFIG, browserProfiles: BROWSER_PROFILES }, agentId);
-      const nomadEnv = buildAgentEnv(agentId, 'sess-001', '{}', '{}', {
-        redisUrl: BASE_CONFIG.redisUrl,
-        databaseUrl: BASE_CONFIG.databaseUrl,
-        agentRuntimeConfigJson: '{}',
-        browserProfiles: BROWSER_PROFILES,
-      });
+  function readBrowserProfileJson(env: string[]): string | undefined {
+    return env.find((entry) => entry.startsWith('BROWSER_PROFILE_JSON='))?.slice('BROWSER_PROFILE_JSON='.length);
+  }
 
-      expect(dockerEnv).toContain(`BROWSER_PROFILE_JSON=${nomadEnv['BROWSER_PROFILE_JSON']}`);
+  // The golden assignments for these ids differ under the fixture (two profiles appear), so a
+  // manager that sent one fixed profile to every agent would fail.
+  const AGENT_IDS = ['agent-001', 'agent-002', 'agent-003', 'agent-004'];
+
+  it('sets BROWSER_PROFILE_JSON to the forwarded profile selected for each agent', async () => {
+    const seenProfileIds = new Set<string>();
+    for (const agentId of AGENT_IDS) {
+      const env = await startAndReadEnv({ ...BASE_CONFIG, browserProfiles: BROWSER_PROFILES }, agentId);
+
+      const forwarded = JSON.parse(readBrowserProfileJson(env)!) as { id: string };
+      expect(forwarded).toEqual(toForwardedBrowserProfile(selectBrowserProfile(BROWSER_PROFILES.profiles, agentId)));
+      seenProfileIds.add(forwarded.id);
     }
+    expect(seenProfileIds.size).toBeGreaterThanOrEqual(2);
   });
 
   it('omits BROWSER_PROFILE_JSON when no browser profiles are configured', async () => {
     const env = await startAndReadEnv(BASE_CONFIG, 'agent-001');
-
     expect(env.some((entry) => entry.startsWith('BROWSER_PROFILE_JSON='))).toBe(false);
   });
 });
 
+// ---------------------------------------------------------------------------
+// Reconcile — orphan container detection
+//
+// A container may be running while the agents table has no matching active row.
+// This happens when the DB is truncated/re-seeded while containers keep running,
+// or when a container is launched outside the API provisioning flow.
+// The reconcile loop should stop such orphan containers and log a warning.
+// ---------------------------------------------------------------------------
 describe('DockerAgentManager — reconcile orphan detection', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 

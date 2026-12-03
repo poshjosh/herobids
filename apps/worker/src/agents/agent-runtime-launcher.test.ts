@@ -13,7 +13,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AgentRuntimeLauncher } from './agent-runtime-launcher.js';
 import { StubRuntimeAdapter } from './stub-runtime-adapter.js';
-import { AGENT_STREAM_MAXLEN, RUNTIME_ERROR_CODES } from '@herobids/domain';
+import { DockerAgentManager } from './docker-agent-manager.js';
+import { DockerRuntimeAdapter } from './docker-runtime-adapter.js';
+import { buildNomadJobSpec } from './nomad-runtime-adapter.js';
+import type { NomadRuntimeAdapterConfig } from './nomad-runtime-adapter.js';
+import type { AgentEnvConfig } from './runtime-lifecycle.js';
+import { BROWSER_PROFILES } from './browser-profiles.fixture.js';
+import {
+  AGENT_STREAM_MAXLEN,
+  RUNTIME_ERROR_CODES,
+  selectBrowserProfile,
+  toForwardedBrowserProfile,
+} from '@herobids/domain';
 
 const { loggerError } = vi.hoisted(() => ({ loggerError: vi.fn() }));
 vi.mock('../logger.js', () => ({
@@ -28,6 +39,13 @@ const BASE_LAUNCH = {
   agentId: 'agent-1',
   sessionId: 'sess-1',
 } as const;
+
+const ENV_CONFIG: AgentEnvConfig = {
+  redisUrl: 'redis://localhost:6379',
+  databaseUrl: 'postgres://localhost/test',
+  agentRuntimeConfigJson: '{}',
+  browserProfiles: BROWSER_PROFILES,
+};
 
 describe('AgentRuntimeLauncher — stub mode heartbeats (bug-012 regression)', () => {
   beforeEach(() => {
@@ -357,7 +375,7 @@ describe('AgentRuntimeLauncher — workspace quota env', () => {
       defaultResources: options.defaults,
       ...(options.withEnvConfig === false
         ? {}
-        : { envConfig: { redisUrl: 'redis://localhost:6379', databaseUrl: 'postgres://localhost/test', agentRuntimeConfigJson: '{}' } }),
+        : { envConfig: ENV_CONFIG }),
     });
     await launcher.launch({ ...BASE_LAUNCH, ...(options.planTier ? { planTier: options.planTier } : {}) });
     return launchSpy.mock.calls[0]![0];
@@ -392,7 +410,7 @@ describe('AgentRuntimeLauncher — update candidate config', () => {
   it('carries the real agent config and tool policy into the candidate env and spec', () => {
     const launcher = new AgentRuntimeLauncher({
       port: new StubRuntimeAdapter(),
-      envConfig: { redisUrl: 'redis://localhost:6379', databaseUrl: 'postgres://localhost/test', agentRuntimeConfigJson: '{}' },
+      envConfig: ENV_CONFIG,
     });
     const toolPolicy = { allow: ['list_bots'] };
 
@@ -409,6 +427,150 @@ describe('AgentRuntimeLauncher — update candidate config', () => {
     expect(JSON.parse(candidate.env['TOOL_POLICY']!)).toEqual(toolPolicy);
     expect(candidate.agentConfig).toMatchObject({ model: 'model-x' });
     expect(candidate.toolPolicy).toEqual(toolPolicy);
+  });
+});
+
+describe('AgentRuntimeLauncher — browser identity (BROWSER_PROFILE_JSON)', () => {
+  const CANDIDATE_INPUT = {
+    agentId: BASE_LAUNCH.agentId,
+    sessionId: 'cand-1',
+    updateShortId: 'abcdef12',
+    image: 'registry.example/herobids-agent:sha-0123abc',
+  };
+
+  /** The value the container must receive: the forwarded form of the agent's profile, from the domain functions. */
+  function expectedProfileJson(agentId: string): string {
+    return JSON.stringify(toForwardedBrowserProfile(selectBrowserProfile(BROWSER_PROFILES.profiles, agentId)));
+  }
+
+  const NOMAD_ADAPTER_CONFIG: NomadRuntimeAdapterConfig = {
+    nomadAddr: 'http://127.0.0.1:4646',
+    datacenters: ['dc1'],
+    agentImage: 'registry.example/herobids-agent:sha-0123abc',
+    candidateReadyTimeoutMs: 10_000,
+    candidateReadyPollIntervalMs: 1_000,
+    defaultResources: { memoryLimitMb: 512, cpuShares: 256, tempStorageMb: 100, maxProcesses: 50 },
+  };
+
+  function nomadTaskEnv(config: Parameters<typeof buildNomadJobSpec>[0]): Record<string, string> {
+    return buildNomadJobSpec(config, NOMAD_ADAPTER_CONFIG).Job.TaskGroups[0]!.Tasks[0]!.Env ?? {};
+  }
+
+  function makeDockerFetch() {
+    return vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/create')) {
+        return Promise.resolve(new Response(JSON.stringify({ Id: 'container-abc' }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      }
+      if (url.includes('/container-abc/start')) return Promise.resolve(new Response(null, { status: 204 }));
+      return Promise.resolve(new Response(null, { status: 404 }));
+    });
+  }
+
+  function makeDockerManager() {
+    const agentRepo = { updateAgent: vi.fn(), updateSession: vi.fn(), getAgent: vi.fn().mockResolvedValue(null) };
+    // The manager has no browserProfiles of its own, so the profile can only come from the launcher's env.
+    const manager = new DockerAgentManager({
+      dockerHost: 'http://docker-proxy:2375',
+      dockerNetwork: 'herobids_default',
+      agentImage: 'herobids-agent:latest',
+      redisUrl: 'redis://localhost:6379',
+      agentRuntimeConfigJson: '{}',
+    }, agentRepo as never);
+    return { manager, adapter: new DockerRuntimeAdapter(manager, agentRepo as never) };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('launch() hands the port an env whose BROWSER_PROFILE_JSON is the forwarded profile of the agent', async () => {
+    const port = new StubRuntimeAdapter();
+    const launchSpy = vi.spyOn(port, 'launch');
+    const launcher = new AgentRuntimeLauncher({ port, envConfig: ENV_CONFIG });
+
+    await launcher.launch(BASE_LAUNCH);
+
+    expect(launchSpy.mock.calls[0]![0].env['BROWSER_PROFILE_JSON']).toBe(expectedProfileJson('agent-1'));
+  });
+
+  it('buildCandidateConfig() gives the update candidate the same BROWSER_PROFILE_JSON as its source agent', async () => {
+    const port = new StubRuntimeAdapter();
+    const launchSpy = vi.spyOn(port, 'launch');
+    const launcher = new AgentRuntimeLauncher({ port, envConfig: ENV_CONFIG });
+    await launcher.launch(BASE_LAUNCH);
+
+    const candidate = launcher.buildCandidateConfig(CANDIDATE_INPUT);
+
+    const sourceValue = launchSpy.mock.calls[0]![0].env['BROWSER_PROFILE_JSON'];
+    expect(candidate.env['BROWSER_PROFILE_JSON']).toBe(expectedProfileJson('agent-1'));
+    expect(candidate.env['BROWSER_PROFILE_JSON']).toBe(sourceValue);
+  });
+
+  it('forwards each agent its own profile', async () => {
+    const port = new StubRuntimeAdapter();
+    const launchSpy = vi.spyOn(port, 'launch');
+    const launcher = new AgentRuntimeLauncher({ port, envConfig: ENV_CONFIG });
+    const agentIds = ['agent-001', 'agent-002', 'agent-003', 'agent-004'];
+
+    for (const agentId of agentIds) {
+      await launcher.launch({ agentId, sessionId: `sess-${agentId}` });
+    }
+
+    const values = launchSpy.mock.calls.map((call) => call[0].env['BROWSER_PROFILE_JSON']);
+    expect(values).toEqual(agentIds.map(expectedProfileJson));
+    // The ids above are assigned different profiles under the fixture, so one fixed profile for all would fail.
+    expect(new Set(values).size).toBeGreaterThanOrEqual(2);
+  });
+
+  it('docker launch: the container env carries the profile the launcher built', async () => {
+    const fetchMock = makeDockerFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    const { adapter } = makeDockerManager();
+    const launcher = new AgentRuntimeLauncher({ port: adapter, envConfig: ENV_CONFIG });
+
+    await launcher.launch(BASE_LAUNCH);
+
+    const createCall = fetchMock.mock.calls.find((call: unknown[]) => (call[0] as string).includes('/create'))!;
+    const { Env } = JSON.parse((createCall[1] as RequestInit).body as string) as { Env: string[] };
+    expect(Env).toContain(`BROWSER_PROFILE_JSON=${expectedProfileJson('agent-1')}`);
+  });
+
+  it('docker update candidate: the container env carries the same profile as the source agent', async () => {
+    const { manager, adapter } = makeDockerManager();
+    const startCandidate = vi.spyOn(manager, 'startCandidate').mockResolvedValue({
+      containerId: 'container-cand',
+      name: 'herobids-agent-agent-1-abcdef12',
+    } as Awaited<ReturnType<DockerAgentManager['startCandidate']>>);
+    const launcher = new AgentRuntimeLauncher({ port: adapter, envConfig: ENV_CONFIG });
+
+    const result = await adapter.startCandidate(launcher.buildCandidateConfig(CANDIDATE_INPUT));
+
+    expect(result.ok).toBe(true);
+    const overrides = startCandidate.mock.calls[0]![2];
+    expect(overrides?.envVars).toContain(`BROWSER_PROFILE_JSON=${expectedProfileJson('agent-1')}`);
+  });
+
+  it('nomad launch: the job task env carries the profile the launcher built', async () => {
+    const port = new StubRuntimeAdapter();
+    const launchSpy = vi.spyOn(port, 'launch');
+    const launcher = new AgentRuntimeLauncher({ port, envConfig: ENV_CONFIG });
+
+    await launcher.launch(BASE_LAUNCH);
+
+    const taskEnv = nomadTaskEnv(launchSpy.mock.calls[0]![0]);
+    expect(taskEnv['BROWSER_PROFILE_JSON']).toBe(expectedProfileJson('agent-1'));
+  });
+
+  it('nomad update candidate: the candidate job task env carries the same profile as the source agent', () => {
+    const launcher = new AgentRuntimeLauncher({ port: new StubRuntimeAdapter(), envConfig: ENV_CONFIG });
+
+    const taskEnv = nomadTaskEnv(launcher.buildCandidateConfig(CANDIDATE_INPUT));
+
+    expect(taskEnv['BROWSER_PROFILE_JSON']).toBe(expectedProfileJson('agent-1'));
   });
 });
 

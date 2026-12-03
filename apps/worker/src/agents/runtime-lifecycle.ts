@@ -48,8 +48,10 @@ export interface AgentEnvConfig {
   /**
    * Loaded config/browser-profiles.yaml. The agent's own profile is picked per agentId at
    * launch and forwarded as BROWSER_PROFILE_JSON; the full list never leaves the worker.
+   * Required so a caller that forgets to wire it fails to compile instead of silently
+   * sending every agent the D4 no-profile fallback.
    */
-  browserProfiles?: BrowserProfilesYaml;
+  browserProfiles: BrowserProfilesYaml;
   /** Browser pool URL forwarded to agent containers when browser pool is enabled. */
   browserPoolUrl?: string;
   /** Platform API base URL the agent calls for create_child_agent and creator tools (sharedServices.apiBaseUrl). */

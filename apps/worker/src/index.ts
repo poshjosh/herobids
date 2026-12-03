@@ -107,11 +107,26 @@ const providersYaml = loadProvidersConfig(resolve(MONOREPO_CONFIG_DIR, 'provider
 // Curated browser identities — each agent gets one, forwarded as BROWSER_PROFILE_JSON.
 // A parse or validation error throws here (fail fast); a stale file only warns.
 const browserProfiles = loadBrowserProfilesConfig(resolve(MONOREPO_CONFIG_DIR, 'browser-profiles.yaml'));
+const { reviewedAt: browserProfilesReviewedAt, staleAfterDays: browserProfilesStaleAfterDays } = browserProfiles;
+logger.info(
+  { profileCount: browserProfiles.profiles.length, reviewedAt: browserProfilesReviewedAt },
+  'Browser profiles loaded',
+);
 const browserProfilesNow = new Date();
 const browserProfilesStaleWarning = getBrowserProfilesStaleWarning(browserProfiles, browserProfilesNow);
-if (browserProfilesStaleWarning) logger.warn(browserProfilesStaleWarning);
+if (browserProfilesStaleWarning) {
+  logger.warn(
+    { reviewedAt: browserProfilesReviewedAt, staleAfterDays: browserProfilesStaleAfterDays },
+    browserProfilesStaleWarning,
+  );
+}
 const browserProfilesFutureDateWarning = getBrowserProfilesFutureDateWarning(browserProfiles, browserProfilesNow);
-if (browserProfilesFutureDateWarning) logger.warn(browserProfilesFutureDateWarning);
+if (browserProfilesFutureDateWarning) {
+  logger.warn(
+    { reviewedAt: browserProfilesReviewedAt, staleAfterDays: browserProfilesStaleAfterDays },
+    browserProfilesFutureDateWarning,
+  );
+}
 
 // Parse Redis connection from operator config URL — preserving auth, TLS, and DB index
 const parsedRedisUrl = new URL(appConfig.redis.url);

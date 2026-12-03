@@ -92,7 +92,11 @@ export interface DockerAgentManagerConfig {
   externalSkillsConfigJson?: string;
   /** Serialised resolved trading backend (ResolvedExternalBackend JSON, carries the HMAC secret) forwarded to agent containers. */
   externalBackendConfigJson?: string;
-  /** Loaded config/browser-profiles.yaml; each agent's own profile is forwarded as BROWSER_PROFILE_JSON. */
+  /**
+   * Loaded config/browser-profiles.yaml; each agent's own profile is forwarded as BROWSER_PROFILE_JSON.
+   * Optional on purpose: the manager only builds its own env on the legacy path (no `overrides.envVars`).
+   * Production launches pass the env built from the required AgentEnvConfig.browserProfiles.
+   */
   browserProfiles?: BrowserProfilesYaml;
   /** Browser pool URL forwarded to agent containers when browser pool is enabled. */
   browserPoolUrl?: string;

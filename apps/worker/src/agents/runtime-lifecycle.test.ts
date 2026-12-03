@@ -4,34 +4,10 @@ import {
   buildAgentLabels,
   buildRuntimeLaunchConfig,
 } from './runtime-lifecycle.js';
-import type { AgentEnvConfig, RuntimeResourceProfile, SharedServicesConfig } from '@herobids/domain';
-import { BrowserProfilesYamlSchema, selectBrowserProfile, toForwardedBrowserProfile } from '@herobids/domain';
-
-const BROWSER_PROFILES = BrowserProfilesYamlSchema.parse({
-  reviewedAt: '2026-12-03',
-  staleAfterDays: 90,
-  profiles: [
-    {
-      id: 'firefox-windows',
-      weight: 1,
-      browser: 'firefox',
-      os: 'windows',
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0',
-      platform: 'Win32',
-      acceptLanguage: 'en-US,en;q=0.5',
-    },
-    {
-      id: 'safari-macos',
-      weight: 3,
-      browser: 'safari',
-      os: 'macos',
-      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/27.2 Safari/605.1.15',
-      platform: 'MacIntel',
-      acceptLanguage: 'en-US,en;q=0.9',
-      sendsFetchUser: false,
-    },
-  ],
-});
+import type { RuntimeResourceProfile, SharedServicesConfig } from '@herobids/domain';
+import { selectBrowserProfile, toForwardedBrowserProfile } from '@herobids/domain';
+import type { AgentEnvConfig } from './runtime-lifecycle.js';
+import { BROWSER_PROFILES } from './browser-profiles.fixture.js';
 
 const BASE_ENV_CONFIG: AgentEnvConfig = {
   redisUrl: 'redis://localhost:6379',
@@ -52,6 +28,7 @@ const BASE_ENV_CONFIG: AgentEnvConfig = {
   marketDataBinanceBaseUrl: 'https://api.binance.com',
   marketDataBinanceRpm: 30,
   marketDataTimeoutMs: 10000,
+  browserProfiles: BROWSER_PROFILES,
 };
 
 const RESOURCES: RuntimeResourceProfile = {
@@ -132,6 +109,7 @@ describe('buildAgentEnv', () => {
       redisUrl: 'redis://localhost:6379',
       databaseUrl: 'postgres://localhost:5432/herobids',
       agentRuntimeConfigJson: '{}',
+      browserProfiles: BROWSER_PROFILES,
     };
 
     const env = buildAgentEnv('agent-1', 'sess-1', '{}', '{}', config);
@@ -150,6 +128,7 @@ describe('buildAgentEnv', () => {
     const config: AgentEnvConfig = {
       redisUrl: 'redis://localhost:6379',
       agentRuntimeConfigJson: '{}',
+      browserProfiles: BROWSER_PROFILES,
       // databaseUrl omitted
     };
     delete process.env['DATABASE_URL'];
@@ -163,6 +142,7 @@ describe('buildAgentEnv', () => {
     const config: AgentEnvConfig = {
       redisUrl: 'redis://localhost:6379',
       agentRuntimeConfigJson: '{}',
+      browserProfiles: BROWSER_PROFILES,
       // databaseUrl omitted — should fall back to env
     };
 
@@ -211,6 +191,7 @@ describe('buildAgentEnv', () => {
       redisUrl: 'redis://localhost:6379',
       databaseUrl: 'postgres://localhost:5432/herobids',
       agentRuntimeConfigJson: '{}',
+      browserProfiles: BROWSER_PROFILES,
     };
     const env = buildAgentEnv('agent-1', 'sess-1', '{}', '{}', config);
     expect(env['MARKET_DATA_CONFIGURED']).toBeUndefined();
@@ -283,10 +264,6 @@ describe('buildAgentEnv', () => {
     expect(JSON.parse(env['BROWSER_PROFILE_JSON']!)).toEqual(expected);
   });
 
-  it('omits BROWSER_PROFILE_JSON when browserProfiles is undefined', () => {
-    const env = buildAgentEnv('agent-1', 'sess-1', '{}', '{}', { ...BASE_ENV_CONFIG });
-    expect(env['BROWSER_PROFILE_JSON']).toBeUndefined();
-  });
 
   it('includes OPENROUTER_PROVIDER_CONTROLS when openRouterProviderControlsJson is set', () => {
     const controlsJson = JSON.stringify({ dataPolicy: 'deny-all' });
@@ -318,6 +295,7 @@ describe('buildAgentEnv', () => {
       postgresUser: 'herobids',
       postgresPassword: 'secret',
       postgresDatabase: 'herobids',
+      apiBaseUrl: 'http://api.internal:3000',
     };
 
     const config: AgentEnvConfig = {
@@ -340,6 +318,7 @@ describe('buildAgentEnv', () => {
       postgresUser: 'appuser',
       postgresPassword: 's3cr3t',
       postgresDatabase: 'herobids_prod',
+      apiBaseUrl: 'http://api.internal:3000',
     };
 
     const config: AgentEnvConfig = {
@@ -365,11 +344,13 @@ describe('buildAgentEnv', () => {
       postgresUser: 'herobids',
       postgresPassword: 'herobids',
       postgresDatabase: 'herobids',
+      apiBaseUrl: 'http://api.internal:3000',
     };
 
     const config: AgentEnvConfig = {
       redisUrl: 'redis://localhost:6379',
       agentRuntimeConfigJson: '{}',
+      browserProfiles: BROWSER_PROFILES,
       sharedServices,
       // databaseUrl intentionally omitted
     };
