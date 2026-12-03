@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+## v0.12.1 - 2026-12-03
 ### Fixed
 - Agent updates on Nomad no longer fail with `agent.update_source_unreadable` because the workspace read came back short. Nomad 1.9.7 exec could send the exit frame before the last stdout frames, so a read of a few MB was cut most of the time. The source tar now stays alive until the worker has read the whole archive and closed stdin. When an update ends before promotion, the worker log now has the runtime error message (and the handover stage and code), and a tar that exits non-zero is reported with its exit code. Verified on a local Nomad and by read-only reads on staging; not yet deployed. See `docs/bug-reports/2026/12/03/001-nomad-exec-drops-stdout-tail-agent-update-source-unreadable.md`.
 
