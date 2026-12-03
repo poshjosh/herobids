@@ -9,6 +9,7 @@ export default defineConfig({
   },
   resolve: {
     alias: {
+      '@herobids/domain/config/load-browser-profiles': new URL('./packages/domain/src/config/load-browser-profiles.ts', import.meta.url).pathname,
       '@herobids/domain/config/presets-loader': new URL('./packages/domain/src/config/presets-loader.ts', import.meta.url).pathname,
       '@herobids/domain/config/load-providers': new URL('./packages/domain/src/config/load-providers.ts', import.meta.url).pathname,
       // Must precede '@herobids/domain': aliases prefix-match in insertion order,

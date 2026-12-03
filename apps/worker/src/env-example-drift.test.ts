@@ -58,6 +58,7 @@ const IGNORED_ENV_VARS = new Set<string>([
   'API_BASE_URL', // platform API URL the agent container calls, derived from sharedServices.apiBaseUrl
   'AGENT_PLATFORM_TIMEOUT_MS', // platform API call timeout injected from agentCreation.platformApiTimeoutMs
   'EXTERNAL_BACKEND_CONFIG_JSON', // per-agent resolved external backend (incl. HMAC secret) JSON injected by the worker
+  'BROWSER_PROFILE_JSON', // per-agent browser identity profile JSON injected by the worker (not an operator env var)
   'EXTERNAL_SKILLS_CONFIG_JSON', // per-agent external-skills config JSON injected by the worker
   'TRADING_HOURS_JSON', // per-agent trading-hours JSON injected by the worker
   'OPENROUTER_PROVIDER_CONTROLS', // per-agent OpenRouter controls JSON injected by the worker

@@ -212,8 +212,8 @@ The update script (section 3.1) is already implemented and committed. The items 
 | # | Item | Plan sections | Status |
 |---|---|---|---|
 | W1 | Domain: Zod schemas, `loadBrowserProfilesConfig`, `selectBrowserProfile`, `isBrowserProfilesStale`, exports. Generate and commit `config/browser-profiles.yaml` by running the update script (`--safari-version` is needed for Safari). Unit tests. | 3, 3.1, 4.1, 7 | DONE |
-| W2 | Worker launch path: load the file in `apps/worker/src/index.ts` (fail fast, stale warning naming the script), shared helper, `BROWSER_PROFILE_JSON` in `buildAgentEnv` and the Docker manager. Tests. | 4.2, 7 | PENDING |
-| W3 | Agent-side module `apps/worker/src/tools/browser-profile.ts`: `getBrowserProfile`, `buildNavigationHeaders`, `applyDefaultIdentityHeaders`. Tests. | 4.3, 7 | PENDING |
+| W2 | Worker launch path: load the file in `apps/worker/src/index.ts` (fail fast, stale warning naming the script), shared helper, `BROWSER_PROFILE_JSON` in `buildAgentEnv` and the Docker manager. Tests. | 4.2, 7 | DONE |
+| W3 | Agent-side module `apps/worker/src/tools/browser-profile.ts`: `getBrowserProfile`, `buildNavigationHeaders`, `applyDefaultIdentityHeaders`. Tests. | 4.3, 7 | DONE |
 | W4 | `browse_url` and `read_document` use the profile (UA, `Accept-Language`, client hints, `Sec-Fetch-*`), `fetchSite` per redirect hop. Remove `OpenAIdom-Agent/1.0`. Tests. | 4.4, 7 | PENDING |
 | W5 | `make_http_request`: default UA and `Accept-Language` only when absent, re-applied on redirect hops, no `Accept` added. Tests. | 4.4, 7 | PENDING |
 | W6 | `browse_interactive`: `Emulation.setUserAgentOverride` before the first navigation (warn-and-continue), `Browser.getVersion` major-version mismatch warning. Tests with a CDP stub. | 4.4, 5, 7 | PENDING |
@@ -255,4 +255,18 @@ Low:
 7. In production the Docker branch builds the container env from `envConfig` through `AgentRuntimeLauncher`, so the manager's own `browserProfiles` path is only used on the legacy `dockerConfig` path. Nothing to change.
 8. The forwarded payload includes `id` (the plan omits only `weight`, `browser`, `os`). The agent-side parser (W3) must accept it.
 9. Not verified: Hetzner deploy scripts and CI image builds were not checked for `config/browser-profiles.yaml` (the root and worker Dockerfiles copy the whole `config/` directory).
+
+### W3: Agent-side module
+
+Medium:
+1. `browser-profile.test.ts` (~L96-102, L120): tests assert generated values from `config/browser-profiles.yaml` (the literal `Sec-CH-UA` string for Chrome 159 and Safari's `sendsFetchUser: false`). The next run of the update script will fail correct tests. Build expected values from the profile or use an inline fixture, and keep the committed-config test only for properties that must always hold.
+2. `buildNavigationHeaders` sends `Sec-CH-UA*` and `Sec-Fetch-*` for any URL scheme. Real Chrome sends them only to secure origins. Not an issue for `browse_url` and `read_document` today (https only); revisit if an `http` caller appears (an optional `secureContext` option).
+3. `resolveFetchSite` compares only the previous hop with the next hop, while browsers consider the whole redirect chain (a chain a.com, b.com, b.com/x ends as `cross-site` in a browser but `same-origin` here). W4 should keep `cross-site` sticky across hops. The code compares `origin` (scheme, host, port); the plan text says "host unchanged".
+4. The domain `ForwardedBrowserProfileSchema` only requires `min(1)` on `userAgent`, `acceptLanguage` and brand strings. A value with CR/LF or characters above U+00FF would make `fetch` throw in W4/W5. Source is operator-controlled YAML, so likelihood is low. Option: a header-safe refinement in the schema or in `getBrowserProfile`.
+
+Low:
+5. `getBrowserProfile` returns the cached object by reference. Make it `Readonly` or clone.
+6. `buildNavigationHeaders` emits mixed-case header names. Use one casing convention if W4 merges header sources.
+7. Test gaps: invalid value followed by a valid one in the same module instance, empty-string env value, `fetchSite: 'same-origin'` pass-through.
+8. `resolveFetchSite` cannot return `same-site` (`example.com` to `www.example.com` is `cross-site`). Accepted approximation in section 4.3.
 
