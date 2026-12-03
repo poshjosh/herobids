@@ -76,14 +76,13 @@ the first failure and changes nothing until step 4:
    pin at startup as the target of the agent **Update** action: an API left on the old pin
    shows agents on the old image as "up to date" and offers agents launched after the release
    a downgrade to the old image. The API is briefly unavailable while it restarts.
-5. Asks whether to relaunch the running agents (`--no-relaunch` skips the question). A
-   relaunch discards each agent's workspace, so `--relaunch` is refused unless
-   `--discard-workspaces` is also given. Running agents keep their old image until relaunched. Live-mode agents are
-   skipped; relaunch them deliberately with
+5. Relaunches the running agents only if you pass `--relaunch`. It never asks. A relaunch
+   discards each agent's workspace. Without `--relaunch`, running agents keep their old image
+   until relaunched. Live-mode agents are skipped; relaunch them deliberately with
    `maintenance-restart-from-local.sh --env <env> --skip-deploy --include-live`.
 
-To move running agents to the new image without losing their files, answer no (or pass
-`--no-relaunch`) and have users run **Update** on each agent. See
+To move running agents to the new image without losing their files, do not pass
+`--relaunch` and have users run **Update** on each agent. See
 [Agent updates: operator guide](../../../docs/tech/agents/agent-updates-operator-guide.md),
 including the size limit (`AGENT_WORKSPACE_QUOTA_MB` in the worker environment). If you move
 the pin any other way, recreate both the worker and the API (the guide has the command).

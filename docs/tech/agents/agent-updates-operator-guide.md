@@ -168,7 +168,7 @@ The replaced runtime is removed at retirement on both backends. There is no roll
 
 ## 9. Relaunch scripts
 
-`release-agent-image.sh --relaunch` and `maintenance-restart*.sh` stop and restart agents, which discards every workspace. `release-agent-image.sh --relaunch` refuses unless `--discard-workspaces` is also given. To move agents to a new image without losing files, release with `--no-relaunch` and have users (or an API client) run Update per agent. Moving the update path into the script is a separate follow-up.
+`release-agent-image.sh --relaunch` and `maintenance-restart*.sh` stop and restart agents, which discards every workspace. `release-agent-image.sh` relaunches agents only when `--relaunch` is passed; it never asks. To move agents to a new image without losing files, release without `--relaunch` and have users (or an API client) run Update per agent. Moving the update path into the script is a separate follow-up.
 
 ## 10. Manual check of the pause flow (staging)
 

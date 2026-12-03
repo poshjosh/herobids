@@ -14,9 +14,10 @@
 #      agents on the image. The API reads the same pin at startup as the target of the agent
 #      "Update" action, so an API left on the old pin would call agents on the new image
 #      "up to date" less often than it should, and offer them a downgrade to the old image.
-#   5. Optionally relaunch the running agents so they move to it too. Relaunch discards each
-#      agent's workspace, so it needs --discard-workspaces. Live-mode agents are skipped (they
-#      may hold positions); include them with maintenance-restart-from-local.sh --include-live.
+#   5. With --relaunch, relaunch the running agents so they move to it too. Relaunch discards
+#      each agent's workspace. Without --relaunch, running agents keep their old image. Live-mode
+#      agents are skipped (they may hold positions); include them with
+#      maintenance-restart-from-local.sh --include-live.
 # Staging and production use the same steps.
 #
 # Safe to re-run. If the pin is already set to the commit's image (for example an earlier run
@@ -30,18 +31,15 @@
 #   --dry-run       Steps 1 to 3 only: verify and probe, change nothing.
 #   --sha <commit>  Release this 40-character commit instead of the deployed one. Use it to
 #                   roll back: pass the previous pin's commit.
-#   --relaunch      Relaunch running agents without asking. Refused unless --discard-workspaces
-#                   is also given, because a relaunch discards agent workspaces.
-#   --discard-workspaces
-#                   Confirm that relaunching discards each running agent's workspace.
-#   --no-relaunch   Do not relaunch running agents and do not ask.
+#   --relaunch      Also relaunch running agents (step 5). This discards each agent's workspace.
+#                   Without it, agents are not relaunched and you are not asked.
 #   --yes, -y       Skip the confirmation before step 4.
 #
 # Examples:
 #   infra/hetzner/scripts/release-agent-image.sh --env staging --dry-run
 #   infra/hetzner/scripts/release-agent-image.sh --env staging
 #   infra/hetzner/scripts/release-agent-image.sh --env production --sha <previous commit>
-#   infra/hetzner/scripts/release-agent-image.sh --env staging --relaunch --discard-workspaces
+#   infra/hetzner/scripts/release-agent-image.sh --env staging --relaunch
 #
 # Needs: ssh access to the control plane (as deploy.sh), and the control plane's key to the
 # agent nodes. The pin lives in the gitignored infra/hetzner/.env.<env>; nothing here is
@@ -55,8 +53,7 @@ shift $((HEROBIDS_ENV_SHIFT)) 2>/dev/null || true
 IMAGE_REPO="ghcr.io/poshjosh/herobids-agent"
 DRY_RUN=false
 SKIP_CONFIRM=false
-RELAUNCH=ask
-DISCARD_WORKSPACES=false
+RELAUNCH=no
 SHA=""
 SERVER_IP=""
 while [[ $# -gt 0 ]]; do
@@ -64,8 +61,6 @@ while [[ $# -gt 0 ]]; do
     --dry-run)     DRY_RUN=true; shift ;;
     --yes|-y)      SKIP_CONFIRM=true; shift ;;
     --relaunch)    RELAUNCH=yes; shift ;;
-    --no-relaunch) RELAUNCH=no; shift ;;
-    --discard-workspaces) DISCARD_WORKSPACES=true; shift ;;
     --sha)
       SHA="${2:-}"
       [[ -n "${SHA}" ]] || { echo "ERROR: --sha needs a value." >&2; exit 1; }
@@ -80,13 +75,6 @@ while [[ $# -gt 0 ]]; do
       SERVER_IP="$1"; shift ;;
   esac
 done
-# Refuse before anything is stopped or changed: relaunch discards agent workspaces (plan Q7).
-if [[ "${RELAUNCH}" == "yes" && "${DISCARD_WORKSPACES}" != "true" ]]; then
-  echo "ERROR: --relaunch discards running agents' workspaces. Nothing was changed." >&2
-  echo "To confirm the discard, run again with --relaunch --discard-workspaces." >&2
-  echo "To release the image without relaunching, use --no-relaunch." >&2
-  exit 1
-fi
 # Bold for step headers only. No colours: nothing here should read as an error unless it is one.
 if [[ -t 1 ]]; then BOLD=$'\033[1m'; RESET=$'\033[0m'; else BOLD=''; RESET=''; fi
 RED=''; GREEN=''
@@ -256,26 +244,11 @@ REMOTE
 fi
 # ─── 5. Relaunch running agents ──────────────────────────────────────────────
 step "5/5 Move running agents to the new image"
-echo "Running agents keep their old image until relaunched. A relaunch stops and restarts each"
-echo "running agent (live-mode agents are skipped; add --include-live via maintenance-restart-from-local.sh)."
-echo "${RED}WARNING:${RESET} a relaunch discards each agent's workspace."
-if [[ "${RELAUNCH}" == "ask" ]]; then
-  read -rp "Relaunch running agents now? This discards their workspaces. [y/N] " ANSWER
-  if [[ "${ANSWER}" =~ ^[Yy] ]]; then
-    if [[ "${DISCARD_WORKSPACES}" == "true" ]]; then
-      RELAUNCH=yes
-    else
-      echo "Not relaunched. To confirm the workspace discard, run with --relaunch --discard-workspaces."
-      RELAUNCH=no
-    fi
-  else
-    RELAUNCH=no
-  fi
-fi
 if [[ "${RELAUNCH}" == "yes" ]]; then
+  echo "${RED}WARNING:${RESET} relaunching discards each running agent's workspace (live-mode agents are skipped)."
   "${SCRIPT_DIR}/maintenance-restart-from-local.sh" --env "${HEROBIDS_ENV}" --skip-deploy --yes "${SERVER_IP}"
 else
-  echo "Skipped. Relaunch later with:"
+  echo "Running agents keep their old image. Relaunch them (this discards their workspaces) with:"
   echo "  infra/hetzner/scripts/maintenance-restart-from-local.sh --env ${HEROBIDS_ENV} --skip-deploy"
 fi
 echo ""
