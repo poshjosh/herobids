@@ -126,25 +126,3 @@ profiles:
       mobile: false
       model: ""
       wow64: false
-  - id: firefox-windows
-    weight: 2
-    browser: firefox
-    os: windows
-    acceptLanguage: en-US,en;q=0.5
-    userAgent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0
-    platform: Win32
-  - id: firefox-macos
-    weight: 1
-    browser: firefox
-    os: macos
-    acceptLanguage: en-US,en;q=0.5
-    userAgent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:161.0) Gecko/20100101 Firefox/161.0
-    platform: MacIntel
-  - id: safari-macos
-    weight: 2
-    browser: safari
-    os: macos
-    acceptLanguage: en-US,en;q=0.9
-    sendsFetchUser: false
-    userAgent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15
-    platform: MacIntel

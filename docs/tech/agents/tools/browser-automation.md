@@ -227,7 +227,7 @@ Each agent has one browser identity profile: a User-Agent, `Accept-Language`, pl
 
 Limits of `browse_interactive`:
 - The override applies to the one page target the session opened. Popups and new tabs opened by a page are not covered.
-- A Firefox or Safari profile sends no `Sec-CH-UA*`, but the browser is Chrome, so on secure origins `navigator.userAgentData` is still defined (empty brands and platform). A real Firefox or Safari does not define it.
+- The committed file has Chromium profiles only, because of this: a Firefox or Safari profile sends no `Sec-CH-UA*`, but the browser is Chrome, so on secure origins `navigator.userAgentData` is still defined (empty brands and platform), which a real Firefox or Safari does not do. Do not add such profiles for agents that use `browse_interactive`.
 - `sendsFetchMetadata` and `sendsFetchUser` are ignored. For the profiles tried, Chrome adds its own `Sec-Fetch-User` and `Upgrade-Insecure-Requests`.
 - On a non-secure HTTP origin Chrome sends no `Sec-CH-UA*` and has no `navigator.userAgentData`, with or without a profile.
 - The override lives on the CDP socket and is applied once per session. Each new session applies it again on `open`.

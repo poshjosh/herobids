@@ -1,6 +1,6 @@
 # Implementation Plan: Browser Identity Profiles for Agent Web Tools
 
-Status: decisions confirmed by the owner (2026-12-03). Implementation (W1 to W8) and rework R1 to R9 are complete. The Browserless check (R7) is done and its findings are in section 14. Two items are open for the owner (the `Sec-Fetch-Mode` limitation, and Firefox/Safari `navigator.userAgentData`), pending final review.
+Status: decisions confirmed by the owner (2026-12-03; D12 added the same day: Chromium profiles only). Implementation (W1 to W8) and rework R1 to R9 are complete. The Browserless check (R7) is done and its findings are in section 14. One item is open for the owner (the `Sec-Fetch-Mode` limitation); the Firefox/Safari `navigator.userAgentData` item is resolved by D12 (Chromium-only profiles), pending final review.
 
 ## 1. Problem and goal
 
@@ -32,6 +32,7 @@ Goal: every tool that talks to a third-party site presents one consistent, belie
 | D9 | Fetch metadata headers (owner decision) | `browse_url` and `read_document` also send `Sec-Fetch-*` and `Upgrade-Insecure-Requests`. `make_http_request` does not. | Confirmed in section 9, question 2. Real browsers send them on page loads, and a browser UA without them is easy to spot. API calls from `make_http_request` are not page loads, so they stay without them (same reasoning as D5). See section 14, defect 2: `Sec-Fetch-Mode` arrives as `cors`. |
 | D10 | `agent-browser` gap (owner decision) | If the spike finds no way to set a UA on that CLI, **ship anyway and document the gap** | Confirmed in section 9, question 3. The other tools get the identity now. Agents are steered to `browse_interactive` where a skill allows it. |
 | D11 | Keeping the list current (owner decision) | A script, `scripts/ts/update-browser-profiles.ts`, rewrites the version-dependent fields. The startup staleness warning names the script. No owner rota, no scheduled job. | Confirmed in section 9, question 4. See section 3.1. |
+| D12 | Browser families in the default file (owner decision, 2026-12-03) | Chromium profiles only: Chrome (Windows, macOS, Linux) and Edge (Windows). Firefox and Safari profiles are removed from `config/browser-profiles.yaml` and from the script's defaults. | The browser pool is real Chrome. Section 14 defect 3 showed Firefox and Safari profiles still expose `navigator.userAgentData` in `browse_interactive`, and a Chrome engine behind a Firefox or Safari identity differs in many other ways. Schema and script keep supporting those browsers for operators who add them. |
 
 Open questions are in section 9.
 
@@ -76,10 +77,10 @@ profiles:
       mobile: false
       model: ""
       wow64: false
-  # chrome-macos, chrome-linux, edge-windows, firefox-windows, firefox-macos, safari-macos follow the same shape.
+  # chrome-macos, chrome-linux and edge-windows follow the same shape.
 ```
 
-The values above are real output of the update script on 2026-12-03 (Chrome 159). Do not copy them by hand: run the script. Default set: 7 desktop profiles (Chrome on Windows, macOS and Linux; Edge on Windows; Firefox on Windows and macOS; Safari on macOS). Firefox uses `Accept-Language: en-US,en;q=0.5` and Safari sets `sendsFetchUser: false`, because that is how those browsers behave.
+The values above are real output of the update script on 2026-12-03 (Chrome 159). Do not copy them by hand: run the script. Default set (D12): 4 desktop Chromium profiles (Chrome on Windows, macOS and Linux; Edge on Windows). Firefox and Safari profiles were part of the first version of the file and were removed (D12); the schema and the script still support them for operators who add them.
 
 ### 3.1 Keeping the file current: `update-browser-profiles` script (D11)
 
@@ -455,7 +456,7 @@ Confirmed:
 Defects and limitations found:
 1. `browse_interactive` sends a malformed `Accept-Language` for every profile: `en-US,en;q=0.9;q=0.9`, and `navigator.languages` is `["en-US","en;q=0.9"]`. Chrome treats the override value as a language list and adds q-weights itself (a raw CDP probe with `en-US,en` produced the header `en-US,en;q=0.9` and `navigator.languages` `["en-US","en"]`). Fixed in R8 (`toCdpLanguageList`); not re-run against Browserless.
 2. `browse_url` and `read_document` send `Sec-Fetch-Mode: cors` instead of `navigate`: Node's built-in fetch (undici, Node v22.22.3 in the harness) overwrites that header, so `Sec-Fetch-Dest: document` and `Sec-Fetch-User: ?1` arrive next to `Sec-Fetch-Mode: cors`. Fixing it needs a different HTTP client for these two tools (the `undici` package's `request()` or `node:https`) and is an owner decision (D9 expected a complete set). Not done; see the summary to the owner.
-3. Firefox and Safari profiles still expose `navigator.userAgentData` in `browse_interactive` on secure origins (empty brands and platform); a real Firefox or Safari does not define it. No `Sec-CH-UA*` headers are sent.
+3. Firefox and Safari profiles still expose `navigator.userAgentData` in `browse_interactive` on secure origins (empty brands and platform); a real Firefox or Safari does not define it. No `Sec-CH-UA*` headers are sent. Resolved by D12: the Firefox and Safari profiles were removed from the default file.
 4. `browse_interactive` ignores `sendsFetchMetadata` and `sendsFetchUser`: Chrome adds its own `Sec-Fetch-User` and `Upgrade-Insecure-Requests`.
 5. Notes: on a non-secure HTTP origin Chrome sends no `Sec-CH-UA*` and has no `navigator.userAgentData`, with or without a profile. `make_http_request` and `browse_url` send undici's `Accept-Encoding: br, gzip, deflate`, not a browser's.
 
@@ -485,9 +486,10 @@ Medium:
 2. R8 #2 stays open: a profile `acceptLanguage` that yields no languages (for example `*`) passes the schema and `browse_interactive` silently uses the browser default language.
 
 Low:
-3. Owner decisions pending (section 14): `browse_url` and `read_document` send `Sec-Fetch-Mode: cors` (needs a different HTTP client), and Firefox and Safari profiles still expose `navigator.userAgentData` in `browse_interactive`.
+3. Owner decision pending (section 14): `browse_url` and `read_document` send `Sec-Fetch-Mode: cors` (needs a different HTTP client). The Firefox and Safari `navigator.userAgentData` item is resolved by D12.
 4. The popups and new tabs limitation is by design and was not tested.
 5. `edge-windows` Chromium full version `158.0.0.0` and the Chrome 158 vs 159 spread in the generated file; re-run the update script to refresh.
 6. `make_http_request` forwards `Authorization` on a cross-origin 307/308 (W5 #1): separate bug.
 7. `pnpm lint` does not type-check test files (R4 #1). One worker test (`nomad-source-tar.test.ts`) failed once under load and passed alone; unrelated to this feature.
 
+Update after the final review (D12): the second owner decision (Firefox and Safari profiles exposing `navigator.userAgentData` in `browse_interactive`) is resolved by removing the Firefox and Safari profiles from `config/browser-profiles.yaml` and from the script's defaults. Only the `Sec-Fetch-Mode: cors` item is still open.

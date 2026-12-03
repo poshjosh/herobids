@@ -120,8 +120,6 @@ const PLATFORMS: Record<Os, PlatformInfo> = {
 };
 
 const CHROMIUM_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
-const FIREFOX_ACCEPT_LANGUAGE = 'en-US,en;q=0.5';
-const SAFARI_ACCEPT_LANGUAGE = 'en-US,en;q=0.9';
 
 interface ProfileSeed {
   id: string;
@@ -129,18 +127,16 @@ interface ProfileSeed {
   browser: Browser;
   os: Os;
   acceptLanguage: string;
-  /** Safari does not send Sec-Fetch-User. */
-  sendsFetchUser?: false;
 }
 
+// Chromium only: the browser pool is real Chrome, so Firefox and Safari identities cannot be
+// presented consistently by browse_interactive (plan D12). The script still knows how to refresh
+// firefox and safari profiles that an operator adds by hand.
 const DEFAULT_PROFILES: readonly ProfileSeed[] = [
   { id: 'chrome-windows', weight: 4, browser: 'chrome', os: 'windows', acceptLanguage: CHROMIUM_ACCEPT_LANGUAGE },
   { id: 'chrome-macos', weight: 3, browser: 'chrome', os: 'macos', acceptLanguage: CHROMIUM_ACCEPT_LANGUAGE },
   { id: 'chrome-linux', weight: 1, browser: 'chrome', os: 'linux', acceptLanguage: CHROMIUM_ACCEPT_LANGUAGE },
   { id: 'edge-windows', weight: 2, browser: 'edge', os: 'windows', acceptLanguage: CHROMIUM_ACCEPT_LANGUAGE },
-  { id: 'firefox-windows', weight: 2, browser: 'firefox', os: 'windows', acceptLanguage: FIREFOX_ACCEPT_LANGUAGE },
-  { id: 'firefox-macos', weight: 1, browser: 'firefox', os: 'macos', acceptLanguage: FIREFOX_ACCEPT_LANGUAGE },
-  { id: 'safari-macos', weight: 2, browser: 'safari', os: 'macos', acceptLanguage: SAFARI_ACCEPT_LANGUAGE, sendsFetchUser: false },
 ];
 
 const FILE_HEADER_COMMENT = [
@@ -347,20 +343,13 @@ function buildDerivedFields(browser: Browser, os: Os, version: string): DerivedF
 
 // ── File handling ──────────────────────────────────────────────────────────
 
-function loadOrCreateDocument(options: Options): { doc: Document; created: boolean } {
+function loadOrCreateDocument(options: Pick<Options, 'file'>): { doc: Document; created: boolean } {
   if (existsSync(options.file)) {
     const doc = parseDocument(readFileSync(options.file, 'utf8'));
     if (doc.errors.length > 0) fail(`${options.file} is not valid YAML: ${doc.errors[0]?.message}`);
     return { doc, created: false };
   }
-  const seeds = DEFAULT_PROFILES.filter((seed) => {
-    if (seed.browser === 'safari' && !options.safariVersion) {
-      console.warn(`[${SCRIPT}] skipping ${seed.id}: pass --safari-version to include safari profiles`);
-      return false;
-    }
-    return true;
-  });
-  const doc = new Document({ reviewedAt: today(), staleAfterDays: DEFAULT_STALE_AFTER_DAYS, profiles: seeds });
+  const doc = new Document({ reviewedAt: today(), staleAfterDays: DEFAULT_STALE_AFTER_DAYS, profiles: DEFAULT_PROFILES });
   doc.commentBefore = FILE_HEADER_COMMENT;
   return { doc, created: true };
 }
