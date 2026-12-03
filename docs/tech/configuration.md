@@ -11,6 +11,7 @@ For the design philosophy behind the two config layers, see [Best Practices: Con
 |---|---|---|---|
 | `config/default.yaml` | Operator | Deploy/restart | DB, Redis, venue endpoints, risk ceilings, agent runtime policy, billing, auth, feature flags |
 | `config/providers.yaml` | Operator | Deploy/restart | LLM provider registry (static model lists, pricing, catalog modes) |
+| `config/browser-profiles.yaml` | Operator | Deploy/restart | Curated browser identities (User-Agent, client hints) presented by agent web tools |
 | `config/strategy-presets/economy.yaml` | Operator | Deploy/restart | Strategy default parameters for careful-style agents |
 | `config/strategy-presets/standard.yaml` | Operator | Deploy/restart | Strategy default parameters for balanced-style agents (fallback) |
 | `config/strategy-presets/premium.yaml` | Operator | Deploy/restart | Strategy default parameters for bold-style agents |
@@ -57,6 +58,33 @@ LLM provider registry. Each provider has a `catalogMode`:
 - `dynamic` — models fetched at runtime (OpenRouter, Ollama)
 
 Dynamic provider pricing is refreshed hourly into the `llm_pricing_snapshots` DB table.
+
+### `config/browser-profiles.yaml`
+
+Curated browser identities for agent web tools. It is a separate file, like `providers.yaml`: it has its own loader and Zod schema and is not part of `AppConfigSchema`. The tools that use it are `browse_url`, `read_document`, `make_http_request` and `browse_interactive` (what each one sends: [Browser identity](agents/tools/browser-automation.md#browser-identity)).
+
+Each profile has an `id`, a `weight`, a `browser` (`chrome`, `edge`, `firefox` or `safari`), an `os` (`windows`, `macos` or `linux`), an `acceptLanguage`, a `userAgent`, a `platform` (`navigator.platform`) and, for Chromium browsers only, `clientHints`. Two optional flags, both default `true`, describe browser behavior: `sendsFetchMetadata` (`false` means no `Sec-Fetch-*` and no `Upgrade-Insecure-Requests`) and `sendsFetchUser` (`false` omits only `Sec-Fetch-User`, as Safari does). The default file has 7 desktop profiles.
+
+How a profile is chosen: the worker picks one profile per agent by a weighted hash of `agentId` (`selectBrowserProfile`, sha256, no randomness). The same agent keeps the same profile across restarts and software updates while the file's profiles and weights do not change. Adding, removing, reordering or reweighting profiles can move many agents to another profile. Different agents spread over the set in proportion to `weight`.
+
+What reaches the agent: only the selected profile, as the container payload field `BROWSER_PROFILE_JSON`, without `weight`, `browser` and `os`. The full file stays in the worker. `BROWSER_PROFILE_JSON` is internal worker-to-agent transport, not an operator env var. There is **no env override** for the file or its values (the path comes from `MONOREPO_CONFIG_DIR`, like `providers.yaml`), so no `.env*` or `.example` entry exists. An agent picks up a changed file on its next relaunch or update, not live.
+
+Validation: the worker loads the file at start and fails fast when it is missing, unparseable or invalid (duplicate ids, no profiles, bad `weight`, malformed `clientHints`, a bad `reviewedAt` date).
+
+Staleness: `reviewedAt` is a `YYYY-MM-DD` date. When it is more than `staleAfterDays` (default 90) days old, the worker logs a startup warning that names the refresh command. It is a warning only; the worker keeps running with the old versions.
+
+Refreshing versions (browser versions go out of date, and a User-Agent far behind the current release is a tell):
+
+```bash
+pnpm --filter @herobids/scripts run update-browser-profiles                          # refresh and write
+pnpm --filter @herobids/scripts run update-browser-profiles -- --check               # no write; exit 1 if out of date
+pnpm --filter @herobids/scripts run update-browser-profiles -- --dry-run             # print the resulting file
+pnpm --filter @herobids/scripts run update-browser-profiles -- --safari-version 26.1 # also update Safari profiles
+```
+
+The script reads the current stable versions of Chrome, Edge and Firefox from their public version feeds and aborts without touching the file if any lookup fails. Safari has no public feed, so pass the current version with `--safari-version`. Without the flag, existing Safari profiles are left as they are and the script prints a note. Run `--help` for the full option list.
+
+Who owns which field: the operator owns `id`, `weight`, `browser`, `os`, `acceptLanguage`, `sendsFetchMetadata`, `sendsFetchUser` and `staleAfterDays`. The script owns the derived fields `userAgent`, `platform` and `clientHints`, plus `reviewedAt`. Do not edit derived fields by hand. The script keeps comments and operator edits to the owned fields.
 
 ### `config/strategy-presets/*.yaml`
 

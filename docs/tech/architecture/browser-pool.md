@@ -7,6 +7,7 @@
 ## Summary
 
 - The browser pool is a single [Browserless](https://www.browserless.io/) Chromium instance run as a Nomad service job. It serves `browse_interactive` and the `agent-browser` CLI for agents.
+- The pool sets no User-Agent of its own. `browse_interactive` applies the agent's browser identity per session over CDP, but the `agent-browser` CLI cannot and shows the Browserless default ([known gap](../agents/tools/browser-automation.md#known-gap-no-browser-identity-profile)).
 - It runs on one agent node at `10.0.0.5:3100` (staging). The address is on the Hetzner private network.
 - There is **no autoscaling**. The job has `count = 1` and no `scaling` block. No autoscale script or Terraform variable exists for the pool.
 - Only one instance is supported end to end. The worker gives agents one URL, and it resolves that URL once at startup.

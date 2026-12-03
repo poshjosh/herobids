@@ -1,6 +1,6 @@
 # Implementation Plan: Browser Identity Profiles for Agent Web Tools
 
-Status: decisions confirmed by the owner (2026-12-03). The update script is implemented; the rest is not.
+Status: decisions confirmed by the owner (2026-12-03). Implementation is complete (W1 to W8) pending final review.
 
 ## 1. Problem and goal
 
@@ -24,7 +24,7 @@ Goal: every tool that talks to a third-party site presents one consistent, belie
 | D1 | Where the curated list lives | New standalone file `config/browser-profiles.yaml`, not `default.yaml` | `default.yaml` is already large. Same pattern as `config/providers.yaml`: a separate concern, loaded by its own loader, validated with Zod at startup, not part of `AppConfigSchema`. |
 | D2 | How a profile is chosen | Random from the curated set, picked once per **agent** by a stable hash of `agentId` (weighted) | One identity across all tools for that agent. It stays the same across restarts and software updates, so a site the agent logged into does not see a new browser each time. Different agents still get different browsers. |
 | D3 | How the profile reaches the tools | The worker loads the file once, picks the agent's profile at launch, and forwards only that profile as `BROWSER_PROFILE_JSON` | The tools run inside the agent container. AGENTS/configuration rules say containers get only what they need through the container payload, not the whole operator config. |
-| D4 | Fallback if the payload is missing | Warn and continue with no UA override (current behavior) | A missing profile is sub-optimal, not unsafe. This matters during a rollout where an agent image is newer than the worker payload. Never fall back to an OpenAIdom string. |
+| D4 | Fallback if the payload is missing | Warn and continue with no identity override. `browse_url` and `read_document` then send only their own `Accept`, `make_http_request` sends only the agent's headers, and the runtime default User-Agent applies (Node's fetch default; the Browserless default for the browser). | A missing profile is sub-optimal, not unsafe. This matters during a rollout where an agent image is newer than the worker payload. This is not the previous behavior (`OpenAIdom-Agent/1.0`): never fall back to an OpenAIdom string. |
 | D5 | `make_http_request` | Add the profile UA and `Accept-Language` only when the agent did not set them. Do not add `Accept`. | It is an API client. A browser `Accept: text/html` could change content negotiation and make JSON APIs return HTML. The agent's explicit headers always win. |
 | D6 | `browse_interactive` | Apply the profile through CDP `Emulation.setUserAgentOverride` (UA, `acceptLanguage`, `platform`, `userAgentMetadata`) before the first navigation | Changes the UA header, `navigator.userAgent`, `navigator.platform` and the `Sec-CH-UA*` hints together. A UA string alone is easy to catch because the hints and `navigator.platform` would disagree with it. |
 | D7 | New env var | None | The file path comes from `MONOREPO_CONFIG_DIR`, like `providers.yaml`. No env override is justified, so no `.example` file changes. |
@@ -220,7 +220,7 @@ The update script (section 3.1) is already implemented and committed. The items 
 | W5 | `make_http_request`: default UA and `Accept-Language` only when absent, re-applied on redirect hops, no `Accept` added. Tests. | 4.4, 7 | DONE |
 | W6 | `browse_interactive`: `Emulation.setUserAgentOverride` before the first navigation (warn-and-continue), `Browser.getVersion` major-version mismatch warning. Tests with a CDP stub. | 4.4, 5, 7 | DONE |
 | W7 | `agent-browser` spike: check whether `agent-browser@0.14.0` supports a UA over CDP. Implement through the entrypoint if it does; otherwise document the gap (D10). | 4.5 | DONE |
-| W8 | Documentation (`docs/best-practices/configuration.md`, `docs/tech/configuration.md`) and `CHANGELOG.md`. | 6 | PENDING |
+| W8 | Documentation (`docs/best-practices/configuration.md`, `docs/tech/configuration.md`) and `CHANGELOG.md`. | 6 | DONE |
 
 ## 12. Outstanding Issues
 
@@ -317,4 +317,22 @@ Low:
 3. Optional back-links to the new section from `docs/tech/architecture/browser-pool.md` (~L9, ~L49) and `docs/best-practices/docker.md` (~L69).
 4. Unrelated doc errors found: `docs/features/2026/08/31/002-agent-browser-cli/000-notes.md` says the `agent-browser` daemon is Rust, but 0.14.0's daemon is Node/Playwright (`dist/daemon.js`); the entrypoint snippet in `browser-automation.md` omits the root-home config write the real script does.
 5. Not evaluated: a per-connection Browserless launch argument, the `set headers` command, the Linux/Alpine binary. The Browserless image is `ghcr.io/browserless/chromium:latest` (unpinned), so its default UA can change.
+
+### W8: Documentation and CHANGELOG
+
+Medium:
+1. `docs/tech/agents/tools/browser-automation.md` (end of `## Browser identity`): "the worker logs a warning" for a missing or invalid `BROWSER_PROFILE_JSON` is wrong. The tool code inside the agent container logs it (once per process when absent, once per distinct bad value). The worker only logs the stale warning and throws on an invalid file.
+2. `docs/tech/configuration.md` (~L75): "`staleAfterDays` (default 90)" is not a schema default. `reviewedAt` and `staleAfterDays` are required; only the update script writes 90 when creating the file or when the key is missing. A hand-edited file without the key makes the worker fail at startup.
+3. `docs/best-practices/configuration.md` (~L398): the container-payload paragraph still says the fields "must always be derived from resolved `appConfig` in `index.ts`", but `BROWSER_PROFILE_JSON` comes from the separately loaded `config/browser-profiles.yaml`.
+4. `CHANGELOG.md`: the first bullet is about 780 characters and repeats operator detail from `docs/tech/configuration.md`. Cut it to the change, a pointer to the doc, and the startup requirement.
+5. `CHANGELOG.md`: "Without a profile the tools send only their own `Accept`" is true only for `browse_url` and `read_document`. `make_http_request` sends only the agent's headers and `browse_interactive` keeps the Browserless default.
+6. `CHANGELOG.md`: it says the worker "fails to start on an invalid file". A missing `config/browser-profiles.yaml` also stops the worker, for every runtime backend. Hetzner deploy scripts and CI were not checked for the file (W2 issue 9).
+
+Low:
+7. `docs/tech/agents/tools/file-tools.md` (~L132): the sentence says `make_http_request` sends "the agent's browser identity (User-Agent and related headers)". It sends only `User-Agent` and `Accept-Language`, only when the agent did not set them. Make it exact or drop it.
+8. `browser-automation.md` (~L217): "The override ends with the CDP socket. A new session starts without it until `open` applies it again" is confusing. Say each new session applies it again on `open`.
+9. CHANGELOG redirect note says "301, 302 or 303"; the code drops the agent's headers for any redirect other than 307/308.
+10. The `## Browser identity` table cells in `browser-automation.md` are 600 to 700 characters; consider bullets per tool.
+11. `docs/tech/configuration.md`: the `browser-profiles.yaml` section is long next to the `providers.yaml` one; "`clientHints` for Chromium browsers only" is a convention, not enforced by the schema (W1 issue 3); `--file <path>` is not listed.
+12. Cosmetic: the new line in the `docs/best-practices/configuration.md` file tree breaks the arrow column. The `agent-browser` row of the component table in `docs/tech/architecture/browser-pool.md` has no link to the known gap.
 

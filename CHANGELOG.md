@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+### Changed
+- Agent web tools present a curated browser identity instead of `OpenAIdom-Agent/1.0`. `config/browser-profiles.yaml` lists the profiles; the worker picks one per agent by a hash of the agent id and forwards it as `BROWSER_PROFILE_JSON`. `browse_url`, `read_document`, `make_http_request` (default User-Agent and Accept-Language only) and `browse_interactive` (CDP user-agent override) use it. Without a profile the tools send only their own `Accept` and the runtime default User-Agent. The worker fails to start on an invalid file and warns when it is older than `staleAfterDays` (90). Refresh versions with `pnpm --filter @herobids/scripts run update-browser-profiles` (`--safari-version` for Safari). Agents pick it up on relaunch or update. See `docs/tech/configuration.md`.
+- `make_http_request`: after a 301, 302 or 303 redirect an agent-supplied `User-Agent` is replaced by the profile one, because the agent's headers are dropped on those hops.
+- Known gap: the `agent-browser` CLI still shows the Browserless default User-Agent, since `agent-browser@0.14.0` ignores its user-agent option when attached over CDP. `browse_interactive` is not affected. See `docs/tech/agents/tools/browser-automation.md`.
 
 ## v0.12.1 - 2026-12-03
 ### Fixed

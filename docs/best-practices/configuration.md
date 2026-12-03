@@ -22,6 +22,7 @@ Configuration is split by lifecycle — never mixed into one resolution chain.
 config/
   default.yaml       ← checked into repo, self-documenting with inline comments
   providers.yaml     ← LLM provider registry (static model lists, pricing, catalog modes)
+  browser-profiles.yaml ← curated browser identities for agent web tools (own loader, like providers.yaml)
   production.yaml    ← optional per-env overrides (gitignored if contains secrets refs)
   test.yaml          ← test-specific overrides
 ```
@@ -29,6 +30,12 @@ config/
 `config/providers.yaml` is part of the operator config layer — it defines which LLM providers
 are available and their static pricing. Dynamic providers (e.g. OpenRouter) have their pricing
 refreshed hourly into the `llm_pricing_snapshots` DB table by the worker.
+
+`config/browser-profiles.yaml` follows the same pattern: a separate file with its own loader and
+Zod schema, not part of `AppConfigSchema`. It holds the curated browser identities that agent web
+tools present to third-party sites. The worker refreshes nothing at runtime; an operator updates
+the version-dependent fields with the `update-browser-profiles` script (see
+[Configuration Reference](../tech/configuration.md#configbrowser-profilesyaml)).
 
 ### Resolution order (most specific wins)
 
@@ -388,6 +395,6 @@ SCRAPFLY_API_KEY=
 
 **Env overrides are not justified for:** structured policy objects (trading hours, market-data budgets, context diff policy, sandbox limits, retry backoff arrays). These belong in YAML.
 
-**Container payload fields** (`TRADING_HOURS_JSON`, `MARKET_DATA_CONFIG_JSON`, `EXTERNAL_BACKEND_CONFIG_JSON`, `AGENT_CONFIG`, `TOOL_POLICY`, `AGENT_RUNTIME_CONFIG_JSON`) are internal worker-to-agent transport contract. `EXTERNAL_BACKEND_CONFIG_JSON` carries the resolved `{ definition, hmacSecret }` for the trading backend (the HMAC secret reaches the agent only here, never as an operator env var on the container). They are not operator env vars, must not appear in `docker-compose.yaml`, and must always be derived from resolved `appConfig` in `index.ts`.
+**Container payload fields** (`TRADING_HOURS_JSON`, `MARKET_DATA_CONFIG_JSON`, `EXTERNAL_BACKEND_CONFIG_JSON`, `BROWSER_PROFILE_JSON`, `AGENT_CONFIG`, `TOOL_POLICY`, `AGENT_RUNTIME_CONFIG_JSON`) are internal worker-to-agent transport contract. `BROWSER_PROFILE_JSON` carries the single browser profile selected for the agent by a weighted hash of its `agentId` (the full `config/browser-profiles.yaml` never leaves the worker). `EXTERNAL_BACKEND_CONFIG_JSON` carries the resolved `{ definition, hmacSecret }` for the trading backend (the HMAC secret reaches the agent only here, never as an operator env var on the container). They are not operator env vars, must not appear in `docker-compose.yaml`, and must always be derived from resolved `appConfig` in `index.ts`.
 
 **`docker-compose.yaml`** is infra wiring only: service URLs, Docker runtime wiring, and secret passthrough into worker. It is not a second home for structured operator policy.

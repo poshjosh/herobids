@@ -66,7 +66,7 @@ The container still starts as root because `sandbox-exec.sh` requires `CAP_NET_A
 
 The entrypoint script (`scripts/agent-entrypoint.sh`) runs before the main process and writes runtime config files based on environment variables:
 
-- If `AGENT_BROWSER_CDP_URL` is set, writes a config file at `/home/agent/.agent-browser/config.json` with the CDP WebSocket URL. This tells the `agent-browser` CLI how to connect to the Browserless pool without needing provider flags.
+- If `AGENT_BROWSER_CDP_URL` is set, writes a config file at `/home/agent/.agent-browser/config.json` with the CDP WebSocket URL. This tells the `agent-browser` CLI how to connect to the Browserless pool without needing provider flags. It writes only the CDP URL, not a browser identity: see the [known gap](../tech/agents/tools/browser-automation.md#known-gap-no-browser-identity-profile).
 
 The entrypoint then `exec`s the CMD (`node dist/agent.js`).
 
