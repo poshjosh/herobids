@@ -13,6 +13,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Known gaps: `browse_url` and `read_document` reach servers with `Sec-Fetch-Mode: cors` (Node's fetch overwrites it), and Firefox and Safari profiles still expose `navigator.userAgentData` in `browse_interactive`. See `docs/tech/agents/tools/browser-automation.md`.
 - Known gap: the `agent-browser` CLI still shows the Browserless default User-Agent, since `agent-browser@0.14.0` ignores its user-agent option when attached over CDP. `browse_interactive` is not affected. See `docs/tech/agents/tools/browser-automation.md`.
 
+### Fixed
+- `make_http_request` no longer forwards the agent's headers (`Authorization`, `Cookie`, API-key headers) on a 307/308 redirect to another origin; only `Content-Type` follows, with the method and body. Same-origin redirects are unchanged. See `docs/bug-reports/2026/12/03/002-make-http-request-forwards-agent-headers-on-cross-origin-307-308.md`.
 ## v0.12.1 - 2026-12-03
 ### Fixed
 - Agent updates on Nomad no longer fail with `agent.update_source_unreadable` because the workspace read came back short. Nomad 1.9.7 exec could send the exit frame before the last stdout frames, so a read of a few MB was cut most of the time. The source tar now stays alive until the worker has read the whole archive and closed stdin. When an update ends before promotion, the worker log now has the runtime error message (and the handover stage and code), and a tar that exits non-zero is reported with its exit code. Verified on a local Nomad and by read-only reads on staging; not yet deployed. See `docs/bug-reports/2026/12/03/001-nomad-exec-drops-stdout-tail-agent-update-source-unreadable.md`.

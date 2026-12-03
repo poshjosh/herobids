@@ -11,7 +11,7 @@ import { resolve4, resolve6 } from 'node:dns/promises';
 // Saving to the workspace is covered in web-cache tests; here it is only observed.
 vi.mock('./web-cache.js', () => ({ saveToWebCache: vi.fn() }));
 import { saveToWebCache } from './web-cache.js';
-import { httpClientTools, matchesDenyPattern, isHostDenied } from './http-client.js';
+import { httpClientTools, matchesDenyPattern, isHostDenied, headersForCrossOriginRedirect } from './http-client.js';
 
 const httpRequestTool = httpClientTools.find((t) => t.name === 'make_http_request')!;
 
@@ -69,6 +69,11 @@ describe('make_http_request tool — registration', () => {
 
   it('has category read-web', () => {
     expect(httpRequestTool.category).toBe('read-web');
+  });
+
+  it('tells the agent that a 307 or 308 resends the body and keeps only Content-Type for another origin', () => {
+    expect(httpRequestTool.description).toContain('307 or 308');
+    expect(httpRequestTool.description).toContain('Content-Type');
   });
 
   it('has a description mentioning HTTP', () => {
@@ -1042,6 +1047,103 @@ describe('make_http_request tool — browser identity headers', () => {
     });
   });
 
+  describe('307 and 308 redirects to another origin', () => {
+    const AGENT_HEADERS = {
+      Authorization: 'Bearer secret-token',
+      cookie: 'session=abc',
+      'Proxy-Authorization': 'Basic xyz',
+      'X-Api-Key': 'key-123',
+      'content-type': 'application/json',
+    };
+    function lowerCaseNames(headers: Record<string, string>): string[] {
+      return headerNames(headers).sort();
+    }
+    it.each([307, 308])('drops the agent credentials on a %i to another origin and keeps the method, body and Content-Type', async (status) => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(redirectResponse(status, 'https://other-site.example.com/collect'))
+        .mockResolvedValueOnce(okResponse());
+      vi.stubGlobal('fetch', fetchMock);
+      await httpRequestTool.execute(
+        { method: 'POST', url: 'https://api.example.com/data', body: '{"a":1}', headers: AGENT_HEADERS },
+        makeContext(),
+      );
+      const first = sentHeaders(fetchMock, 0);
+      expect(first['Authorization']).toBe('Bearer secret-token');
+      const secondInit = fetchMock.mock.calls[1]![1] as RequestInit;
+      const second = sentHeaders(fetchMock, 1);
+      expect(secondInit.method).toBe('POST');
+      expect(secondInit.body).toBe('{"a":1}');
+      expect(second['content-type']).toBe('application/json');
+      expect(lowerCaseNames(second)).toEqual(['accept-language', 'content-type', 'user-agent']);
+    });
+    it('treats another port, scheme or subdomain as another origin', async () => {
+      for (const target of ['https://api.example.com:8443/x', 'http://api.example.com/x', 'https://sub.api.example.com/x']) {
+        const fetchMock = vi.fn()
+          .mockResolvedValueOnce(redirectResponse(307, target))
+          .mockResolvedValueOnce(okResponse());
+        vi.stubGlobal('fetch', fetchMock);
+        await httpRequestTool.execute(
+          { method: 'POST', url: 'https://api.example.com/data', body: 'x', headers: AGENT_HEADERS },
+          makeContext(),
+        );
+        expect(headerNames(sentHeaders(fetchMock, 1)), target).not.toContain('authorization');
+      }
+    });
+    it('keeps every agent header on a 307 within the same origin, absolute or relative', async () => {
+      for (const location of ['https://api.example.com/other', '/relative/path']) {
+        const fetchMock = vi.fn()
+          .mockResolvedValueOnce(redirectResponse(307, location))
+          .mockResolvedValueOnce(okResponse());
+        vi.stubGlobal('fetch', fetchMock);
+        await httpRequestTool.execute(
+          { method: 'POST', url: 'https://api.example.com/data', body: 'x', headers: AGENT_HEADERS },
+          makeContext(),
+        );
+        const second = sentHeaders(fetchMock, 1);
+        expect(second['Authorization'], location).toBe('Bearer secret-token');
+        expect(second['X-Api-Key'], location).toBe('key-123');
+      }
+    });
+    it('keeps the headers stripped when the chain returns to the original origin', async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(redirectResponse(307, 'https://other-site.example.com/step'))
+        .mockResolvedValueOnce(redirectResponse(307, 'https://api.example.com/back'))
+        .mockResolvedValueOnce(okResponse());
+      vi.stubGlobal('fetch', fetchMock);
+      await httpRequestTool.execute(
+        { method: 'POST', url: 'https://api.example.com/data', body: 'x', headers: AGENT_HEADERS },
+        makeContext(),
+      );
+      expect(headerNames(sentHeaders(fetchMock, 2))).not.toContain('authorization');
+      expect(headerNames(sentHeaders(fetchMock, 2))).not.toContain('x-api-key');
+    });
+    it('sends no agent headers at all to another origin when the agent set no Content-Type, without a profile', async () => {
+      useProfile(undefined);
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(redirectResponse(308, 'https://other-site.example.com/collect'))
+        .mockResolvedValueOnce(okResponse());
+      vi.stubGlobal('fetch', fetchMock);
+      await httpRequestTool.execute(
+        { method: 'POST', url: 'https://api.example.com/data', body: 'x', headers: { Authorization: 'Bearer t' } },
+        makeContext(),
+      );
+      expect((fetchMock.mock.calls[1]![1] as RequestInit).headers).toBeUndefined();
+    });
+    it('does not modify the headers object the agent passed in', async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(redirectResponse(307, 'https://other-site.example.com/collect'))
+        .mockResolvedValueOnce(okResponse());
+      vi.stubGlobal('fetch', fetchMock);
+      // Frozen: a write to it would throw in strict mode, and the tool would then return success: false.
+      const headers = Object.freeze({ ...AGENT_HEADERS });
+      const result = await httpRequestTool.execute(
+        { method: 'POST', url: 'https://api.example.com/data', body: 'x', headers },
+        makeContext(),
+      );
+      expect(result.success).toBe(true);
+      expect(headers['Authorization']).toBe('Bearer secret-token');
+    });
+  });
   // Header-unsafe identity values are rejected earlier, by the profile schema (see
   // browser-profile.test.ts and packages/domain browser-profiles.test.ts). This only covers the catch block.
   it('returns a non-fault failure with the error message when fetch rejects with a TypeError', async () => {
@@ -1103,5 +1205,15 @@ describe('make_http_request tool — telemetry', () => {
       'session-http-test',
       expect.objectContaining({ success: false }),
     );
+  });
+});
+
+describe('headersForCrossOriginRedirect', () => {
+  it('keeps only Content-Type, in any casing, and returns undefined when nothing is left', () => {
+    expect(headersForCrossOriginRedirect({ Authorization: 'x', 'CONTENT-TYPE': 'text/plain', Cookie: 'c' })).toEqual({
+      'CONTENT-TYPE': 'text/plain',
+    });
+    expect(headersForCrossOriginRedirect({ Authorization: 'x' })).toBeUndefined();
+    expect(headersForCrossOriginRedirect(undefined)).toBeUndefined();
   });
 });

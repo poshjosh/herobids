@@ -292,7 +292,7 @@ Low:
 ### W5: `make_http_request`
 
 Medium:
-1. Pre-existing, not introduced by W5: 307/308 redirects keep the agent's headers (including `Authorization`) even when the redirect target is a different origin (`http-client.ts` ~L351-353). Possible follow-up (separate change or bug report): strip `Authorization` and `Cookie` on a cross-origin 307/308. No test documents it today.
+1. Pre-existing, not introduced by W5: 307/308 redirects keep the agent's headers (including `Authorization`) even when the redirect target is a different origin (`http-client.ts` ~L351-353). Filed as `docs/bug-reports/2026/12/03/002-make-http-request-forwards-agent-headers-on-cross-origin-307-308.md`.
 
 Low:
 2. On 301/302/303 hops the agent's own `User-Agent` and `Accept-Language` are replaced by the profile values (the agent's headers are dropped). Plan-conformant and tested, but it is a small tension with D5 ("the agent's explicit headers always win"). Note it in the CHANGELOG (W8), or carry only those two non-credential headers across hops.
