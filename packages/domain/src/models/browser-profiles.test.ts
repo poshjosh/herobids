@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   BrowserProfilesYamlSchema,
   ForwardedBrowserProfileSchema,
+  MAX_BROWSER_PROFILE_WEIGHT,
   UPDATE_BROWSER_PROFILES_COMMAND,
+  buildBrowserProfilesFutureDateWarning,
   buildBrowserProfilesStaleWarning,
+  isBrowserProfilesReviewedInFuture,
   isBrowserProfilesStale,
   selectBrowserProfile,
   toForwardedBrowserProfile,
@@ -85,11 +88,19 @@ describe('BrowserProfilesYamlSchema', () => {
     expect(result.error?.issues[0]?.message).toContain('Duplicate browser profile id');
   });
 
+  it('accepts a weight at the upper bound', () => {
+    expect(
+      BrowserProfilesYamlSchema.safeParse(
+        rawConfig({ profiles: [rawProfile({ weight: MAX_BROWSER_PROFILE_WEIGHT })] }),
+      ).success,
+    ).toBe(true);
+  });
+
   it('rejects an empty profile list', () => {
     expect(BrowserProfilesYamlSchema.safeParse(rawConfig({ profiles: [] })).success).toBe(false);
   });
 
-  it.each([0, -1, 1.5, '2'])('rejects weight %j', (weight) => {
+  it.each([0, -1, 1.5, '2', MAX_BROWSER_PROFILE_WEIGHT + 1])('rejects weight %j', (weight) => {
     const result = BrowserProfilesYamlSchema.safeParse(
       rawConfig({ profiles: [rawProfile({ weight })] }),
     );
@@ -131,6 +142,200 @@ describe('BrowserProfilesYamlSchema', () => {
       rawConfig({ profiles: [rawProfile({ clientHints: incomplete })] }),
     );
     expect(result.success).toBe(false);
+  });
+});
+
+describe('BrowserProfilesYamlSchema client hints per browser', () => {
+  function parseProfile(overrides: Record<string, unknown>) {
+    return BrowserProfilesYamlSchema.safeParse(rawConfig({ profiles: [rawProfile(overrides)] }));
+  }
+
+  it.each(['chrome', 'edge'])('rejects %s without clientHints', (browser) => {
+    const result = parseProfile({ browser, clientHints: undefined });
+
+    expect(result.success).toBe(false);
+    const issue = result.error?.issues[0];
+    expect(issue?.path).toEqual(['profiles', 0, 'clientHints']);
+    expect(issue?.message).toContain(`"${browser}"`);
+    expect(issue?.message).toContain('required');
+  });
+
+  it.each(['firefox', 'safari'])('rejects %s with clientHints', (browser) => {
+    const result = parseProfile({ browser });
+
+    expect(result.success).toBe(false);
+    const issue = result.error?.issues[0];
+    expect(issue?.path).toEqual(['profiles', 0, 'clientHints']);
+    expect(issue?.message).toContain(`"${browser}"`);
+    expect(issue?.message).toContain('must be omitted');
+  });
+
+  it.each(['chrome', 'edge'])('accepts %s with clientHints', (browser) => {
+    expect(parseProfile({ browser }).success).toBe(true);
+  });
+
+  it.each(['firefox', 'safari'])('accepts %s without clientHints', (browser) => {
+    expect(parseProfile({ browser, clientHints: undefined }).success).toBe(true);
+  });
+});
+
+describe('header-safe validation', () => {
+  const UNSAFE_VALUES: Array<[string, string]> = [
+    ['a carriage return', 'Mozilla/5.0\rX-Injected: 1'],
+    ['a line feed', 'Mozilla/5.0\nX-Injected: 1'],
+    ['a tab', 'Mozilla/5.0\t(X11)'],
+    ['a NUL byte', 'Mozilla/5.0\u0000'],
+    ['a DEL character', 'Mozilla/5.0\u007F'],
+    ['a Latin-1 character', 'Mozilla/5.0 caf\u00E9'],
+    ['a non-Latin-1 character', 'Mozilla/5.0 \u65E5\u672C'],
+    ['a leading space', ' Mozilla/5.0'],
+    ['a trailing space', 'Mozilla/5.0 '],
+  ];
+
+  // Every string field that reaches an HTTP header or a CDP parameter, as a mutation of a valid profile.
+  type Mutate = (value: string) => Record<string, unknown>;
+  const withHints = (patch: Record<string, unknown>) => ({ clientHints: { ...chromeHints, ...patch } });
+  const FIELDS: Array<[string, Mutate]> = [
+    ['userAgent', (value) => ({ userAgent: value })],
+    ['acceptLanguage', (value) => ({ acceptLanguage: value })],
+    ['platform', (value) => ({ platform: value })],
+    ['clientHints.brands[].brand', (value) =>
+      withHints({ brands: [{ brand: value, version: '159' }] })],
+    ['clientHints.brands[].version', (value) =>
+      withHints({ brands: [{ brand: 'Chromium', version: value }] })],
+    ['clientHints.fullVersionList[].brand', (value) =>
+      withHints({ fullVersionList: [{ brand: value, version: '159.0.0.0' }] })],
+    ['clientHints.fullVersionList[].version', (value) =>
+      withHints({ fullVersionList: [{ brand: 'Chromium', version: value }] })],
+    ['clientHints.platform', (value) => withHints({ platform: value })],
+    ['clientHints.platformVersion', (value) => withHints({ platformVersion: value })],
+    ['clientHints.architecture', (value) => withHints({ architecture: value })],
+    ['clientHints.bitness', (value) => withHints({ bitness: value })],
+    ['clientHints.model', (value) => withHints({ model: value })],
+  ];
+
+  describe.each(FIELDS)('%s', (_field, mutate) => {
+    it.each(UNSAFE_VALUES)('is rejected by the full schema when it has %s', (_name, value) => {
+      const result = BrowserProfilesYamlSchema.safeParse(
+        rawConfig({ profiles: [rawProfile(mutate(value))] }),
+      );
+      expect(result.success).toBe(false);
+    });
+
+    it.each(UNSAFE_VALUES)('is rejected by the forwarded schema when it has %s', (_name, value) => {
+      const { weight: _w, browser: _b, os: _o, ...forwarded } = rawProfile(mutate(value));
+      expect(ForwardedBrowserProfileSchema.safeParse(forwarded).success).toBe(false);
+    });
+  });
+
+  it('reports the path of the offending field and not its value', () => {
+    const result = BrowserProfilesYamlSchema.safeParse(
+      rawConfig({ profiles: [rawProfile({ userAgent: 'Mozilla/5.0\r\nX-Injected: 1' })] }),
+    );
+
+    const issue = result.error?.issues[0];
+    expect(issue?.path).toEqual(['profiles', 0, 'userAgent']);
+    expect(issue?.message).toContain('printable ASCII');
+    expect(issue?.message).not.toContain('X-Injected');
+  });
+
+  it('accepts printable ASCII with inner spaces and structured-header punctuation', () => {
+    const result = BrowserProfilesYamlSchema.safeParse(
+      rawConfig({
+        profiles: [
+          rawProfile({
+            userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko)',
+            acceptLanguage: 'en-US,en;q=0.9',
+            clientHints: {
+              ...chromeHints,
+              brands: [{ brand: 'Not/A)Brand', version: '8' }],
+            },
+          }),
+        ],
+      }),
+    );
+    expect(result.success).toBe(true);
+  });
+
+  it('allows empty platformVersion and model but not an empty architecture', () => {
+    const emptyAllowed = BrowserProfilesYamlSchema.safeParse(
+      rawConfig({ profiles: [rawProfile({ clientHints: { ...chromeHints, platformVersion: '', model: '' } })] }),
+    );
+    const emptyArchitecture = BrowserProfilesYamlSchema.safeParse(
+      rawConfig({ profiles: [rawProfile({ clientHints: { ...chromeHints, architecture: '' } })] }),
+    );
+
+    expect(emptyAllowed.success).toBe(true);
+    expect(emptyArchitecture.success).toBe(false);
+  });
+
+  it('rejects whitespace-only values for non-empty fields', () => {
+    expect(
+      BrowserProfilesYamlSchema.safeParse(rawConfig({ profiles: [rawProfile({ userAgent: ' ' })] }))
+        .success,
+    ).toBe(false);
+  });
+});
+
+describe('unknown keys', () => {
+  it('rejects a misspelled operator flag on a profile', () => {
+    const result = BrowserProfilesYamlSchema.safeParse(
+      rawConfig({ profiles: [rawProfile({ sendsFetchMetdata: false })] }),
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.code).toBe('unrecognized_keys');
+    expect(JSON.stringify(result.error?.issues[0])).toContain('sendsFetchMetdata');
+  });
+
+  it('rejects an unknown top-level key', () => {
+    expect(BrowserProfilesYamlSchema.safeParse(rawConfig({ staleAfterDay: 30 })).success).toBe(false);
+  });
+
+  it('rejects an unknown key in clientHints and in a brand entry', () => {
+    const hintsTypo = BrowserProfilesYamlSchema.safeParse(
+      rawConfig({ profiles: [rawProfile({ clientHints: { ...chromeHints, wow: false } })] }),
+    );
+    const brandTypo = BrowserProfilesYamlSchema.safeParse(
+      rawConfig({
+        profiles: [
+          rawProfile({
+            clientHints: { ...chromeHints, brands: [{ brand: 'Chromium', version: '159', extra: 1 }] },
+          }),
+        ],
+      }),
+    );
+
+    expect(hintsTypo.success).toBe(false);
+    expect(brandTypo.success).toBe(false);
+  });
+
+  it('keeps accepting every key the update script writes, including the optional ones', () => {
+    const scriptProfile = rawProfile({ sendsFetchUser: false, sendsFetchMetadata: true });
+    expect(
+      BrowserProfilesYamlSchema.safeParse(rawConfig({ profiles: [scriptProfile] })).success,
+    ).toBe(true);
+  });
+
+  it('ignores unknown top-level keys of a forwarded payload so a newer worker cannot disable the identity', () => {
+    const { weight: _w, browser: _b, os: _o, ...forwarded } = rawProfile({ futureField: true });
+    const parsed = ForwardedBrowserProfileSchema.safeParse(forwarded);
+
+    expect(parsed.success).toBe(true);
+    expect(parsed.data).not.toHaveProperty('futureField');
+  });
+  it('ignores unknown keys inside clientHints and brand entries of a forwarded payload', () => {
+    const { weight: _w, browser: _b, os: _o, ...forwarded } = rawProfile({
+      clientHints: {
+        ...chromeHints,
+        formFactors: ['Desktop'],
+        brands: [{ brand: 'Chromium', version: '159', extra: 1 }],
+      },
+    });
+    const parsed = ForwardedBrowserProfileSchema.safeParse(forwarded);
+    expect(parsed.success).toBe(true);
+    expect(parsed.data?.clientHints).not.toHaveProperty('formFactors');
+    expect(parsed.data?.clientHints?.brands[0]).toEqual({ brand: 'Chromium', version: '159' });
   });
 });
 
@@ -212,20 +417,52 @@ describe('selectBrowserProfile', () => {
 
 describe('isBrowserProfilesStale', () => {
   const config = { reviewedAt: '2026-12-03', staleAfterDays: 90 };
+  // reviewedAt + 90 whole days
+  const LAST_FRESH_DAY = '2027-03-03';
+  const FIRST_STALE_DAY = '2027-03-04';
 
-  it('is false on the review day and on the last day inside the limit', () => {
+  it('is false on the review day', () => {
     expect(isBrowserProfilesStale(config, new Date('2026-12-03T00:00:00Z'))).toBe(false);
-    // 2026-12-03 + 90 days = 2027-03-03
-    expect(isBrowserProfilesStale(config, new Date('2027-03-03T00:00:00Z'))).toBe(false);
+    expect(isBrowserProfilesStale(config, new Date('2026-12-03T23:59:59Z'))).toBe(false);
   });
 
-  it('is true once reviewedAt is older than staleAfterDays', () => {
-    expect(isBrowserProfilesStale(config, new Date('2027-03-03T00:00:01Z'))).toBe(true);
+  it.each(['00:00:00.000', '12:00:00.000', '23:59:59.999'])(
+    'is false on day staleAfterDays at %sZ, whatever the time of day',
+    (time) => {
+      expect(isBrowserProfilesStale(config, new Date(`${LAST_FRESH_DAY}T${time}Z`))).toBe(false);
+    },
+  );
+
+  it.each(['00:00:00.000', '12:00:00.000', '23:59:59.999'])(
+    'is true on day staleAfterDays + 1 at %sZ, whatever the time of day',
+    (time) => {
+      expect(isBrowserProfilesStale(config, new Date(`${FIRST_STALE_DAY}T${time}Z`))).toBe(true);
+    },
+  );
+
+  it('is true long after the limit', () => {
     expect(isBrowserProfilesStale(config, new Date('2027-06-01T00:00:00Z'))).toBe(true);
   });
 
   it('is false when reviewedAt is in the future relative to now', () => {
     expect(isBrowserProfilesStale(config, new Date('2026-01-01T00:00:00Z'))).toBe(false);
+  });
+});
+
+describe('isBrowserProfilesReviewedInFuture', () => {
+  const config = { reviewedAt: '2026-12-03' };
+
+  it('is true when reviewedAt is a later UTC day than now', () => {
+    expect(isBrowserProfilesReviewedInFuture(config, new Date('2026-12-02T23:59:59Z'))).toBe(true);
+  });
+
+  it('is false on the review day at any time of day', () => {
+    expect(isBrowserProfilesReviewedInFuture(config, new Date('2026-12-03T00:00:00Z'))).toBe(false);
+    expect(isBrowserProfilesReviewedInFuture(config, new Date('2026-12-03T23:59:59Z'))).toBe(false);
+  });
+
+  it('is false after the review day', () => {
+    expect(isBrowserProfilesReviewedInFuture(config, new Date('2027-01-01T00:00:00Z'))).toBe(false);
   });
 });
 
@@ -242,5 +479,15 @@ describe('buildBrowserProfilesStaleWarning', () => {
     expect(UPDATE_BROWSER_PROFILES_COMMAND).toBe(
       'pnpm --filter @herobids/scripts run update-browser-profiles',
     );
+  });
+});
+
+describe('buildBrowserProfilesFutureDateWarning', () => {
+  it('says the date looks wrong and names the review date and the update command', () => {
+    const warning = buildBrowserProfilesFutureDateWarning({ reviewedAt: '2099-01-01' });
+
+    expect(warning).toContain('2099-01-01');
+    expect(warning).toContain('looks wrong');
+    expect(warning).toContain(UPDATE_BROWSER_PROFILES_COMMAND);
   });
 });

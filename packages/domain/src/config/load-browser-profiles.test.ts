@@ -42,6 +42,41 @@ describe('loadBrowserProfilesConfig', () => {
     expect(() => loadBrowserProfilesConfig(path)).toThrow();
   });
 
+  const FIREFOX_PROFILE = [
+    'profiles:',
+    '  - id: firefox-windows',
+    '    weight: 1',
+    '    browser: firefox',
+    '    os: windows',
+    '    acceptLanguage: en-US,en;q=0.5',
+    '    userAgent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0',
+    '    platform: Win32',
+  ];
+  const HEADER = ['reviewedAt: 2026-12-03', 'staleAfterDays: 90'];
+
+  it('loads a minimal inline file', () => {
+    const path = writeTempFile([...HEADER, ...FIREFOX_PROFILE].join('\n'));
+    expect(loadBrowserProfilesConfig(path).profiles[0]?.id).toBe('firefox-windows');
+  });
+
+  it('fails fast on a misspelled operator flag instead of ignoring it', () => {
+    const path = writeTempFile([...HEADER, ...FIREFOX_PROFILE, '    sendsFetchMetdata: false'].join('\n'));
+    expect(() => loadBrowserProfilesConfig(path)).toThrow(/sendsFetchMetdata/);
+  });
+
+  it('fails fast on a header-unsafe userAgent', () => {
+    const lines = FIREFOX_PROFILE.map((line) =>
+      line.startsWith('    userAgent:') ? '    userAgent: "Mozilla/5.0\\r\\nX-Injected: 1"' : line,
+    );
+    const path = writeTempFile([...HEADER, ...lines].join('\n'));
+    expect(() => loadBrowserProfilesConfig(path)).toThrow(/printable ASCII/);
+  });
+
+  it('throws on invalid YAML syntax', () => {
+    const path = writeTempFile('reviewedAt: [unclosed\nprofiles: -');
+    expect(() => loadBrowserProfilesConfig(path)).toThrow();
+  });
+
   it('throws when the file does not exist', () => {
     expect(() => loadBrowserProfilesConfig('/nonexistent/browser-profiles.yaml')).toThrow(/ENOENT/);
   });

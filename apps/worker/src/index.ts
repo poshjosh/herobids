@@ -9,7 +9,7 @@ import { announceSessionStarted } from './session-started-message.js';
 
 import { loadProvidersConfig } from '@herobids/domain/config/load-providers';
 import { loadBrowserProfilesConfig } from '@herobids/domain/config/load-browser-profiles';
-import { getBrowserProfilesStaleWarning } from './browser-profiles-startup.js';
+import { getBrowserProfilesFutureDateWarning, getBrowserProfilesStaleWarning } from './browser-profiles-startup.js';
 import crypto from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { readFileSync } from 'node:fs';
@@ -107,8 +107,11 @@ const providersYaml = loadProvidersConfig(resolve(MONOREPO_CONFIG_DIR, 'provider
 // Curated browser identities — each agent gets one, forwarded as BROWSER_PROFILE_JSON.
 // A parse or validation error throws here (fail fast); a stale file only warns.
 const browserProfiles = loadBrowserProfilesConfig(resolve(MONOREPO_CONFIG_DIR, 'browser-profiles.yaml'));
-const browserProfilesStaleWarning = getBrowserProfilesStaleWarning(browserProfiles, new Date());
+const browserProfilesNow = new Date();
+const browserProfilesStaleWarning = getBrowserProfilesStaleWarning(browserProfiles, browserProfilesNow);
 if (browserProfilesStaleWarning) logger.warn(browserProfilesStaleWarning);
+const browserProfilesFutureDateWarning = getBrowserProfilesFutureDateWarning(browserProfiles, browserProfilesNow);
+if (browserProfilesFutureDateWarning) logger.warn(browserProfilesFutureDateWarning);
 
 // Parse Redis connection from operator config URL — preserving auth, TLS, and DB index
 const parsedRedisUrl = new URL(appConfig.redis.url);

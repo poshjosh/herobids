@@ -1042,7 +1042,9 @@ describe('make_http_request tool — browser identity headers', () => {
     });
   });
 
-  it('returns a non-fault failure when fetch rejects with a TypeError (for example an invalid header value)', async () => {
+  // Header-unsafe identity values are rejected earlier, by the profile schema (see
+  // browser-profile.test.ts and packages/domain browser-profiles.test.ts). This only covers the catch block.
+  it('returns a non-fault failure with the error message when fetch rejects with a TypeError', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Headers.append: "bad\\nvalue" is an invalid header value.')));
 
     const result = await httpRequestTool.execute({ method: 'GET', url: 'https://api.example.com/data' }, makeContext());

@@ -117,6 +117,51 @@ describe('browser-profile', () => {
       expect(mockLogger.warn.mock.calls[0]?.[0]).toEqual({ reason: expect.stringContaining('userAgent') });
     });
 
+    it.each([
+      ['a CR/LF in userAgent', 'userAgent', 'Mozilla/5.0\r\nX-Injected: 1'],
+      ['a non-Latin1 character in userAgent', 'userAgent', 'Mozilla/5.0 \u65E5\u672C'],
+      ['a tab in acceptLanguage', 'acceptLanguage', 'en-US,\ten;q=0.9'],
+      ['a trailing space in platform', 'platform', 'FixturePlatform '],
+    ])(
+      'returns undefined and warns with the field path but not the value for %s',
+      async (_name, field, value) => {
+        const { getBrowserProfile } = await loadModule();
+        process.env['BROWSER_PROFILE_JSON'] = JSON.stringify({ ...CHROMIUM_PROFILE, [field]: value });
+
+        expect(getBrowserProfile()).toBeUndefined();
+
+        expect(mockLogger.warn).toHaveBeenCalledTimes(1);
+        const [fields, message] = mockLogger.warn.mock.calls[0] ?? [];
+        const reason = (fields as { reason: string }).reason;
+        expect(reason).toContain(`${field}:`);
+        expect(`${reason} ${String(message)}`).not.toContain(value.trim());
+        expect(`${reason} ${String(message)}`).not.toContain('X-Injected');
+      },
+    );
+
+    it('returns undefined and names the nested field path for a header-unsafe client hint', async () => {
+      const { getBrowserProfile } = await loadModule();
+      const hints = CHROMIUM_PROFILE.clientHints!;
+      process.env['BROWSER_PROFILE_JSON'] = JSON.stringify({
+        ...CHROMIUM_PROFILE,
+        clientHints: { ...hints, brands: [{ brand: 'Fixture\nBrowser', version: '77' }] },
+      });
+
+      expect(getBrowserProfile()).toBeUndefined();
+
+      const reason = (mockLogger.warn.mock.calls[0]?.[0] as { reason: string }).reason;
+      expect(reason).toContain('clientHints.brands.0.brand:');
+    });
+
+    it('recovers when a valid payload follows an unsafe one in the same module instance', async () => {
+      const { getBrowserProfile } = await loadModule();
+      process.env['BROWSER_PROFILE_JSON'] = JSON.stringify({ ...CHROMIUM_PROFILE, userAgent: 'bad\r\nvalue' });
+      expect(getBrowserProfile()).toBeUndefined();
+
+      process.env['BROWSER_PROFILE_JSON'] = JSON.stringify(CHROMIUM_PROFILE);
+      expect(getBrowserProfile()).toEqual(CHROMIUM_PROFILE);
+    });
+
     it('reflects env changes between calls', async () => {
       const { getBrowserProfile } = await loadModule();
       const chrome = CHROMIUM_PROFILE;
