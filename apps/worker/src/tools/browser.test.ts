@@ -1624,7 +1624,7 @@ describe('browse_interactive — browser identity', () => {
     expect(methods().indexOf('Emulation.setUserAgentOverride')).toBeLessThan(methods().indexOf('Page.navigate'));
     expect(overrideCalls()[0]!.params).toEqual({
       userAgent: CHROMIUM_PROFILE.userAgent,
-      acceptLanguage: CHROMIUM_PROFILE.acceptLanguage,
+      acceptLanguage: 'de-DE,de',
       platform: CHROMIUM_PROFILE.platform,
       userAgentMetadata: {
         brands: CHROMIUM_PROFILE.clientHints.brands,
@@ -1648,7 +1648,7 @@ describe('browse_interactive — browser identity', () => {
     expect(overrideCalls()).toHaveLength(1);
     expect(overrideCalls()[0]!.params).toEqual({
       userAgent: FIREFOX_PROFILE.userAgent,
-      acceptLanguage: FIREFOX_PROFILE.acceptLanguage,
+      acceptLanguage: 'fr-FR,fr',
       platform: FIREFOX_PROFILE.platform,
     });
   });

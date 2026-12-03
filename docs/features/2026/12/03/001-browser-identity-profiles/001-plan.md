@@ -360,8 +360,8 @@ Order matters: R2 before R3, so the golden tests use the final schema. Each item
 | R5 | `browse_interactive`: call `Browser.getVersion` with a short timeout (about 2000 ms) so the diagnostic cannot delay `open`; fake-timer test where a method never replies (`open` still succeeds, session kept); assert `Browser.getVersion` is sent when majors match and cover a reply with no `product`; full-sequence ordering assertion; comment on the spread in `browser.ts`; clear `BROWSER_PROFILE_JSON` in the file-level `beforeEach`. | Final review Medium #8; W6 #1 to #4, #7 | DONE |
 | R6 | Documentation: fix every inaccuracy listed under W8 (who logs the missing-payload warning, `staleAfterDays` has no schema default, the container-payload sentence, the CHANGELOG bullets, `file-tools.md`, the CDP override sentence, 301/302/303 wording); add `update-browser-profiles` to `docs/runbooks/useful-commands.md`; correct plan 4.3 to say `resolveFetchSite` compares origin; record the D5 note about agent-supplied headers on redirect hops in D5; update the docs that described the old selection limitation after R3. | Final review Medium #9, Low #12 to #14, #17; W8 #1 to #12 | DONE |
 | R7 | Manual verification against a real Browserless (section 7, last bullet; section 8 step 4): run a Browserless container and a local echo server, exercise `browse_interactive` (UA, `navigator.platform`, `Sec-CH-UA*`, `Browser.getVersion` on the proxied page endpoint), `browse_url`, `read_document` and `make_http_request` with one profile, and record the result in the plan. Runs after R1 to R6 so it tests the final code. | Final review High #1; W6 #8 | DONE |
-| R8 | `browse_interactive`: send `acceptLanguage` to `Emulation.setUserAgentOverride` as a plain language list without q-weights (Chrome adds its own: `en-US,en;q=0.9` becomes `en-US,en;q=0.9;q=0.9` today). Derive the list from the profile's `acceptLanguage`; add a unit test; record that Chrome's own q-values apply (a Firefox-style `q=0.5` cannot be produced through this parameter). | R7 defect 1 | PENDING |
-| R9 | Documentation of confirmed limitations from the R7 run (see section 14): `Sec-Fetch-Mode` overwritten by Node's fetch, Firefox and Safari profiles still expose `navigator.userAgentData` in `browse_interactive`, `browse_interactive` ignores `sendsFetchMetadata` and `sendsFetchUser`, undici's `Accept-Encoding`, `Browser.getVersion` works on the proxied page endpoint. Update plan sections 4.4, 5 and the Outstanding Issues for W6 #8 and W4. | R7 defects 2 to 4 | PENDING |
+| R8 | `browse_interactive`: send `acceptLanguage` to `Emulation.setUserAgentOverride` as a plain language list without q-weights (Chrome adds its own: `en-US,en;q=0.9` becomes `en-US,en;q=0.9;q=0.9` today). Derive the list from the profile's `acceptLanguage`; add a unit test; record that Chrome's own q-values apply (a Firefox-style `q=0.5` cannot be produced through this parameter). | R7 defect 1 | DONE |
+| R9 | Documentation of confirmed limitations from the R7 run (see section 14) and of the R8 change (D6 and section 4.4 say the profile `acceptLanguage` is passed as is, `browser-automation.md` ~L224 says the override "carries the profile's `acceptLanguage`", the CHANGELOG has no line for it; they must say a plain language list is sent, Chrome adds its own q-weights, a Firefox-style `q=0.5` cannot be reproduced): `Sec-Fetch-Mode` overwritten by Node's fetch, Firefox and Safari profiles still expose `navigator.userAgentData` in `browse_interactive`, `browse_interactive` ignores `sendsFetchMetadata` and `sendsFetchUser`, undici's `Accept-Encoding`, `Browser.getVersion` works on the proxied page endpoint. Update plan sections 4.4, 5 and the Outstanding Issues for W6 #8 and W4. | R7 defects 2 to 4 | PENDING |
 
 ### R1: Test decoupling
 
@@ -438,7 +438,7 @@ Confirmed:
 - `make_http_request` adds only `User-Agent` and `Accept-Language`, and an agent-supplied `User-Agent` wins. `sendsFetchUser: false` (Safari) omits `Sec-Fetch-User` in `browse_url`. Without a profile the tools fall back as designed (one warning, the browser keeps its default identity).
 
 Defects and limitations found:
-1. `browse_interactive` sends a malformed `Accept-Language` for every profile: `en-US,en;q=0.9;q=0.9`, and `navigator.languages` is `["en-US","en;q=0.9"]`. Chrome treats the override value as a language list and adds q-weights itself. Fix in R8.
+1. `browse_interactive` sends a malformed `Accept-Language` for every profile: `en-US,en;q=0.9;q=0.9`, and `navigator.languages` is `["en-US","en;q=0.9"]`. Chrome treats the override value as a language list and adds q-weights itself. Fixed in R8 (`toCdpLanguageList`); not re-run against Browserless.
 2. `browse_url` and `read_document` send `Sec-Fetch-Mode: cors` instead of `navigate`: Node's built-in fetch (undici, Node v22.22.3 in the harness) overwrites that header, so `Sec-Fetch-Dest: document` and `Sec-Fetch-User: ?1` arrive next to `Sec-Fetch-Mode: cors`. Fixing it needs a different HTTP client for these two tools (the `undici` package's `request()` or `node:https`) and is an owner decision (D9 expected a complete set). Not done; see the summary to the owner.
 3. Firefox and Safari profiles still expose `navigator.userAgentData` in `browse_interactive` on secure origins (empty brands and platform); a real Firefox or Safari does not define it. No `Sec-CH-UA*` headers are sent.
 4. `browse_interactive` ignores `sendsFetchMetadata` and `sendsFetchUser`: Chrome adds its own `Sec-Fetch-User` and `Upgrade-Insecure-Requests`.
@@ -447,4 +447,15 @@ Defects and limitations found:
 Not verified: Chrome versions other than 159, the `Browser.getVersion` timeout path, popups and new tabs, `browse_url` redirect hops, the Node version inside the agent image, the server-side header echo for `read_document`, `agent-browser`.
 
 Side effect on the dev machine: the image pull moved the local `ghcr.io/browserless/chromium:latest` tag to the new digest; the previous image (`fff5f5bf6d04`) is untagged but still present (`docker tag fff5f5bf6d04 ghcr.io/browserless/chromium:latest` restores it).
+
+### R8: `acceptLanguage` list form
+
+Medium:
+1. Docs describe the old behavior (plan D6 and 4.4, `docs/tech/agents/tools/browser-automation.md` ~L224) and the CHANGELOG has no line for the fix. Moved into R9.
+2. When the derived language list is empty (a profile value such as `*`), `acceptLanguage` is omitted and the browser default language is used silently. The schema only requires a non-empty header-safe string. Log one warning in `browser.ts` (~L309) or validate the derived list.
+
+Low:
+3. Order follows header position and is not sorted by q (`en;q=0.5,de;q=0.9` becomes `en,de`); `q=0` entries are kept. Profiles are descending in practice.
+4. Test gaps: `zh-CN,zh;q=0.9` and an extension tag such as `en-US-u-ca-gregory`; a case in `browser.test.ts` where the override is sent without `acceptLanguage`.
+5. The Chrome q-weight behavior in the code comment rests on the R7 observation and was not re-verified after the fix; re-run the Browserless echo once to confirm the wire header is `en-US,en;q=0.9`.
 

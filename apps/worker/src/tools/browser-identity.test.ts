@@ -4,6 +4,7 @@ import {
   buildUserAgentOverrideParams,
   getProfileChromiumMajor,
   parseProductChromeMajor,
+  toCdpLanguageList,
 } from './browser-identity.js';
 
 function makeProfile(overrides: Partial<ForwardedBrowserProfile> = {}): ForwardedBrowserProfile {
@@ -42,7 +43,7 @@ describe('buildUserAgentOverrideParams', () => {
 
     expect(params).toEqual({
       userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/151.0.0.0 Safari/537.36',
-      acceptLanguage: 'en-GB,en;q=0.8',
+      acceptLanguage: 'en-GB,en',
       platform: 'Win32',
       userAgentMetadata: CLIENT_HINTS,
     });
@@ -72,6 +73,33 @@ describe('buildUserAgentOverrideParams', () => {
   });
 });
 
+describe('buildUserAgentOverrideParams acceptLanguage', () => {
+  it('passes the language list without q-weights', () => {
+    const params = buildUserAgentOverrideParams(makeProfile({ acceptLanguage: 'en-US,en;q=0.5' }));
+    expect(params.acceptLanguage).toBe('en-US,en');
+  });
+  it('omits acceptLanguage when the profile yields no languages', () => {
+    const params = buildUserAgentOverrideParams(makeProfile({ acceptLanguage: '*' }));
+    expect(params).not.toHaveProperty('acceptLanguage');
+  });
+});
+describe('toCdpLanguageList', () => {
+  it.each([
+    ['en-US,en;q=0.9', 'en-US,en'],
+    ['en-US,en;q=0.5', 'en-US,en'],
+    ['de-DE,de;q=0.9,en;q=0.8', 'de-DE,de,en'],
+    [' en-US , en ; Q=0.9 ', 'en-US,en'],
+    ['en-US,*;q=0.5', 'en-US'],
+    ['en-US,,en', 'en-US,en'],
+    ['en,EN;q=0.8,en-US', 'en,en-US'],
+    ['fr-FR', 'fr-FR'],
+  ])('converts %j to %j', (header, list) => {
+    expect(toCdpLanguageList(header)).toBe(list);
+  });
+  it.each([[''], ['  '], ['*'], [' , ;q=0.5 ,*']])('returns an empty string for %j', (header) => {
+    expect(toCdpLanguageList(header)).toBe('');
+  });
+});
 describe('getProfileChromiumMajor', () => {
   it('reads the Chromium brand when client hints exist', () => {
     const profile = makeProfile({

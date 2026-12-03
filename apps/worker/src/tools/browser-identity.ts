@@ -16,13 +16,27 @@ export interface UserAgentMetadataParams {
 /** CDP `Emulation.setUserAgentOverride` parameters. */
 export interface UserAgentOverrideParams {
   userAgent: string;
-  acceptLanguage: string;
+  /** Plain comma-separated language list (no q-weights); omitted when the profile yields none. */
+  acceptLanguage?: string;
   /** navigator.platform */
   platform: string;
   /** Present for Chromium profiles only; Firefox and Safari send no client hints. */
   userAgentMetadata?: UserAgentMetadataParams;
 }
 
+/**
+ * Accept-Language header value to the plain language list CDP `acceptLanguage` expects:
+ * `en-US,en;q=0.9` becomes `en-US,en`. Drops q-values, empty entries, `*` and duplicates; keeps order.
+ */
+export function toCdpLanguageList(acceptLanguage: string): string {
+  const languages: string[] = [];
+  for (const entry of acceptLanguage.split(',')) {
+    const language = (entry.split(';')[0] ?? '').trim();
+    if (language === '' || language === '*') continue;
+    if (!languages.some((seen) => seen.toLowerCase() === language.toLowerCase())) languages.push(language);
+  }
+  return languages.join(',');
+}
 /**
  * Params for `Emulation.setUserAgentOverride` from a browser profile (plan D6). One call changes
  * the User-Agent header, navigator.userAgent, navigator.platform and the Sec-CH-UA* hints
@@ -31,9 +45,12 @@ export interface UserAgentOverrideParams {
 export function buildUserAgentOverrideParams(profile: ForwardedBrowserProfile): UserAgentOverrideParams {
   const params: UserAgentOverrideParams = {
     userAgent: profile.userAgent,
-    acceptLanguage: profile.acceptLanguage,
     platform: profile.platform,
   };
+  // Chrome derives the q-weights itself (0.9, 0.8, ...) from this list, so a profile q-value such as
+  // Firefox's 0.5 cannot be reproduced through this parameter; the languages and their order are kept.
+  const languages = toCdpLanguageList(profile.acceptLanguage);
+  if (languages !== '') params.acceptLanguage = languages;
   const hints = profile.clientHints;
   if (hints) {
     params.userAgentMetadata = {
