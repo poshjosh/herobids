@@ -85,7 +85,7 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe('AgentUpdateDialog confirmation', () => {
-  it('shows the versions, what is carried over, the downtime, what does not change and the idle note', async () => {
+  it('shows the versions and the idle note', async () => {
     renderDialog();
 
     const dialog = await screen.findByRole('dialog', { name: text('agents.update.title') });
@@ -93,9 +93,6 @@ describe('AgentUpdateDialog confirmation', () => {
 
     expect(within(dialog).getByText('sha-1a2b3c4')).toBeTruthy();
     expect(within(dialog).getByText('sha-9f8e7d6')).toBeTruthy();
-    expect(within(dialog).getByText(text('agents.update.workspaceKept'))).toBeTruthy();
-    expect(within(dialog).getByText(text('agents.update.downtime'))).toBeTruthy();
-    expect(within(dialog).getByText(text('agents.update.unchanged'))).toBeTruthy();
     expect(within(dialog).getByText(
       'If your agent is working on a task, wait until it finishes before updating. An update while it is busy may fail and need to be repeated.',
     )).toBeTruthy();

@@ -97,11 +97,6 @@ export function AgentUpdateDialog({ controller, onClose }: AgentUpdateDialogProp
     details = (
       <>
         <Versions current={currentVersion} next={newVersion} />
-        <ul style={{ ...TEXT_STYLE, paddingInlineStart: '20px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-          <li>{intl.formatMessage({ id: 'agents.update.workspaceKept' })}</li>
-          <li>{intl.formatMessage({ id: 'agents.update.downtime' })}</li>
-          <li>{intl.formatMessage({ id: 'agents.update.unchanged' })}</li>
-        </ul>
         <p style={IDLE_NOTE_STYLE}>{intl.formatMessage({ id: 'agents.update.idleNote' })}</p>
         {startError !== null && <p role="alert" style={{ ...TEXT_STYLE, color: 'var(--color-danger)' }}>{localizeUpdateError(intl, startError, 'agent.update_handover_failed')}</p>}
       </>

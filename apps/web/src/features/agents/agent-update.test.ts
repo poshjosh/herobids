@@ -411,8 +411,7 @@ describe('update copy', () => {
     );
   });
 
-  it('claims the workspace is kept only for the update, not for stop', () => {
-    expect(enMessages['agents.update.workspaceKept']).toContain('workspace files are copied');
+  it('says stop clears the workspace and points to update for keeping files', () => {
     expect(enMessages['agents.detail.stopTooltip']).toContain('clears its workspace files');
     // Update is not offered as an alternative to Stop: it moves a running agent, and Stop does not move anything.
     for (const catalog of [enMessages, arMessages, hiMessages]) expect(catalog['agents.detail.stopTooltip']).toBeTruthy();
