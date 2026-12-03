@@ -5,7 +5,13 @@ import { open, readlink, realpath, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 import { createLogger } from '../logger.js';
-import type { AgentTool, ToolResult, ToolContext, BrowserPoolPort } from '@herobids/domain';
+import type { AgentTool, ToolResult, ToolContext, BrowserPoolPort, ForwardedBrowserProfile } from '@herobids/domain';
+import { getBrowserProfile } from './browser-profile.js';
+import {
+  buildUserAgentOverrideParams,
+  getProfileChromiumMajor,
+  parseProductChromeMajor,
+} from './browser-identity.js';
 import { convertZodToJsonSchema } from './registry.js';
 import { capabilityDeniedResult, nonFaultError } from './tool-errors.js';
 import { isHostPrivate } from './ssrf-guard.js';
@@ -265,6 +271,7 @@ async function handleOpen(
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('DOM.enable');
+    await applyBrowserIdentity(cdp);
     await cdp.send('Page.navigate', { url: params.url });
     await waitForLoad(cdp, params.waitFor);
 
@@ -283,6 +290,49 @@ async function handleOpen(
     await browserPool.releaseSession(sessionResult.data.sessionId);
     const msg = error instanceof Error ? error.message : String(error);
     return nonFaultError(`browse_interactive open failed: ${msg}`);
+  }
+}
+
+/**
+ * Presents the agent's browser profile on a new session (plan D6) and checks the claimed Chrome
+ * version against the real one (plan section 5). Warn-and-continue: it never throws, so a failure
+ * cannot fail `open`. Without a profile there is nothing to apply or compare (plan D4).
+ */
+async function applyBrowserIdentity(cdp: CdpClient): Promise<void> {
+  const profile = getBrowserProfile();
+  if (!profile) return;
+
+  try {
+    await cdp.send('Emulation.setUserAgentOverride', { ...buildUserAgentOverrideParams(profile) });
+  } catch (error: unknown) {
+    logger.warn(
+      { profileId: profile.id, reason: error instanceof Error ? error.message : String(error) },
+      'Failed to apply the browser identity override; continuing with the browser default identity',
+    );
+  }
+
+  await warnOnChromeVersionMismatch(cdp, profile);
+}
+
+async function warnOnChromeVersionMismatch(cdp: CdpClient, profile: ForwardedBrowserProfile): Promise<void> {
+  const profileMajor = getProfileChromiumMajor(profile);
+  if (profileMajor === undefined) return;
+
+  try {
+    // Browser.getVersion is answered on the page-target endpoint that Browserless /json/new returns.
+    const { product } = await cdp.send('Browser.getVersion');
+    const browserMajor = typeof product === 'string' ? parseProductChromeMajor(product) : undefined;
+    if (browserMajor !== undefined && browserMajor !== profileMajor) {
+      logger.warn(
+        { profileId: profile.id, profileMajor, browserMajor, product },
+        'Browser identity claims a different Chrome major version than the browser runs; sites may detect the mismatch',
+      );
+    }
+  } catch (error: unknown) {
+    logger.debug(
+      { reason: error instanceof Error ? error.message : String(error) },
+      'Browser.getVersion unavailable; skipped the browser identity version check',
+    );
   }
 }
 

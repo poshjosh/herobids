@@ -1491,3 +1491,253 @@ describe('browse_interactive — form actions', () => {
   });
 });
 
+
+// ── Browser identity (Emulation.setUserAgentOverride) ───────────────────────
+
+describe('browse_interactive — browser identity', () => {
+  const IDENTITY_AGENT_ID = 'agent-browser-identity';
+
+  const CHROMIUM_PROFILE = {
+    id: 'test-chromium',
+    userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Test/1.0 Chrome/150.0.0.0 Safari/537.36',
+    platform: 'Linux x86_64',
+    acceptLanguage: 'de-DE,de;q=0.8',
+    clientHints: {
+      brands: [
+        { brand: 'Test Browser', version: '150' },
+        { brand: 'Chromium', version: '150' },
+      ],
+      fullVersionList: [
+        { brand: 'Test Browser', version: '150.1.2.3' },
+        { brand: 'Chromium', version: '150.1.2.3' },
+      ],
+      platform: 'Linux',
+      platformVersion: '6.5.0',
+      architecture: 'x86',
+      bitness: '64',
+      mobile: false,
+      model: '',
+      wow64: false,
+    },
+    sendsFetchMetadata: true,
+    sendsFetchUser: true,
+  };
+  const FIREFOX_PROFILE = {
+    id: 'test-firefox',
+    userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0',
+    platform: 'Linux x86_64',
+    acceptLanguage: 'fr-FR,fr;q=0.5',
+    sendsFetchMetadata: true,
+    sendsFetchUser: true,
+  };
+
+  let sent: Array<{ method: string; params?: Record<string, unknown> }>;
+  let methodReplies: Record<string, Record<string, unknown>>;
+  let failingMethods: Set<string>;
+  const originalProfileJson = process.env['BROWSER_PROFILE_JSON'];
+
+  class IdentityWebSocket {
+    static readonly OPEN = 1;
+    readyState = 1;
+    private listeners = new Map<string, Array<(event: unknown) => void>>();
+
+    constructor() {
+      queueMicrotask(() => {
+        for (const h of this.listeners.get('open') ?? []) h({});
+      });
+    }
+
+    addEventListener(event: string, handler: (event: unknown) => void): void {
+      if (!this.listeners.has(event)) this.listeners.set(event, []);
+      this.listeners.get(event)!.push(handler);
+    }
+
+    send(data: string): void {
+      const parsed = JSON.parse(data) as { id: number; method: string; params?: Record<string, unknown> };
+      sent.push({ method: parsed.method, params: parsed.params });
+      const response = failingMethods.has(parsed.method)
+        ? { id: parsed.id, error: { code: -32601, message: `'${parsed.method}' wasn't found` } }
+        : { id: parsed.id, result: methodReplies[parsed.method] ?? {} };
+      queueMicrotask(() => {
+        const payload = JSON.stringify(response);
+        for (const h of this.listeners.get('message') ?? []) h({ data: payload });
+      });
+    }
+
+    close(): void {
+      this.readyState = 3;
+      for (const h of this.listeners.get('close') ?? []) h({});
+    }
+  }
+
+  function setProfile(profile: object | undefined): void {
+    if (profile === undefined) delete process.env['BROWSER_PROFILE_JSON'];
+    else process.env['BROWSER_PROFILE_JSON'] = JSON.stringify(profile);
+  }
+
+  const methods = () => sent.map((c) => c.method);
+  const overrideCalls = () => sent.filter((c) => c.method === 'Emulation.setUserAgentOverride');
+  const versionWarnings = () =>
+    mockLogger.warn.mock.calls.filter((call) => String(call[1]).includes('Chrome major version'));
+
+  async function open(sessionId: string, url = 'https://example.com') {
+    const tool = createBrowserTools(makeBrowserPool())[0]!;
+    const ctx = makeContext({ agentId: IDENTITY_AGENT_ID, sessionId });
+    const result = await tool.execute({ action: 'open', url }, ctx);
+    return { tool, ctx, result };
+  }
+
+  beforeEach(() => {
+    sent = [];
+    methodReplies = {};
+    failingMethods = new Set();
+    vi.stubGlobal('WebSocket', IdentityWebSocket);
+  });
+
+  afterEach(async () => {
+    try {
+      await cleanupBrowserSessions(IDENTITY_AGENT_ID);
+    } finally {
+      vi.unstubAllGlobals();
+      if (originalProfileJson === undefined) delete process.env['BROWSER_PROFILE_JSON'];
+      else process.env['BROWSER_PROFILE_JSON'] = originalProfileJson;
+    }
+  });
+
+  it('sends the profile identity with client hints before the first navigation', async () => {
+    setProfile(CHROMIUM_PROFILE);
+    const { result } = await open('sess-identity-chromium');
+
+    expect(result.success).toBe(true);
+    expect(overrideCalls()).toHaveLength(1);
+    expect(methods().indexOf('Emulation.setUserAgentOverride')).toBeLessThan(methods().indexOf('Page.navigate'));
+    expect(overrideCalls()[0]!.params).toEqual({
+      userAgent: CHROMIUM_PROFILE.userAgent,
+      acceptLanguage: CHROMIUM_PROFILE.acceptLanguage,
+      platform: CHROMIUM_PROFILE.platform,
+      userAgentMetadata: {
+        brands: CHROMIUM_PROFILE.clientHints.brands,
+        fullVersionList: CHROMIUM_PROFILE.clientHints.fullVersionList,
+        platform: CHROMIUM_PROFILE.clientHints.platform,
+        platformVersion: CHROMIUM_PROFILE.clientHints.platformVersion,
+        architecture: CHROMIUM_PROFILE.clientHints.architecture,
+        model: CHROMIUM_PROFILE.clientHints.model,
+        mobile: CHROMIUM_PROFILE.clientHints.mobile,
+        bitness: CHROMIUM_PROFILE.clientHints.bitness,
+        wow64: CHROMIUM_PROFILE.clientHints.wow64,
+      },
+    });
+  });
+
+  it('omits userAgentMetadata for a profile without client hints', async () => {
+    setProfile(FIREFOX_PROFILE);
+    const { result } = await open('sess-identity-firefox');
+
+    expect(result.success).toBe(true);
+    expect(overrideCalls()).toHaveLength(1);
+    expect(overrideCalls()[0]!.params).toEqual({
+      userAgent: FIREFOX_PROFILE.userAgent,
+      acceptLanguage: FIREFOX_PROFILE.acceptLanguage,
+      platform: FIREFOX_PROFILE.platform,
+    });
+  });
+
+  it('still opens and navigates when the override call is rejected', async () => {
+    setProfile(CHROMIUM_PROFILE);
+    failingMethods.add('Emulation.setUserAgentOverride');
+    const { result } = await open('sess-identity-override-fails');
+
+    expect(result.success).toBe(true);
+    expect(methods()).toContain('Page.navigate');
+    expect(mockLogger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ profileId: 'test-chromium' }),
+      expect.stringContaining('browser identity override'),
+    );
+  });
+
+  it('sends no override and no version check without a profile', async () => {
+    setProfile(undefined);
+    const { result } = await open('sess-identity-none');
+
+    expect(result.success).toBe(true);
+    expect(overrideCalls()).toHaveLength(0);
+    expect(methods()).not.toContain('Browser.getVersion');
+    expect(methods()).toContain('Page.navigate');
+  });
+
+  it('does not re-send the override when open is called again on an existing session', async () => {
+    setProfile(CHROMIUM_PROFILE);
+    const { tool, ctx } = await open('sess-identity-reopen');
+    expect(overrideCalls()).toHaveLength(1);
+
+    const second = await tool.execute({ action: 'open', url: 'https://example.com/other' }, ctx);
+
+    expect(second.success).toBe(true);
+    expect(overrideCalls()).toHaveLength(1);
+    expect(sent.filter((c) => c.method === 'Browser.getVersion')).toHaveLength(1);
+    expect(sent.filter((c) => c.method === 'Page.navigate')).toHaveLength(2);
+  });
+
+  it('logs one warning when the browser Chrome major differs from the profile', async () => {
+    setProfile(CHROMIUM_PROFILE);
+    methodReplies['Browser.getVersion'] = { product: 'HeadlessChrome/149.0.8000.1' };
+    const { result } = await open('sess-identity-mismatch');
+
+    expect(result.success).toBe(true);
+    expect(versionWarnings()).toHaveLength(1);
+    expect(versionWarnings()[0]![0]).toMatchObject({ profileMajor: 150, browserMajor: 149 });
+  });
+
+  it('does not warn when the Chrome majors match', async () => {
+    setProfile(CHROMIUM_PROFILE);
+    methodReplies['Browser.getVersion'] = { product: 'Chrome/150.0.8000.1' };
+    const { result } = await open('sess-identity-match');
+
+    expect(result.success).toBe(true);
+    expect(versionWarnings()).toHaveLength(0);
+  });
+
+  it('checks the browser version against Chrome/<major> in the UA when the profile has no client hints', async () => {
+    setProfile({ ...FIREFOX_PROFILE, id: 'ua-only', userAgent: 'Mozilla/5.0 Chrome/140.0.0.0 Safari/537.36' });
+    methodReplies['Browser.getVersion'] = { product: 'HeadlessChrome/149.0.8000.1' };
+    const { result } = await open('sess-identity-ua-major');
+
+    expect(result.success).toBe(true);
+    expect(versionWarnings()).toHaveLength(1);
+    expect(versionWarnings()[0]![0]).toMatchObject({ profileMajor: 140, browserMajor: 149 });
+  });
+
+  it('skips the version check for a profile that claims no Chrome version', async () => {
+    setProfile(FIREFOX_PROFILE);
+    methodReplies['Browser.getVersion'] = { product: 'HeadlessChrome/149.0.8000.1' };
+    const { result } = await open('sess-identity-firefox-version');
+
+    expect(result.success).toBe(true);
+    expect(methods()).not.toContain('Browser.getVersion');
+    expect(versionWarnings()).toHaveLength(0);
+  });
+
+  it('still opens when Browser.getVersion fails', async () => {
+    setProfile(CHROMIUM_PROFILE);
+    failingMethods.add('Browser.getVersion');
+    const { result } = await open('sess-identity-version-fails');
+
+    expect(result.success).toBe(true);
+    expect(methods()).toContain('Page.navigate');
+    expect(versionWarnings()).toHaveLength(0);
+    expect(mockLogger.debug).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: expect.stringContaining('Browser.getVersion') }),
+      expect.stringContaining('Browser.getVersion unavailable'),
+    );
+  });
+
+  it('still checks the browser version when the override call fails', async () => {
+    setProfile(CHROMIUM_PROFILE);
+    failingMethods.add('Emulation.setUserAgentOverride');
+    methodReplies['Browser.getVersion'] = { product: 'HeadlessChrome/149.0.8000.1' };
+    const { result } = await open('sess-identity-both');
+
+    expect(result.success).toBe(true);
+    expect(versionWarnings()).toHaveLength(1);
+  });
+});

@@ -216,7 +216,7 @@ The update script (section 3.1) is already implemented and committed. The items 
 | W3 | Agent-side module `apps/worker/src/tools/browser-profile.ts`: `getBrowserProfile`, `buildNavigationHeaders`, `applyDefaultIdentityHeaders`. Tests. | 4.3, 7 | DONE |
 | W4 | `browse_url` and `read_document` use the profile (UA, `Accept-Language`, client hints, `Sec-Fetch-*`), `fetchSite` per redirect hop. Remove `OpenAIdom-Agent/1.0`. Tests. | 4.4, 7 | DONE |
 | W5 | `make_http_request`: default UA and `Accept-Language` only when absent, re-applied on redirect hops, no `Accept` added. Tests. | 4.4, 7 | DONE |
-| W6 | `browse_interactive`: `Emulation.setUserAgentOverride` before the first navigation (warn-and-continue), `Browser.getVersion` major-version mismatch warning. Tests with a CDP stub. | 4.4, 5, 7 | PENDING |
+| W6 | `browse_interactive`: `Emulation.setUserAgentOverride` before the first navigation (warn-and-continue), `Browser.getVersion` major-version mismatch warning. Tests with a CDP stub. | 4.4, 5, 7 | DONE |
 | W7 | `agent-browser` spike: check whether `agent-browser@0.14.0` supports a UA over CDP. Implement through the entrypoint if it does; otherwise document the gap (D10). | 4.5 | PENDING |
 | W8 | Documentation (`docs/best-practices/configuration.md`, `docs/tech/configuration.md`) and `CHANGELOG.md`. | 6 | PENDING |
 
@@ -290,4 +290,18 @@ Low:
 3. `http-client.ts` (~L295): the `profile ? apply(...) : currentHeaders` ternary needs a comment. It keeps `headers` as `undefined` rather than `{}` when there is no profile.
 4. The test "returns a non-fault failure when fetch rejects with a TypeError" only exercises the existing catch block. Rename it, or replace it with a test for the header-safe schema refinement (W3 issue 4).
 5. Missing tests: non-mutation of the agent's headers (frozen input), and `it.each` over 301/302/303 and 307/308.
+
+### W6: `browse_interactive`
+
+Medium:
+1. `browser.ts` (~L296-337): the override and `Browser.getVersion` each wait up to the default 10 s CDP command timeout. If both hang, `open` waits up to 20 s extra before `Page.navigate`, although the version check is only a diagnostic. Shorten the `Browser.getVersion` call (`{ timeoutMs: ~2000 }`) or run it after navigation, keep the override awaited, and add a fake-timer test where a method never replies.
+2. Test gaps: "does not warn when the Chrome majors match" would pass even if `Browser.getVersion` were never called (assert it was sent); no case where `Browser.getVersion` returns no `product`.
+
+Low:
+3. The ordering test only checks override before `Page.navigate`; assert the full sequence (`Page.enable`, `Runtime.enable`, `DOM.enable`, override, `Browser.getVersion`, `Page.navigate`).
+4. `browser.ts` (~L303): the spread `{ ...buildUserAgentOverrideParams(profile) }` is needed for the `Record<string, unknown>` parameter; add a comment or use a `type` alias.
+5. Record in the docs (W8): the override applies per page target (popups and new tabs are not covered); Firefox and Safari profiles may still expose Chrome's `navigator.userAgentData` (unconfirmed); the override ends with the CDP socket.
+6. The version-mismatch warning fires on every new session, which can be noisy with many agents on one stale profile. Optionally dedupe by `profileId` and `browserMajor`.
+7. Older `open` tests in `browser.test.ts` do not clear `BROWSER_PROFILE_JSON`; delete it in the file-level `beforeEach`.
+8. Not verified against a real Browserless instance: that `Browser.getVersion` and the override work on its proxied page endpoint (checked only on raw headless Chrome 156), and what a page sees in `navigator.userAgent` and `Sec-CH-UA*` (manual check in section 7).
 
