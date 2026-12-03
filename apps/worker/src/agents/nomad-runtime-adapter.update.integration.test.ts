@@ -505,6 +505,8 @@ describe.skipIf(!ENABLED)('NomadRuntimeAdapter update path (disposable local Nom
    */
   it('reads and copies a multi-MiB workspace completely every time', async () => {
     const READS = 12;
+    // Size of the large file in MiB. Raise it (HEROBIDS_NOMAD_IT_LARGE_MIB=64) to run the 50 MB+ case on a Linux host.
+    const largeMib = Number(process.env['HEROBIDS_NOMAD_IT_LARGE_MIB'] ?? '20');
     const agentId = newAgent();
     const source = await launchSource(agentId);
     const setup = [
@@ -512,12 +514,12 @@ describe.skipIf(!ENABLED)('NomadRuntimeAdapter update path (disposable local Nom
       'mkdir -p /workspace/data',
       'i=0; while [ $i -lt 300 ]; do head -c 8192 /dev/urandom > /workspace/data/small-$i.bin; i=$((i+1)); done',
       'head -c 6291456 /dev/urandom > /workspace/data/medium.bin',
-      'head -c 20971520 /dev/urandom > /workspace/data/large.bin',
+      `head -c ${largeMib * MIB} /dev/urandom > /workspace/data/large.bin`,
     ].join('\n');
     expect((await execJob(source, setup)).code).toBe(0);
 
     const first = unwrap(await adapter.computeWorkspaceManifest(source));
-    expect(first.reduce((sum, entry) => sum + entry.size, 0)).toBeGreaterThan(28 * MIB);
+    expect(first.reduce((sum, entry) => sum + entry.size, 0)).toBeGreaterThan((largeMib + 8) * MIB);
     for (let read = 2; read <= READS; read++) {
       const again = await adapter.computeWorkspaceManifest(source);
       expect(again.ok, `read ${read} failed: ${again.ok ? '' : again.error.message}`).toBe(true);
