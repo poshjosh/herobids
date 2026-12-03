@@ -6,6 +6,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## v0.12.3 - 2026-12-03
+
 ## v0.12.2 - 2026-12-03
 ### Changed
 - `browse_interactive` sends the profile's languages as a plain list (Chrome adds the q-weights).
