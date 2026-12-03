@@ -459,6 +459,8 @@ Defects and limitations found:
 4. `browse_interactive` ignores `sendsFetchMetadata` and `sendsFetchUser`: Chrome adds its own `Sec-Fetch-User` and `Upgrade-Insecure-Requests`.
 5. Notes: on a non-secure HTTP origin Chrome sends no `Sec-CH-UA*` and has no `navigator.userAgentData`, with or without a profile. `make_http_request` and `browse_url` send undici's `Accept-Encoding: br, gzip, deflate`, not a browser's.
 
+Scope of this run: the worker-to-container leg (`config/browser-profiles.yaml` to `BROWSER_PROFILE_JSON` in the Docker and Nomad launch paths) was covered by unit tests only; the harness called `buildBrowserProfileJson` directly. Relaunching one dev agent (section 8, step 4) is still to be done before a wider rollout.
+
 Not verified: Chrome versions other than 159, the `Browser.getVersion` timeout path, popups and new tabs, `browse_url` redirect hops, the Node version inside the agent image, the server-side header echo for `read_document`, `agent-browser`.
 
 Side effect on the dev machine: the image pull moved the local `ghcr.io/browserless/chromium:latest` tag to the new digest; the previous image (`fff5f5bf6d04`) is untagged but still present (`docker tag fff5f5bf6d04 ghcr.io/browserless/chromium:latest` restores it).
@@ -473,3 +475,19 @@ Low:
 3. Order follows header position and is not sorted by q (`en;q=0.5,de;q=0.9` becomes `en,de`); `q=0` entries are kept. Profiles are descending in practice.
 4. Test gaps: `zh-CN,zh;q=0.9` and an extension tag such as `en-US-u-ca-gregory`; a case in `browser.test.ts` where the override is sent without `acceptLanguage`.
 5. The Chrome q-weight behavior in the code comment rests on the R7 observation and was not re-verified after the fix; re-run the Browserless echo once to confirm the wire header is `en-US,en;q=0.9`.
+
+### Final review after R1 to R9
+
+No critical or high findings. Remaining items:
+
+Medium:
+1. Section 7 manual check and section 8 step 4 were run as a harness against a real Browserless, not on a relaunched dev agent (stated in section 14). Do it before a wider rollout.
+2. R8 #2 stays open: a profile `acceptLanguage` that yields no languages (for example `*`) passes the schema and `browse_interactive` silently uses the browser default language.
+
+Low:
+3. Owner decisions pending (section 14): `browse_url` and `read_document` send `Sec-Fetch-Mode: cors` (needs a different HTTP client), and Firefox and Safari profiles still expose `navigator.userAgentData` in `browse_interactive`.
+4. The popups and new tabs limitation is by design and was not tested.
+5. `edge-windows` Chromium full version `158.0.0.0` and the Chrome 158 vs 159 spread in the generated file; re-run the update script to refresh.
+6. `make_http_request` forwards `Authorization` on a cross-origin 307/308 (W5 #1): separate bug.
+7. `pnpm lint` does not type-check test files (R4 #1). One worker test (`nomad-source-tar.test.ts`) failed once under load and passed alone; unrelated to this feature.
+

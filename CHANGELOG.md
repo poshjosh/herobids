@@ -10,6 +10,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Agent web tools present a curated browser identity instead of `OpenAIdom-Agent/1.0`; see `docs/tech/configuration.md`. The worker now requires a valid `config/browser-profiles.yaml`: a missing or invalid file stops it at startup.
 - Without a profile, `browse_url` and `read_document` send only their `Accept`; `make_http_request` sends only the agent's headers and `browse_interactive` keeps the Browserless default.
 - `make_http_request`: after any redirect other than 307/308 an agent-supplied `User-Agent` or `Accept-Language` is replaced by the profile value, because the agent's headers are dropped on those hops.
+- Known gaps: `browse_url` and `read_document` reach servers with `Sec-Fetch-Mode: cors` (Node's fetch overwrites it), and Firefox and Safari profiles still expose `navigator.userAgentData` in `browse_interactive`. See `docs/tech/agents/tools/browser-automation.md`.
 - Known gap: the `agent-browser` CLI still shows the Browserless default User-Agent, since `agent-browser@0.14.0` ignores its user-agent option when attached over CDP. `browse_interactive` is not affected. See `docs/tech/agents/tools/browser-automation.md`.
 
 ## v0.12.1 - 2026-12-03
