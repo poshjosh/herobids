@@ -20,6 +20,8 @@ import { getWorkspacePaths, resolveWorkspacePath } from './workspace.js';
 const logger = createLogger('tools:browser');
 
 const CDP_COMMAND_TIMEOUT_MS = 10_000;
+// Browser.getVersion only feeds a diagnostic warning, so it must not delay `open` the way the default budget could.
+const BROWSER_VERSION_CHECK_TIMEOUT_MS = 2_000;
 // Actions that wait on page-side rendering (select, and upload) get a longer per-command budget.
 const LONG_CDP_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_SNAPSHOT_MAX_NODES = 200;
@@ -303,6 +305,7 @@ async function applyBrowserIdentity(cdp: CdpClient): Promise<void> {
   if (!profile) return;
 
   try {
+    // Spread: the typed params interface has no index signature, which send()'s Record<string, unknown> needs.
     await cdp.send('Emulation.setUserAgentOverride', { ...buildUserAgentOverrideParams(profile) });
   } catch (error: unknown) {
     logger.warn(
@@ -320,7 +323,9 @@ async function warnOnChromeVersionMismatch(cdp: CdpClient, profile: ForwardedBro
 
   try {
     // Browser.getVersion is answered on the page-target endpoint that Browserless /json/new returns.
-    const { product } = await cdp.send('Browser.getVersion');
+    const { product } = await cdp.send('Browser.getVersion', undefined, {
+      timeoutMs: BROWSER_VERSION_CHECK_TIMEOUT_MS,
+    });
     const browserMajor = typeof product === 'string' ? parseProductChromeMajor(product) : undefined;
     if (browserMajor !== undefined && browserMajor !== profileMajor) {
       logger.warn(

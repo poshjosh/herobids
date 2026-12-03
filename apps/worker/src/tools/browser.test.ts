@@ -71,10 +71,19 @@ function makeBrowserPool(overrides: Partial<BrowserPoolPort> = {}): BrowserPoolP
   };
 }
 
+const originalProfileJson = process.env['BROWSER_PROFILE_JSON'];
+
 beforeEach(() => {
   vi.clearAllMocks();
   // Default: hostname is public (not private).
   vi.mocked(isHostPrivate).mockResolvedValue(false);
+  // A developer shell's browser profile must not change the identity CDP calls of unrelated open tests.
+  delete process.env['BROWSER_PROFILE_JSON'];
+});
+
+afterEach(() => {
+  if (originalProfileJson === undefined) delete process.env['BROWSER_PROFILE_JSON'];
+  else process.env['BROWSER_PROFILE_JSON'] = originalProfileJson;
 });
 
 // ── Tool registration ───────────────────────────────────────────────────────
@@ -1534,7 +1543,8 @@ describe('browse_interactive — browser identity', () => {
   let sent: Array<{ method: string; params?: Record<string, unknown> }>;
   let methodReplies: Record<string, Record<string, unknown>>;
   let failingMethods: Set<string>;
-  const originalProfileJson = process.env['BROWSER_PROFILE_JSON'];
+  // Methods the stub receives but never answers, like a hung CDP.
+  let silentMethods: Set<string>;
 
   class IdentityWebSocket {
     static readonly OPEN = 1;
@@ -1555,6 +1565,7 @@ describe('browse_interactive — browser identity', () => {
     send(data: string): void {
       const parsed = JSON.parse(data) as { id: number; method: string; params?: Record<string, unknown> };
       sent.push({ method: parsed.method, params: parsed.params });
+      if (silentMethods.has(parsed.method)) return;
       const response = failingMethods.has(parsed.method)
         ? { id: parsed.id, error: { code: -32601, message: `'${parsed.method}' wasn't found` } }
         : { id: parsed.id, result: methodReplies[parsed.method] ?? {} };
@@ -1591,16 +1602,16 @@ describe('browse_interactive — browser identity', () => {
     sent = [];
     methodReplies = {};
     failingMethods = new Set();
+    silentMethods = new Set();
     vi.stubGlobal('WebSocket', IdentityWebSocket);
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     try {
       await cleanupBrowserSessions(IDENTITY_AGENT_ID);
     } finally {
       vi.unstubAllGlobals();
-      if (originalProfileJson === undefined) delete process.env['BROWSER_PROFILE_JSON'];
-      else process.env['BROWSER_PROFILE_JSON'] = originalProfileJson;
     }
   });
 
@@ -1694,7 +1705,75 @@ describe('browse_interactive — browser identity', () => {
     const { result } = await open('sess-identity-match');
 
     expect(result.success).toBe(true);
+    expect(methods()).toContain('Browser.getVersion');
     expect(versionWarnings()).toHaveLength(0);
+  });
+
+  it('does not warn and still opens when the Browser.getVersion reply has no product', async () => {
+    setProfile(CHROMIUM_PROFILE);
+    methodReplies['Browser.getVersion'] = { userAgent: 'HeadlessChrome/149.0.8000.1' };
+    const { result } = await open('sess-identity-no-product');
+
+    expect(result.success).toBe(true);
+    expect(methods()).toContain('Browser.getVersion');
+    expect(versionWarnings()).toHaveLength(0);
+    expect(methods()).toContain('Page.navigate');
+  });
+
+  it('sends the enables, the override and the version check in order before the first navigation', async () => {
+    setProfile(CHROMIUM_PROFILE);
+    const { result } = await open('sess-identity-order');
+
+    expect(result.success).toBe(true);
+    expect(methods().slice(0, 6)).toEqual([
+      'Page.enable',
+      'Runtime.enable',
+      'DOM.enable',
+      'Emulation.setUserAgentOverride',
+      'Browser.getVersion',
+      'Page.navigate',
+    ]);
+  });
+
+  it('does not wait longer than the short version-check timeout when Browser.getVersion never replies', async () => {
+    setProfile(CHROMIUM_PROFILE);
+    silentMethods.add('Browser.getVersion');
+    vi.useFakeTimers();
+    const pool = makeBrowserPool();
+    const tool = createBrowserTools(pool)[0]!;
+    const ctx = makeContext({ agentId: IDENTITY_AGENT_ID, sessionId: 'sess-identity-version-hangs' });
+
+    let settled = false;
+    const pending = tool.execute({ action: 'open', url: 'https://example.com' }, ctx).then((r) => {
+      settled = true;
+      return r;
+    });
+
+    // The version check holds navigation back for exactly its own short timeout, not the 10 s default.
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(methods()).not.toContain('Page.navigate');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(methods()).toContain('Page.navigate');
+    expect(settled).toBe(false);
+    // waitForLoad then settles for 500 ms after navigation.
+    await vi.advanceTimersByTimeAsync(500);
+
+    const result = await pending;
+    expect(result.success).toBe(true);
+    expect(methods()).toContain('Page.navigate');
+    expect(pool.releaseSession).not.toHaveBeenCalled();
+    expect(versionWarnings()).toHaveLength(0);
+    expect(mockLogger.debug).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: expect.stringContaining('timed out after 2000ms') }),
+      expect.stringContaining('Browser.getVersion unavailable'),
+    );
+
+    // The session was kept: a second open reuses it without re-applying the identity.
+    const secondPending = tool.execute({ action: 'open', url: 'https://example.com/other' }, ctx);
+    await vi.advanceTimersByTimeAsync(500);
+    const second = await secondPending;
+    expect(second.success).toBe(true);
+    expect(overrideCalls()).toHaveLength(1);
   });
 
   it('checks the browser version against Chrome/<major> in the UA when the profile has no client hints', async () => {
