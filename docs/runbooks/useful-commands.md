@@ -76,6 +76,14 @@ POSTGRES_HOST_PORT=5434 REDIS_HOST_PORT=6382 \
 TRADERTON_POSTGRES_HOST_PORT=5435 TRADERTON_REDIS_HOST_PORT=6381 \
 scripts/shell/ops/release-xstack.sh --tv <traderton-version> --hv <herobids-version>
 ```
+Refresh the browser versions in `config/browser-profiles.yaml` (the worker warns at startup when it is stale; see [configuration.md](../tech/configuration.md#configbrowser-profilesyaml))
+```sh
+pnpm --filter @herobids/scripts run update-browser-profiles                          # refresh and write the file
+pnpm --filter @herobids/scripts run update-browser-profiles -- --check               # no write; exit 1 if out of date
+pnpm --filter @herobids/scripts run update-browser-profiles -- --dry-run             # print the result
+pnpm --filter @herobids/scripts run update-browser-profiles -- --safari-version <x.y> # also update Safari profiles
+```
+Restart the worker afterwards; agents pick the new identity up on their next relaunch or update.
 
 ## staging|production
 

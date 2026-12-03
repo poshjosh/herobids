@@ -130,7 +130,7 @@ The workspace quota still applies on top of `webCache.sizeMb`: with the free and
 
 `read_document` shares the fetch cap. A PDF up to 2 MiB is now fetched. Memory used to extract text near that size is untested; check it in the staging soak.
 
-`browse_url`, `read_document` and `make_http_request` send the agent's browser identity (User-Agent and related headers) instead of a platform string. See [Browser identity](./browser-automation.md#browser-identity).
+`make_http_request` adds a default `User-Agent` and `Accept-Language` from the agent's browser identity, only when the agent did not set them. See [Browser identity](./browser-automation.md#browser-identity).
 
 ## Security notes
 

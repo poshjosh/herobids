@@ -61,30 +61,33 @@ Dynamic provider pricing is refreshed hourly into the `llm_pricing_snapshots` DB
 
 ### `config/browser-profiles.yaml`
 
-Curated browser identities for agent web tools. It is a separate file, like `providers.yaml`: it has its own loader and Zod schema and is not part of `AppConfigSchema`. The tools that use it are `browse_url`, `read_document`, `make_http_request` and `browse_interactive` (what each one sends: [Browser identity](agents/tools/browser-automation.md#browser-identity)).
+Curated browser identities for agent web tools. A separate file, like `providers.yaml`: own loader and Zod schema, not part of `AppConfigSchema`. What each tool sends: [Browser identity](agents/tools/browser-automation.md#browser-identity). Operator-owned fields: `id`, `weight` (relative selection weight), `browser` and `os` (used by the update script), `acceptLanguage`, `staleAfterDays`, and the optional flags `sendsFetchMetadata` (`false` = send no `Sec-Fetch-*` and no `Upgrade-Insecure-Requests`) and `sendsFetchUser` (`false` = omit only `Sec-Fetch-User`, as Safari does). Derived fields, rewritten by the update script: `userAgent`, `platform` (navigator.platform), `clientHints` and `reviewedAt`. Do not edit derived fields by hand.
 
-Each profile has an `id`, a `weight`, a `browser` (`chrome`, `edge`, `firefox` or `safari`), an `os` (`windows`, `macos` or `linux`), an `acceptLanguage`, a `userAgent`, a `platform` (`navigator.platform`) and, for Chromium browsers only, `clientHints`. Two optional flags, both default `true`, describe browser behavior: `sendsFetchMetadata` (`false` means no `Sec-Fetch-*` and no `Upgrade-Insecure-Requests`) and `sendsFetchUser` (`false` omits only `Sec-Fetch-User`, as Safari does). The default file has 7 desktop profiles.
+Selection: the worker picks one profile per agent with weighted rendezvous hashing (`selectBrowserProfile`, sha256 of `agentId:profileId`, no randomness). Each profile scores `-weight / ln(u)` and the highest score wins, so profiles win in proportion to `weight`. An agent keeps its profile across restarts and updates. When profiles or weights change, only the agents whose winner changes move (for example, adding a profile moves just the agents that now prefer it). Reordering profiles moves nobody. Renaming a profile `id` counts as removing it and adding a new one. Changing the algorithm or the hash input reassigns agents.
 
-How a profile is chosen: the worker picks one profile per agent by a weighted hash of `agentId` (`selectBrowserProfile`, sha256, no randomness). The same agent keeps the same profile across restarts and software updates while the file's profiles and weights do not change. Adding, removing, reordering or reweighting profiles can move many agents to another profile. Different agents spread over the set in proportion to `weight`.
+What reaches the agent: only the selected profile, as the container payload field `BROWSER_PROFILE_JSON`, without `weight`, `browser` and `os`. `BROWSER_PROFILE_JSON` is internal worker-to-agent transport, not an operator env var. There is no env override for the file or its values (the path comes from `MONOREPO_CONFIG_DIR`), so no `.env*` or `.example` entry exists. The worker reads the file once at startup, so a changed file takes effect after a worker restart, and an agent picks it up on its next relaunch or update, not live.
 
-What reaches the agent: only the selected profile, as the container payload field `BROWSER_PROFILE_JSON`, without `weight`, `browser` and `os`. The full file stays in the worker. `BROWSER_PROFILE_JSON` is internal worker-to-agent transport, not an operator env var. There is **no env override** for the file or its values (the path comes from `MONOREPO_CONFIG_DIR`, like `providers.yaml`), so no `.env*` or `.example` entry exists. An agent picks up a changed file on its next relaunch or update, not live.
+Validation, at worker start (a missing or invalid file stops the worker for every runtime backend, including `stub`):
+- `reviewedAt` (a real `YYYY-MM-DD` date) and `staleAfterDays` (positive integer) are required. Only the update script writes `staleAfterDays: 90`, when it creates the file or the key is missing. A hand-edited file without them stops the worker.
+- Profile `id`s are unique and there is at least one profile. `weight` is a positive integer up to 1000.
+- `clientHints` is required for `chrome` and `edge` and forbidden for `firefox` and `safari`.
+- `userAgent`, `acceptLanguage`, `platform` and the client-hint strings are header-safe: printable ASCII, no control characters, no leading or trailing whitespace.
+- Unknown keys are rejected, so a typo in an operator flag such as `sendsFetchMetdata` fails at startup instead of being ignored.
+- `sendsFetchMetadata` and `sendsFetchUser` are optional and default to `true`.
 
-Validation: the worker loads the file at start and fails fast when it is missing, unparseable or invalid (duplicate ids, no profiles, bad `weight`, malformed `clientHints`, a bad `reviewedAt` date).
+Startup logs: an info line `Browser profiles loaded` (profile count, `reviewedAt`), and warnings only, never a stop, for two cases. The file is stale when `reviewedAt` is more than `staleAfterDays` whole UTC days old (the time of day does not matter). A `reviewedAt` in the future gets its own warning, because it would hide staleness. Both warnings name the refresh command.
 
-Staleness: `reviewedAt` is a `YYYY-MM-DD` date. When it is more than `staleAfterDays` (default 90) days old, the worker logs a startup warning that names the refresh command. It is a warning only; the worker keeps running with the old versions.
-
-Refreshing versions (browser versions go out of date, and a User-Agent far behind the current release is a tell):
+Refreshing versions (a User-Agent far behind the current release is a tell):
 
 ```bash
 pnpm --filter @herobids/scripts run update-browser-profiles                          # refresh and write
 pnpm --filter @herobids/scripts run update-browser-profiles -- --check               # no write; exit 1 if out of date
 pnpm --filter @herobids/scripts run update-browser-profiles -- --dry-run             # print the resulting file
 pnpm --filter @herobids/scripts run update-browser-profiles -- --safari-version 26.1 # also update Safari profiles
+pnpm --filter @herobids/scripts run update-browser-profiles -- --file <path>         # use another file (default: config/browser-profiles.yaml)
 ```
 
-The script reads the current stable versions of Chrome, Edge and Firefox from their public version feeds and aborts without touching the file if any lookup fails. Safari has no public feed, so pass the current version with `--safari-version`. Without the flag, existing Safari profiles are left as they are and the script prints a note. Run `--help` for the full option list.
-
-Who owns which field: the operator owns `id`, `weight`, `browser`, `os`, `acceptLanguage`, `sendsFetchMetadata`, `sendsFetchUser` and `staleAfterDays`. The script owns the derived fields `userAgent`, `platform` and `clientHints`, plus `reviewedAt`. Do not edit derived fields by hand. The script keeps comments and operator edits to the owned fields.
+The script reads the current stable versions of Chrome, Edge and Firefox from their public feeds and aborts without touching the file if any lookup fails. Safari has no public feed, so pass its version with `--safari-version`; without the flag, existing Safari profiles are left as they are.
 
 ### `config/strategy-presets/*.yaml`
 

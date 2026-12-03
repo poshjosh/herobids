@@ -199,24 +199,44 @@ A structured HTTP client for calling external APIs. Gated behind the `system/web
 
 ## Browser identity
 
-Each agent has one browser identity profile: a User-Agent, `Accept-Language`, platform and, for Chromium browsers, client hints. The worker picks it by a weighted hash of `agentId` from [`config/browser-profiles.yaml`](../../configuration.md#configbrowser-profilesyaml) and forwards it to the container as `BROWSER_PROFILE_JSON`. The profile is not exposed to the agent as a tool option. Plan: `docs/features/2026/12/03/001-browser-identity-profiles/001-plan.md`.
+Each agent has one browser identity profile: a User-Agent, `Accept-Language`, platform and, for Chromium browsers, client hints. The worker picks it by a weighted rendezvous hash of `agentId` from [`config/browser-profiles.yaml`](../../configuration.md#configbrowser-profilesyaml) and forwards it to the container as `BROWSER_PROFILE_JSON`. The profile is not exposed to the agent as a tool option. Plan: `docs/features/2026/12/03/001-browser-identity-profiles/001-plan.md`.
 
 | Tool | What it sends |
 |---|---|
-| `browse_url` | `User-Agent`, `Accept-Language`, its own `Accept`, and for Chromium profiles `Sec-CH-UA`, `Sec-CH-UA-Mobile` and `Sec-CH-UA-Platform`. Unless the profile sets `sendsFetchMetadata: false` it also sends `Upgrade-Insecure-Requests`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Site`; `Sec-Fetch-User` is added too unless the profile sets `sendsFetchUser: false`. `Sec-Fetch-Site` is `none` on the first request, then `same-origin` on a redirect hop to the same origin and `cross-site` on a hop to another origin. Once a hop is cross-site, every later hop stays `cross-site`. A move between subdomains of one site counts as cross-site. |
-| `read_document` | The same headers, with `Accept: application/pdf,*/*;q=0.8` and `Sec-Fetch-Site: none`. It makes one request and rejects redirects. |
-| `make_http_request` | Only `User-Agent` and `Accept-Language`, and only when the agent did not set them (compared without regard to case). It never adds `Accept`, `Sec-CH-UA*`, `Sec-Fetch-*` or `Upgrade-Insecure-Requests`, because an API call is not a page load. On every redirect hop the profile values are applied again. On 301, 302 and 303 the agent's own headers are still dropped (they may carry credentials), so an agent-supplied `User-Agent` is replaced by the profile `User-Agent` from the first redirect hop on. On 307 and 308 the agent's headers are kept. |
-| `browse_interactive` | Once per new session, after the page, runtime and DOM domains are enabled and before the first navigation, a CDP `Emulation.setUserAgentOverride` call with the profile's `userAgent`, `acceptLanguage`, `platform` and, for Chromium profiles, `userAgentMetadata`. The request header, `navigator.userAgent`, `navigator.platform` and the `Sec-CH-UA*` hints then agree. A failed call is logged and the session continues with the browser default. For a Chromium profile the tool also calls `Browser.getVersion` and logs a warning when the browser's Chrome major version differs from the profile's. It only logs. |
+| `browse_url` | Profile `User-Agent`, `Accept-Language`, client hints (Chromium profiles) and `Sec-Fetch-*`, plus its own `Accept`. |
+| `read_document` | The same, with `Accept: application/pdf,*/*;q=0.8`. One request, redirects rejected. |
+| `make_http_request` | Profile `User-Agent` and `Accept-Language`, each only when the agent did not set it. |
+| `browse_interactive` | A CDP `Emulation.setUserAgentOverride` call once per new session. |
 | `search_web` | No change. The call goes to the search API, not to a target site. |
 | `agent-browser` CLI | Not covered. See [Known gap](#known-gap-no-browser-identity-profile). |
+
+`browse_url` and `read_document`:
+- Chromium profiles add `Sec-CH-UA`, `Sec-CH-UA-Mobile` and `Sec-CH-UA-Platform`.
+- Unless the profile sets `sendsFetchMetadata: false`, they also send `Upgrade-Insecure-Requests`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Site`. `Sec-Fetch-User` is added too unless the profile sets `sendsFetchUser: false`.
+- `Sec-Fetch-Site` is `none` on the first request, then `same-origin` on a redirect hop to the same origin (scheme, host, port) and `cross-site` on a hop to another origin. Once a hop is cross-site, every later hop of that navigation stays `cross-site`. A move between subdomains of one site counts as cross-site.
+
+`make_http_request`:
+- It never adds `Accept`, `Sec-CH-UA*`, `Sec-Fetch-*` or `Upgrade-Insecure-Requests`, because an API call is not a page load. The "did the agent set it" check ignores header-name case.
+- The profile values are applied again on every redirect hop.
+- On any redirect other than 307 or 308 the agent's own headers are dropped (they may carry credentials), so an agent-supplied `User-Agent` or `Accept-Language` is replaced by the profile value from the first redirect hop on. On 307 and 308 the agent's headers are kept.
+
+`browse_interactive`:
+- The override runs after the page, runtime and DOM domains are enabled and before the first navigation. It carries the profile's `userAgent`, `acceptLanguage`, `platform` and, for Chromium profiles, `userAgentMetadata`, so the request header, `navigator.userAgent`, `navigator.platform` and the `Sec-CH-UA*` hints agree. The call uses the default 10 s CDP timeout. A failed call is logged and the session continues with the browser default.
+- For a Chromium profile the tool then calls `Browser.getVersion` and logs a warning when the browser's Chrome major version differs from the profile's. This diagnostic has a 2 s timeout and never delays `open` beyond that. It only logs.
+- Chromium-only client hints are enforced by the profile schema: `clientHints` is required for Chrome and Edge profiles and rejected for Firefox and Safari profiles, so a Firefox or Safari profile sends no `Sec-CH-UA*`.
 
 Limits of `browse_interactive`:
 - The override applies to the one page target the session opened. Popups and new tabs opened by a page are not covered.
 - A Firefox or Safari profile sends no client hints, but the browser is Chrome, so a page may still read Chrome's `navigator.userAgentData`. This is not confirmed.
-- The override ends with the CDP socket. A new session starts without it until `open` applies it again.
+- The override lives on the CDP socket. Each new session applies it again on `open`.
 - It was checked against headless Chrome 156 only, not against a deployed Browserless pool. What a page sees in `navigator.userAgent` and `Sec-CH-UA*` there is not yet verified.
 
-Without a profile (`BROWSER_PROFILE_JSON` missing or invalid) the worker logs a warning and the tools send no identity. `browse_url` and `read_document` send only their own `Accept`, so the runtime's default `User-Agent` applies (Node's `fetch` default). `make_http_request` sends only the headers the agent set, with the same Node default. `browse_interactive` keeps the Browserless default. No tool falls back to an OpenAIdom string. The old `OpenAIdom-Agent/1.0` User-Agent was removed.
+Without a profile (`BROWSER_PROFILE_JSON` missing or invalid) the tools send no identity. The tool code inside the agent container logs a warning for this: once per process when the variable is absent, and once per distinct invalid value. The worker is not involved: it only warns at startup about a stale or future-dated `config/browser-profiles.yaml`, and it refuses to start on an invalid or missing file.
+- `browse_url` and `read_document` send only their own `Accept`, so the runtime's default `User-Agent` applies (Node's `fetch` default).
+- `make_http_request` sends only the headers the agent set, with the same Node default.
+- `browse_interactive` keeps the Browserless default.
+
+No tool falls back to an OpenAIdom string. The old `OpenAIdom-Agent/1.0` User-Agent was removed.
 
 ## Browser Session Cost Metering
 

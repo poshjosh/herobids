@@ -1,6 +1,6 @@
 # Implementation Plan: Browser Identity Profiles for Agent Web Tools
 
-Status: decisions confirmed by the owner (2026-12-03). Implementation is complete (W1 to W8) pending final review.
+Status: decisions confirmed by the owner (2026-12-03). Implementation (W1 to W8) and rework R1 to R6 are complete, pending the manual Browserless check (R7) and final review.
 
 ## 1. Problem and goal
 
@@ -25,7 +25,7 @@ Goal: every tool that talks to a third-party site presents one consistent, belie
 | D2 | How a profile is chosen | Random from the curated set, picked once per **agent** by a stable hash of `agentId` (weighted) | One identity across all tools for that agent. It stays the same across restarts and software updates, so a site the agent logged into does not see a new browser each time. Different agents still get different browsers. |
 | D3 | How the profile reaches the tools | The worker loads the file once, picks the agent's profile at launch, and forwards only that profile as `BROWSER_PROFILE_JSON` | The tools run inside the agent container. AGENTS/configuration rules say containers get only what they need through the container payload, not the whole operator config. |
 | D4 | Fallback if the payload is missing | Warn and continue with no identity override. `browse_url` and `read_document` then send only their own `Accept`, `make_http_request` sends only the agent's headers, and the runtime default User-Agent applies (Node's fetch default; the Browserless default for the browser). | A missing profile is sub-optimal, not unsafe. This matters during a rollout where an agent image is newer than the worker payload. This is not the previous behavior (`OpenAIdom-Agent/1.0`): never fall back to an OpenAIdom string. |
-| D5 | `make_http_request` | Add the profile UA and `Accept-Language` only when the agent did not set them. Do not add `Accept`. | It is an API client. A browser `Accept: text/html` could change content negotiation and make JSON APIs return HTML. The agent's explicit headers always win. |
+| D5 | `make_http_request` | Add the profile UA and `Accept-Language` only when the agent did not set them. Do not add `Accept`. On a redirect other than 307/308 the agent's own headers are dropped (they may carry credentials), so an agent-supplied `User-Agent` or `Accept-Language` is replaced by the profile values from the first hop on. The identity headers are re-applied on every hop. | It is an API client. A browser `Accept: text/html` could change content negotiation and make JSON APIs return HTML. The agent's explicit headers win on the first request. |
 | D6 | `browse_interactive` | Apply the profile through CDP `Emulation.setUserAgentOverride` (UA, `acceptLanguage`, `platform`, `userAgentMetadata`) before the first navigation | Changes the UA header, `navigator.userAgent`, `navigator.platform` and the `Sec-CH-UA*` hints together. A UA string alone is easy to catch because the hints and `navigator.platform` would disagree with it. |
 | D7 | New env var | None | The file path comes from `MONOREPO_CONFIG_DIR`, like `providers.yaml`. No env override is justified, so no `.example` file changes. |
 | D8 | Selection scope (owner decision) | **Per agent**, not per runtime session | Confirmed in section 9, question 1. |
@@ -101,7 +101,7 @@ What it does:
 - Safari has no public version feed. Without `--safari-version` the script leaves existing Safari profiles as they are and prints a note. When the Safari profile is created for the first time, the flag is required.
 - Writes atomically (temp file, then rename).
 
-Staleness warning (section 4.2): the worker's startup log names this command, for example `config/browser-profiles.yaml was last reviewed 2026-12-03 (limit 90 days). Run: pnpm --filter @herobids/scripts run update-browser-profiles`.
+Staleness warning (section 4.2): the stale check counts whole UTC days (the time of day does not matter), and a `reviewedAt` in the future produces its own startup warning. The startup log names this command, for example `config/browser-profiles.yaml was last reviewed 2026-12-03 (limit 90 days). Run: pnpm --filter @herobids/scripts run update-browser-profiles`.
 
 Static values the script does not fetch (OS version in client hints, CPU architecture) live in one table at the top of the script. Review them if the OS landscape changes.
 
@@ -111,14 +111,14 @@ Tested manually on 2026-12-03 against a temp file: creates the file; a second `-
 
 ### 4.1 Domain (`packages/domain`)
 
-- `src/models/browser-profiles.ts` (new): Zod schemas `BrowserProfileSchema`, `BrowserProfilesYamlSchema` and types. Validation: unique `id`, `weight` is a positive int, at least one profile, `browser` and `os` enums, `clientHints` optional (brands, fullVersionList, platform, platformVersion, architecture, bitness, mobile, model, wow64), `sendsFetchMetadata` and `sendsFetchUser` optional booleans defaulting to true, `reviewedAt` a `YYYY-MM-DD` string, `staleAfterDays` a positive int.
+- `src/models/browser-profiles.ts` (new): Zod schemas `BrowserProfileSchema`, `BrowserProfilesYamlSchema` and types. Validation: unique `id`, `weight` is a positive int up to 1000, at least one profile, `browser` and `os` enums, `clientHints` (brands, fullVersionList, platform, platformVersion, architecture, bitness, mobile, model, wow64) required for chrome and edge and forbidden for firefox and safari, `userAgent`, `acceptLanguage`, `platform` and the client-hint strings header-safe (printable ASCII, no control characters, no leading or trailing whitespace), unknown keys rejected in the operator file (the forwarded payload strips them instead), `sendsFetchMetadata` and `sendsFetchUser` optional booleans defaulting to true, `reviewedAt` a real `YYYY-MM-DD` date, `staleAfterDays` a positive int.
 - `src/config/load-browser-profiles.ts` (new): `loadBrowserProfilesConfig(path)`, same shape as `loadProvidersConfig` (`readFileSync`, `parseYaml`, `Schema.parse`). Exported through its own subpath `@herobids/domain/config/load-browser-profiles`, the same pattern as `load-providers`.
-- `src/models/browser-profiles.ts`: pure `selectBrowserProfile(profiles, agentId)`. It hashes `agentId` with sha256, maps the hash into the weighted range and returns the profile. Deterministic, no `Math.random`.
-- `src/models/browser-profiles.ts`: `isBrowserProfilesStale(config, now)` for the startup warning. The forwarded profile (`BROWSER_PROFILE_JSON`) carries the fields the tools use and omits `weight`, `browser` and `os`.
+- `src/models/browser-profiles.ts`: pure `selectBrowserProfile(profiles, agentId)`, weighted rendezvous hashing. Each profile scores `-weight / ln(u)`, where `u` comes from sha256 of `agentId:profileId`, and the highest score wins. Deterministic, no `Math.random`, independent of profile order. Editing profiles or weights moves only the agents whose winner changes.
+- `src/models/browser-profiles.ts`: `isBrowserProfilesStale(config, now)` for the startup warning (whole UTC days), and `isBrowserProfilesReviewedInFuture(config, now)` for the future-date warning. The forwarded profile (`BROWSER_PROFILE_JSON`) carries the fields the tools use and omits `weight`, `browser` and `os`.
 
 ### 4.2 Worker launch path (`apps/worker`)
 
-- `src/index.ts`: load `browser-profiles.yaml` next to `providers.yaml` (`resolve(MONOREPO_CONFIG_DIR, 'browser-profiles.yaml')`). Fail fast on parse or validation errors, per "validate at config load". Log a warning when stale. The message names the update script (section 3.1). Pass the loaded config into the Docker manager config and the Nomad/runtime-lifecycle config.
+- `src/index.ts`: load `browser-profiles.yaml` next to `providers.yaml` (`resolve(MONOREPO_CONFIG_DIR, 'browser-profiles.yaml')`). Fail fast on parse or validation errors, per "validate at config load". Log a warning when stale (whole UTC days) and a separate warning when `reviewedAt` is in the future. Both messages name the update script (section 3.1). Pass the loaded config into the Docker manager config and the Nomad/runtime-lifecycle config.
 - `src/agents/runtime-lifecycle.ts` (`buildAgentEnv`): add `browserProfiles` to `AgentEnvConfig`. When present, set `envOut['BROWSER_PROFILE_JSON'] = JSON.stringify(selectBrowserProfile(profiles, agentId))`. `agentId` is already a parameter.
 - `src/agents/docker-agent-manager.ts` (env array, ~L326): add the same entry beside `EXTERNAL_BACKEND_CONFIG_JSON`. Use one shared helper so the Docker and Nomad paths cannot drift.
 - `docker-compose.yaml`: no change. `BROWSER_PROFILE_JSON` is an internal container payload field and must not appear there.
@@ -128,7 +128,7 @@ Tested manually on 2026-12-03 against a temp file: creates the file; a second `-
 - Reads and Zod-parses `BROWSER_PROFILE_JSON` lazily at call time, like `file-limits.ts`, so tests can override the env.
 - `getBrowserProfile(): BrowserProfile | undefined`. Logs a single warning when it is absent (D4).
 - `buildNavigationHeaders(profile, { accept, fetchSite })`: returns `User-Agent`, `Accept-Language`, the per-tool `Accept`, and `Sec-CH-UA`, `Sec-CH-UA-Mobile`, `Sec-CH-UA-Platform` for Chromium profiles only. When the profile's `sendsFetchMetadata` is not false it also returns `Upgrade-Insecure-Requests: 1`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate`, `Sec-Fetch-User: ?1` (skipped when `sendsFetchUser` is false) and `Sec-Fetch-Site` set from `fetchSite`.
-- `fetchSite` is `none` on the first request (as if the user typed the URL). On a redirect hop it is `same-origin` when the host is unchanged and `cross-site` when it changes. Same-site subdomain cases are approximated as `cross-site` in the first version.
+- `fetchSite` is `none` on the first request (as if the user typed the URL). On a redirect hop it is `same-origin` when the origin (scheme, host, port) is unchanged and `cross-site` when it changes. Once a hop is cross-site, later hops of the same navigation stay `cross-site`. Same-site subdomain cases are approximated as `cross-site` in the first version.
 - `applyDefaultIdentityHeaders(profile, headers)`: for `make_http_request`. Adds `User-Agent` and `Accept-Language` only when the caller has not set them (case-insensitive check).
 
 ### 4.4 Tools
@@ -358,7 +358,7 @@ Order matters: R2 before R3, so the golden tests use the final schema. Each item
 | R3 | `selectBrowserProfile`: weighted rendezvous hashing (score from sha256 of `agentId:profileId`, `score = -weight / ln(u)`, highest score wins, equivalent to the lowest `-ln(u) / weight`), so editing profiles or weights moves only the agents whose winner changed. Golden tests pinning several agent ids to profile ids, a test that adding a profile moves only a small share of agents, and a test that weights are respected. Update the docs sentence that states the old limitation. Also name the hash constants and remove the unreachable throw (moved here from R2). | Final review Medium #3, W1 #1, #2, #8 | DONE |
 | R4 | Wiring: make `browserProfiles` required in `AgentEnvConfig` (compile error if `index.ts` drops it); `AgentRuntimeLauncher` tests that `launch()` and `buildCandidateConfig()` output `BROWSER_PROFILE_JSON` equal to `toForwardedBrowserProfile(selectBrowserProfile(...))`; decode-and-compare assertion in the Docker manager parity test; one shared test fixture instead of three copies; startup info log with the number of profiles loaded; move the misplaced banner comment in `docker-agent-manager.test.ts`. | Final review Medium #6, #7; W2 #1 to #3 | DONE |
 | R5 | `browse_interactive`: call `Browser.getVersion` with a short timeout (about 2000 ms) so the diagnostic cannot delay `open`; fake-timer test where a method never replies (`open` still succeeds, session kept); assert `Browser.getVersion` is sent when majors match and cover a reply with no `product`; full-sequence ordering assertion; comment on the spread in `browser.ts`; clear `BROWSER_PROFILE_JSON` in the file-level `beforeEach`. | Final review Medium #8; W6 #1 to #4, #7 | DONE |
-| R6 | Documentation: fix every inaccuracy listed under W8 (who logs the missing-payload warning, `staleAfterDays` has no schema default, the container-payload sentence, the CHANGELOG bullets, `file-tools.md`, the CDP override sentence, 301/302/303 wording); add `update-browser-profiles` to `docs/runbooks/useful-commands.md`; correct plan 4.3 to say `resolveFetchSite` compares origin; record the D5 note about agent-supplied headers on redirect hops in D5; update the docs that described the old selection limitation after R3. | Final review Medium #9, Low #12 to #14, #17; W8 #1 to #12 | PENDING |
+| R6 | Documentation: fix every inaccuracy listed under W8 (who logs the missing-payload warning, `staleAfterDays` has no schema default, the container-payload sentence, the CHANGELOG bullets, `file-tools.md`, the CDP override sentence, 301/302/303 wording); add `update-browser-profiles` to `docs/runbooks/useful-commands.md`; correct plan 4.3 to say `resolveFetchSite` compares origin; record the D5 note about agent-supplied headers on redirect hops in D5; update the docs that described the old selection limitation after R3. | Final review Medium #9, Low #12 to #14, #17; W8 #1 to #12 | DONE |
 | R7 | Manual verification against a real Browserless (section 7, last bullet; section 8 step 4): run a Browserless container and a local echo server, exercise `browse_interactive` (UA, `navigator.platform`, `Sec-CH-UA*`, `Browser.getVersion` on the proxied page endpoint), `browse_url`, `read_document` and `make_http_request` with one profile, and record the result in the plan. Runs after R1 to R6 so it tests the final code. | Final review High #1; W6 #8 | PENDING |
 
 ### R1: Test decoupling
@@ -412,4 +412,14 @@ Low:
 3. The fake-timer test does not assert that no timer is left over (`expect(vi.getTimerCount()).toBe(0)`).
 4. Existing gap, not touched: if `ws.send` throws synchronously inside `CdpClient.send`, the pending entry and timer stay until the timeout fires.
 5. W6 items #1 to #4 and #7 are resolved by R5; #5, #6 and #8 remain open (docs, mismatch-warning dedupe, real Browserless in R7).
+
+### R6: Documentation fixes
+
+Low:
+1. Hetzner deploy scripts and CI were not checked for shipping `config/browser-profiles.yaml` (only the root and worker Dockerfiles, which copy `/app/config`). The worker now stops at startup if the file is missing. Confirm before the next deploy.
+2. `docs/tech/agents/tools/browser-automation.md`: the "Chromium-only client hints are enforced" bullet sits under `browse_interactive` but applies to all tools (enforced at worker start on the operator file); the `browse_url` table cell does not mention the `sendsFetchMetadata: false` condition; "the worker is not involved" is ambiguous (say "the worker process").
+3. `docs/tech/agents/tools/file-tools.md` (~L133): "only when the agent did not set them" omits that after a non-307/308 redirect the profile values replace the agent's.
+4. `docs/best-practices/configuration.md` file tree: the new line breaks the arrow column.
+5. The CHANGELOG entry no longer names the refresh script or the stale warning (they are in `docs/tech/configuration.md` and the runbook).
+6. Applied from the review: operator-owned and derived field list and the flag semantics restored in `docs/tech/configuration.md`; "restart the worker" added to the refresh text and the runbook (per-line comments added); "reassigns agents"; "weighted rendezvous hash" wording in the two docs that said "weighted hash".
 
