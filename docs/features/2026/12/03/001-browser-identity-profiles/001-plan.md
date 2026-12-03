@@ -214,7 +214,7 @@ The update script (section 3.1) is already implemented and committed. The items 
 | W1 | Domain: Zod schemas, `loadBrowserProfilesConfig`, `selectBrowserProfile`, `isBrowserProfilesStale`, exports. Generate and commit `config/browser-profiles.yaml` by running the update script (`--safari-version` is needed for Safari). Unit tests. | 3, 3.1, 4.1, 7 | DONE |
 | W2 | Worker launch path: load the file in `apps/worker/src/index.ts` (fail fast, stale warning naming the script), shared helper, `BROWSER_PROFILE_JSON` in `buildAgentEnv` and the Docker manager. Tests. | 4.2, 7 | DONE |
 | W3 | Agent-side module `apps/worker/src/tools/browser-profile.ts`: `getBrowserProfile`, `buildNavigationHeaders`, `applyDefaultIdentityHeaders`. Tests. | 4.3, 7 | DONE |
-| W4 | `browse_url` and `read_document` use the profile (UA, `Accept-Language`, client hints, `Sec-Fetch-*`), `fetchSite` per redirect hop. Remove `OpenAIdom-Agent/1.0`. Tests. | 4.4, 7 | PENDING |
+| W4 | `browse_url` and `read_document` use the profile (UA, `Accept-Language`, client hints, `Sec-Fetch-*`), `fetchSite` per redirect hop. Remove `OpenAIdom-Agent/1.0`. Tests. | 4.4, 7 | DONE |
 | W5 | `make_http_request`: default UA and `Accept-Language` only when absent, re-applied on redirect hops, no `Accept` added. Tests. | 4.4, 7 | PENDING |
 | W6 | `browse_interactive`: `Emulation.setUserAgentOverride` before the first navigation (warn-and-continue), `Browser.getVersion` major-version mismatch warning. Tests with a CDP stub. | 4.4, 5, 7 | PENDING |
 | W7 | `agent-browser` spike: check whether `agent-browser@0.14.0` supports a UA over CDP. Implement through the entrypoint if it does; otherwise document the gap (D10). | 4.5 | PENDING |
@@ -269,4 +269,14 @@ Low:
 6. `buildNavigationHeaders` emits mixed-case header names. Use one casing convention if W4 merges header sources.
 7. Test gaps: invalid value followed by a valid one in the same module instance, empty-string env value, `fetchSite: 'same-origin'` pass-through.
 8. `resolveFetchSite` cannot return `same-site` (`example.com` to `www.example.com` is `cross-site`). Accepted approximation in section 4.3.
+
+### W4: `browse_url` and `read_document`
+
+Low:
+1. No test for a throwing `fetch` (invalid header value). Today a `TypeError` is caught by the existing outer catch and returned as a non-fault, non-retryable failure; the failure is permanent for that agent. Better fixed by the header-safe schema refinement (W3 issue 4).
+2. D4 says the no-profile fallback is "current behavior", but the previous behavior was `OpenAIdom-Agent/1.0`. With no profile the tools now send only `Accept` (Node's fetch then sends its own default User-Agent). This follows "never fall back to an OpenAIdom string"; reword D4 and the CHANGELOG entry (W8).
+3. Two "no OpenAIdom" assertions in `web-access.test.ts` (~L712, ~L801) can never fail because the fixture has no such string. Assert the exact fixture UA instead.
+4. Sticky-logic test gaps: same-origin hop then cross-site hop, and cross-site hop then a hop back to the original origin.
+5. Cosmetic: the redirect loop uses `hopFetchSite`, `chainIsCrossSite ||=` and a ternary; a single `fetchSite` variable would be simpler.
+6. `read_document` hardcodes `fetchSite: 'none'` (it rejects redirects). Revisit if it ever follows redirects.
 

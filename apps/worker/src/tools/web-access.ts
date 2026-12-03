@@ -12,6 +12,7 @@ import { countCodePoints, sliceCodePoints } from './file-text.js';
 import { limitTooLarge, readFilePagedHint } from './file-messages.js';
 import { toolUse } from './tool-signature.js';
 import { saveToWebCache } from './web-cache.js';
+import { buildNavigationHeaders, getBrowserProfile, resolveFetchSite } from './browser-profile.js';
 
 // @mozilla/readability is CJS-only — use createRequire to load from ESM.
 const _require = createRequire(import.meta.url);
@@ -339,9 +340,18 @@ const browseUrlTool: AgentTool = {
       try {
         // Follow redirects up to maxRedirects hops, re-validating SSRF on each hop.
         let hops = 0;
+        const profile = getBrowserProfile();
+        let previousUrl: string | undefined;
+        // Browsers judge Sec-Fetch-Site over the whole redirect chain: once cross-site, always cross-site.
+        let chainIsCrossSite = false;
         while (true) {
+          const hopFetchSite = resolveFetchSite(previousUrl, currentUrl);
+          chainIsCrossSite ||= hopFetchSite === 'cross-site';
           response = await fetch(currentUrl, {
-            headers: { 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'User-Agent': 'OpenAIdom-Agent/1.0' },
+            headers: buildNavigationHeaders(profile, {
+              accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              fetchSite: chainIsCrossSite ? 'cross-site' : hopFetchSite,
+            }),
             redirect: 'manual',
             signal: controller.signal,
           });
@@ -376,6 +386,7 @@ const browseUrlTool: AgentTool = {
             return nonFaultError(`browse_url blocked redirect: hostname '${dest.hostname}' resolves to a private or reserved IP address`);
           }
 
+          previousUrl = currentUrl;
           currentUrl = dest.toString();
           hops++;
         }
@@ -600,7 +611,11 @@ const readDocumentTool: AgentTool = {
       let response: Response;
       try {
         response = await fetch(url, {
-          headers: { 'Accept': 'application/pdf,*/*;q=0.8', 'User-Agent': 'OpenAIdom-Agent/1.0' },
+          // Single request (redirects are blocked below), so this is always a direct navigation.
+          headers: buildNavigationHeaders(getBrowserProfile(), {
+            accept: 'application/pdf,*/*;q=0.8',
+            fetchSite: 'none',
+          }),
           redirect: 'manual',
           signal: controller.signal,
         });

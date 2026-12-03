@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import type { ToolContext } from '@herobids/domain';
+import type { ForwardedBrowserProfile, ToolContext } from '@herobids/domain';
 
 // Mock DNS resolution so tests do not make real network calls.
 vi.mock('node:dns/promises', () => ({
@@ -584,5 +584,241 @@ describe('read_document', () => {
     expect(result.error).not.toContain('[object Object]');
     expect(result.retryable).toBe(false);
     expect(result.fault).toBe(false);
+  });
+});
+
+// --- browser identity headers (browse_url, read_document) ---
+
+describe('browser identity headers', () => {
+  const HTML_ACCEPT = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+  const PDF_ACCEPT = 'application/pdf,*/*;q=0.8';
+  const originalProfileEnv = process.env['BROWSER_PROFILE_JSON'];
+
+  const CHROMIUM_PROFILE: ForwardedBrowserProfile = {
+    id: 'test-chromium',
+    userAgent: 'Mozilla/5.0 (TestOS) TestKit/1.0 (KHTML, like Gecko) Chrome/1.0.0.0 Safari/537.36',
+    platform: 'TestPlatform',
+    acceptLanguage: 'en-GB,en;q=0.8',
+    sendsFetchMetadata: true,
+    sendsFetchUser: true,
+    clientHints: {
+      brands: [
+        { brand: 'Chromium', version: '1' },
+        { brand: 'Not/A)Brand', version: '8' },
+      ],
+      fullVersionList: [
+        { brand: 'Chromium', version: '1.0.0.0' },
+        { brand: 'Not/A)Brand', version: '8.0.0.0' },
+      ],
+      platform: 'TestOS',
+      platformVersion: '1.0.0',
+      architecture: 'x86',
+      bitness: '64',
+      mobile: false,
+      model: '',
+      wow64: false,
+    },
+  };
+
+  const { clientHints: _clientHints, ...GECKO_PROFILE_BASE } = CHROMIUM_PROFILE;
+  const GECKO_PROFILE: ForwardedBrowserProfile = {
+    ...GECKO_PROFILE_BASE,
+    id: 'test-gecko',
+    userAgent: 'Mozilla/5.0 (TestOS; rv:1.0) Gecko/20100101 Firefox/1.0',
+  };
+
+  function useProfile(profile: ForwardedBrowserProfile | undefined): void {
+    if (profile) process.env['BROWSER_PROFILE_JSON'] = JSON.stringify(profile);
+    else delete process.env['BROWSER_PROFILE_JSON'];
+  }
+
+  function redirectResponse(location: string) {
+    return {
+      ok: false,
+      status: 302,
+      headers: { get: (name: string) => (name === 'location' ? location : null) },
+      body: null,
+    };
+  }
+
+  function htmlResponse() {
+    const bytes = new TextEncoder().encode(SAMPLE_HTML);
+    let sent = false;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (name: string) => (name === 'content-type' ? 'text/html' : null) },
+      body: {
+        getReader: () => ({
+          read: vi.fn(async () => {
+            if (sent) return { done: true, value: undefined };
+            sent = true;
+            return { done: false, value: bytes };
+          }),
+          cancel: vi.fn(async () => undefined),
+        }),
+      },
+    };
+  }
+
+  /** Runs browse_url against the given fetch responses and returns the request headers per call. */
+  async function browseWith(responses: unknown[], url: string): Promise<Record<string, string>[]> {
+    const fetchMock = vi.fn();
+    for (const response of responses) fetchMock.mockResolvedValueOnce(response);
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await browseUrlTool.execute({ url }, makeContext({ capabilityEngine: makeCapabilityEngine() }));
+    expect(result.success).toBe(true);
+    return fetchMock.mock.calls.map((call) => (call[1] as { headers: Record<string, string> }).headers);
+  }
+
+  async function readDocumentHeaders(): Promise<Record<string, string>> {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response('x', { status: 200, headers: { 'Content-Type': 'application/pdf' } }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    await readDocumentTool.execute({ url: 'https://example.com/doc.pdf' }, makeContext());
+    return (fetchMock.mock.calls[0]![1] as { headers: Record<string, string> }).headers;
+  }
+
+  beforeEach(() => {
+    vi.mocked(resolve4).mockResolvedValue(['93.184.216.34']);
+    vi.mocked(resolve6).mockResolvedValue([]);
+    useProfile(CHROMIUM_PROFILE);
+  });
+
+  afterEach(() => {
+    if (originalProfileEnv === undefined) delete process.env['BROWSER_PROFILE_JSON'];
+    else process.env['BROWSER_PROFILE_JSON'] = originalProfileEnv;
+  });
+
+  describe('browse_url', () => {
+    it('sends the profile identity and no OpenAIdom string', async () => {
+      const [headers] = await browseWith([htmlResponse()], 'https://example.com/page');
+
+      expect(headers).toMatchObject({
+        'User-Agent': CHROMIUM_PROFILE.userAgent,
+        'Accept-Language': CHROMIUM_PROFILE.acceptLanguage,
+        Accept: HTML_ACCEPT,
+        'Sec-CH-UA': '"Chromium";v="1", "Not/A)Brand";v="8"',
+        'Sec-CH-UA-Mobile': '?0',
+        'Sec-CH-UA-Platform': '"TestOS"',
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-User': '?1',
+        'Upgrade-Insecure-Requests': '1',
+      });
+      expect(JSON.stringify(headers)).not.toContain('OpenAIdom');
+    });
+
+    it('sends Sec-Fetch-Site none on the first request', async () => {
+      const [headers] = await browseWith([htmlResponse()], 'https://example.com/page');
+
+      expect(headers?.['Sec-Fetch-Site']).toBe('none');
+    });
+
+    it('sends same-origin after a same-origin redirect when no cross-site hop happened', async () => {
+      const calls = await browseWith(
+        [redirectResponse('https://example.com/final'), htmlResponse()],
+        'https://example.com/moved',
+      );
+
+      expect(calls.map((h) => h['Sec-Fetch-Site'])).toEqual(['none', 'same-origin']);
+    });
+
+    it('sends cross-site after a redirect to another host and keeps it on a later same-host hop', async () => {
+      const calls = await browseWith(
+        [
+          redirectResponse('https://other.example.net/landing'),
+          redirectResponse('https://other.example.net/final'),
+          htmlResponse(),
+        ],
+        'https://example.com/moved',
+      );
+
+      expect(calls.map((h) => h['Sec-Fetch-Site'])).toEqual(['none', 'cross-site', 'cross-site']);
+    });
+
+    it('sends no Sec-Fetch-* and no Upgrade-Insecure-Requests when the profile does not send fetch metadata', async () => {
+      useProfile({ ...CHROMIUM_PROFILE, sendsFetchMetadata: false });
+
+      const [headers] = await browseWith([htmlResponse()], 'https://example.com/page');
+
+      const names = Object.keys(headers!);
+      expect(names.filter((name) => name.startsWith('Sec-Fetch-'))).toEqual([]);
+      expect(names).not.toContain('Upgrade-Insecure-Requests');
+      expect(headers?.['User-Agent']).toBe(CHROMIUM_PROFILE.userAgent);
+    });
+
+    it('omits only Sec-Fetch-User when the profile does not send it', async () => {
+      useProfile({ ...CHROMIUM_PROFILE, sendsFetchUser: false });
+
+      const [headers] = await browseWith([htmlResponse()], 'https://example.com/page');
+
+      expect(headers).not.toHaveProperty('Sec-Fetch-User');
+      expect(headers).toHaveProperty('Sec-Fetch-Site', 'none');
+      expect(headers).toHaveProperty('Sec-Fetch-Mode', 'navigate');
+      expect(headers).toHaveProperty('Upgrade-Insecure-Requests', '1');
+    });
+
+    it('sends no Sec-CH-UA headers for a profile without client hints', async () => {
+      useProfile(GECKO_PROFILE);
+
+      const [headers] = await browseWith([htmlResponse()], 'https://example.com/page');
+
+      expect(Object.keys(headers!).filter((name) => name.startsWith('Sec-CH-UA'))).toEqual([]);
+      expect(headers?.['User-Agent']).toBe(GECKO_PROFILE.userAgent);
+    });
+
+    it('sends only Accept when no browser profile is configured', async () => {
+      useProfile(undefined);
+
+      const calls = await browseWith(
+        [redirectResponse('https://other.example.net/final'), htmlResponse()],
+        'https://example.com/moved',
+      );
+
+      expect(calls).toEqual([{ Accept: HTML_ACCEPT }, { Accept: HTML_ACCEPT }]);
+    });
+  });
+
+  describe('read_document', () => {
+    it('sends the profile identity as a direct navigation and no OpenAIdom string', async () => {
+      const headers = await readDocumentHeaders();
+
+      expect(headers).toMatchObject({
+        'User-Agent': CHROMIUM_PROFILE.userAgent,
+        'Accept-Language': CHROMIUM_PROFILE.acceptLanguage,
+        Accept: PDF_ACCEPT,
+        'Sec-CH-UA-Platform': '"TestOS"',
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'none',
+        'Upgrade-Insecure-Requests': '1',
+      });
+      expect(JSON.stringify(headers)).not.toContain('OpenAIdom');
+    });
+
+    it('sends no Sec-Fetch-* when the profile does not send fetch metadata', async () => {
+      useProfile({ ...CHROMIUM_PROFILE, sendsFetchMetadata: false });
+
+      const headers = await readDocumentHeaders();
+
+      expect(Object.keys(headers).filter((name) => name.startsWith('Sec-Fetch-'))).toEqual([]);
+      expect(headers).not.toHaveProperty('Upgrade-Insecure-Requests');
+    });
+
+    it('sends no Sec-CH-UA headers for a profile without client hints', async () => {
+      useProfile(GECKO_PROFILE);
+
+      const headers = await readDocumentHeaders();
+
+      expect(Object.keys(headers).filter((name) => name.startsWith('Sec-CH-UA'))).toEqual([]);
+    });
+
+    it('sends only Accept when no browser profile is configured', async () => {
+      useProfile(undefined);
+
+      expect(await readDocumentHeaders()).toEqual({ Accept: PDF_ACCEPT });
+    });
   });
 });
