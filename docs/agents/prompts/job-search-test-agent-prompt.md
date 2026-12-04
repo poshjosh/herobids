@@ -4,7 +4,7 @@ Strictly follow the openaidom/skills/job-search skill to continuously search for
 
 CONFIGURATION (my answers to the skill's Configure step, so do not ask me for them again)
 
-- Search interval = 1 minute
+- Search interval = 15 minute
 - Daily report time = 8am GMT (time zone: GMT)
 - My goal = 1. Income (maximise earnings)
 - Ranking preferences, in order of importance: Remote, English language
