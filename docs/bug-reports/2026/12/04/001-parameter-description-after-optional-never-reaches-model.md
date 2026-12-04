@@ -1,6 +1,6 @@
 # Bug 001 — A parameter description written after `.optional()` never reaches the model
 
-- **Status:** Open
+- **Status:** Fixed (2026-12-04; the fix is in the working tree, **commit pending**, nothing committed). See [Resolution](#resolution).
 - **Severity:** Medium (silent loss of authored documentation; no crash, no wrong result by itself)
 - **Date:** 2026-12-04
 - **Found by:** skill harness plan 006 (finding F1, [plan 006 section 4](../../../../features/2026/12/04/001-skill-harness/006-tool-usage-in-tool-descriptions.md)); counts re-measured for this report on `HEAD` `65d46761`.
@@ -156,6 +156,84 @@ A worker test (next to `tool-usage-checklist.test.ts`) that builds `createToolRe
 - **Rollout.** Ship (a) as one change in one function, with an evaluation of the job-search test agent (roadmap section 8.1, same model and interval) and one agent that uses the trading and the browser tools, before and after; compare tool errors (eval E4) and input tokens per call (T5, reported). Revert is one function. Rebuild the agent image: the worker code is part of it.
 - **Provider limits.** No schema size cap exists in the code, and an OpenAI-direct provider's limit was not checked (as for plan 006 description length).
 
+## Resolution
+
+Fixed on 2026-12-04 on `HEAD` `93f18c0b` (uncommitted). Fix option (a), preceded by the guard test of option (c).
+
+### What was done
+
+1. **Guard test first** (`apps/worker/src/tools/tool-schema-descriptions.test.ts`). It builds `createToolRegistry()`, walks every tool's `parametersSchema` (wrappers, nested objects, arrays of objects) and checks the emitted `parameters`. On the old code it failed on exactly the numbers of this report: **90 parameters** with no description in the schema and **21** with the description twice. It also holds the minimal reproduction (`a` to `e`, plus nested, array, default and re-described cases) with exact expected JSON.
+2. **Root cause fixed in one place, `convertZodToJsonSchema`** (`apps/worker/src/tools/registry.ts`), with two `zod-to-json-schema` hooks:
+   - `override` on every `ZodObject` definition: a field that is `ZodOptional` with its own description gets that description moved onto its inner type, and the object is parsed with the patched shape. This runs before the library drops the wrapper, so it works for any depth (nested objects, array items) and for every future tool. The Zod schema used to validate calls is never touched.
+   - `postProcess` on `ZodNullable` definitions: the nullable wrapper that the library adds to an optional field copies the description, so a constrained type had it on the `anyOf` member and on the property. The member's copy is removed, the property's stays. This also removes the 21 duplicates.
+3. **Provider paths unchanged.** `packages/llm/src/llm-provider.ts` passes `tool.inputSchema` through as OpenAI `parameters` and Anthropic `input_schema` with no normalisation and no `strict` mode, so nothing there depends on description placement; only `description` keys differ and `description` is a plain annotation in both.
+4. **The schema accepts exactly what it accepted.** Two checks:
+   - A committed test (`moving descriptions does not change what a tool schema accepts`, one case per registered tool, 87) compares `convertZodToJsonSchema(schema)` with the plain `zodToJsonSchema` output run through the same `finalizeJsonSchema` steps (required list, Draft 7 bounds), with every string `description` key removed from both. This needs `finalizeJsonSchema`, which was split out of `convertZodToJsonSchema` and is exported for that test only.
+   - A one-off comparison of the complete emitted schemas of all 87 tools before (`HEAD`) and after, descriptions removed: **0 structural differences**.
+5. **Descriptions reviewed** (below); wrong ones corrected; a fact now stated in a parameter description was removed from the tool description (one copy). `tool-usage-checklist.test.ts` stays green; the rows that pointed at a removed sentence now point at the parameter description.
+
+### Deviation from the recommended order
+
+The report recommended (c): fix call sites by tool group first (b), then (a). I wrote the guard test first, as recommended, but did **not** do the call-site step: with the fix in `convertZodToJsonSchema` all 90 sites (and nested ones) are covered without edits, so the baseline list that (b) needed was never required and the guard test runs with an empty allowlist from the start. Result: one change in one function instead of 90 edits, and the same guard. The only change outside `registry.ts` beyond description text is the test that needs `finalizeJsonSchema`.
+
+### Measurements
+
+Method: a throwaway script (`createToolRegistry().getDefinitions()`, not committed) that sums name + description + `JSON.stringify(inputSchema)` per tool, on `HEAD` and on the working tree. Token estimates use four characters a token (as elsewhere in this report); they are estimates, not provider counts.
+
+| | Before (`HEAD`) | Fix only | Fix and description review (final) |
+|---|---|---|---|
+| All 87 tools, characters | 73,310 | 80,028 (+6,718) | **79,269 (+5,959, +8.1%, about +1,490 tokens)** |
+| Job-search test agent's 43 visible tools, characters | 29,717 | 32,284 (+2,567) | **31,668 (+1,951, +6.6%, about +490 tokens per model call)** |
+| Parameter descriptions delivered, of 201 in source (all tools) | 111 | 201 | 201 |
+| Same, in the 43 visible tools | | 28 more | 28 more |
+| `description` keys in the emitted schemas, all tools | 134 | 203 (+90 delivered, 21 repeats removed) | 203 |
+| Same, in the 43 visible tools | 51 | 75 | 75 |
+| Tool `description` text, all tools / visible tools | 25,358 / 12,082 | same | 24,182 / 11,528 (-1,176 / -554) |
+
+The gain from removing the 21 duplicates is 1,867 characters, as the report estimated; the 90 new descriptions add 7,360 characters of text (the report's figure), so the description text in the schemas grows by a net 5,493 characters (10,622 to 16,115) plus the JSON keys; the review then took 1,176 characters out of 14 tool descriptions. Net per call for the job-search test agent: about +490 tokens on a prompt of about 36k to 46k tokens per model call.
+
+### Descriptions that now reach the model: review
+
+All 90 were read. Checked against the code (`apps/worker/src/tools`, and the engine in `../traderton` for the trading ones) and against plan 006's rules.
+
+Changed (text only; each was wrong, incomplete or a second copy):
+
+| Parameter | Problem | Now |
+|---|---|---|
+| `submit_decision` `confidence` | "Used for position sizing hints." is **not true as far as I could find**: it is recorded in the decision metadata (herobids and `traderton` decision intake) and shown in the approval request; I found no code that sizes a position from it | "Your confidence in this decision, from 0 to 1. It is recorded with the decision and shown to the user in an approval request." (a first draft also said "it does not set the size"; removed after review because no code path that reads it for sizing could be proven absent) |
+| `submit_decision` `dryRun`, `create_bot` `dryRun` | said it "validates" the decision or the bot; the tools' own dry-run note says only the parameter shapes are checked and the risk, strategy and venue checks run on a real submission | "checks the parameter shapes and returns a preview ... Risk limits are checked only on a real submission" (and the bot equivalent) |
+| `execute_code` and `execute_shell` `timeoutMs` | "(1000-600000)" hid that the value is lowered to the permission limit (`Math.min(timeoutMs, policyTimeout)`) and that the limit applies when it is omitted | added both facts |
+| `create_child_agent` `executionDefaults.mode` | the tool description said the same (default paper, shadow needs a connection, live not supported) | kept in the parameter ("The child takes the mode you pass; the default is paper ..."), removed from the tool description; `agent-creation.test.ts` now reads description plus schema |
+| `search_tokens` `minTokenAgeHours` | the tool description carried the fuller rule | merged into the parameter, removed from the description |
+| `make_http_request` `limit` | repeated "A longer body is saved in full" from the description | repeat removed |
+| `find_instrument` `venue` | repeated the venue examples of the description | examples removed |
+
+A fact stated in both places, kept once in the parameter description, removed from the tool description: `get_thread` `before`, `list_tasks` `status`, `edit_file` `replaceAll`, `read_file` `limit`, `read_file_lines` `maxChars`, `list_files` `limit`, `delete_file` `recursive`, `search_files` `regex`, `update_my_prompt` `focusSkill` ("then becomes your creator's choice"), `load_skill` `refresh`, `read_agent_document` `offset` / `nextOffset`, and for `browse_interactive` `ref`, `maxNodes`, `value`, `option`, `key`, `text` and `file` (the 10 MiB limit moved into the `file` parameter, still from the same constant as the check). The `browse_interactive` description is 1,905 characters (was 2,209). Checklist rows B08, B34, F06, F14, F17, BR05, BR07, BR10, BR15 to BR17, BR19 to BR21, BR32 and BR33 now point to the parameter description; the row count is unchanged (163).
+
+Flagged, not changed:
+
+- `create_child_agent` `focusSkillId`: "Omit it to let the platform pick the first skill in `skillIds`". ADR 020 says the default is the first assigned capability skill by `order_index`, excluding dependency and agent-added ones. FIXED later the same day: the text now says "first capability skill in `skillIds`". It was close, but I did not trace the child-creation path, so the wording is unverified.
+- `create_bot` `config` ("`venue` is resolved from your trading connection automatically"): taken from source; the resolution is in the engine and was not checked.
+- Display issue, FIXED later the same day: the approval message (`agent-decision-handler.ts`) printed a 0-to-1 confidence as `${confidence}%` (0.8 showed as "0.8%"); it now goes through `formatApprovalConfidence` and shows "80%".
+- `TOOL_CATALOG` (`packages/domain/src/tools.ts`) keeps its own copy of some tool descriptions (for example `get_thread`). It is the UI copy, not what the model receives, and was not changed.
+- `watch_token` `coverage.targetPosition.instrumentId` ("Not the instrumentId you pass to `submit_decision`") was checked against its sibling `symbol` text and `find_instrument`: consistent, kept.
+- `check_regime` defaults (20, 50, 200, 20) match `traderton` `market-data/src/regime.ts`.
+
+### Live check
+
+One evaluation of the job-search test agent (roadmap 8.1, section 8.2 row "Bug 001 fix"), agent `a1cda873-39c0-4d53-8634-a2a5daf2c957` (`job-search-test-paramdesc`), `anthropic/claude-haiku-5.5` for scout and judge, 1-minute interval, 4 judge runs, `herobids-agent:latest` rebuilt from the working tree (`openaidom-skills` `760505d`). Evidence: `.ignore/eval/2026/12/04/a1cda873-39c0-4d53-8634-a2a5daf2c957/01/` (not committed). The deployed image was checked: `read_file` `limit` and `update_my_prompt` `focusSkill` carry their descriptions in the image's own tool registry.
+
+- **E4 (tool errors): 1 of 84 tool calls failed**, `browse_url` (`browse_url unsupported content type: text/plain; charset=utf-8`, no error code, `errorOwner` agent): a `robots.txt` fetch. No invalid-parameter, unknown-parameter or malformed call. Plan 006's evaluation had 4 (all remote site HTTP status), plan 005 evaluation 3 had 2 (one `edit_file`, one `browse_url` content type). The model called the tools whose parameters gained descriptions correctly in this run (`make_http_request` with `limit`, `read_file` and `read_file_lines` with `startLine`, `limit`, `maxChars`, `search_files` with `caseInsensitive` and `maxMatches`); none was rejected. One evaluation of 4 runs is not a rate.
+- **H7 columns (not an exit check): eval P5 PASS, eval D1 FAIL, eval D7 FAIL (partial), eval CO1 PARTIAL.** D1: the references file was read, but no `sources` record was ever saved and a listing search ran with no active source (the same as plan 006's evaluation). D7: five of six requests had a `planned` ledger entry first; the run 3 re-fetch of the listing had none, and that run rewrote the ledger with one entry, dropping five. CO1: runs 1, 2 and 4 read state first; run 3 read the index, tasks and ledger but not the sources or preferences. These checks measure the job-search skill's text, not the tool schemas; nothing in them points at this fix.
+- **T5 (reported, no threshold):** 435,500 mean total prompt tokens per run (fresh + cached: 286,964 / 631,535 / 411,276 / 412,223); 78,004 mean fresh input; 35.9k to 45.7k per model call; 8 / 16 / 9 / 10 model calls per run (43). Plan 006's row: 285,834 mean, 50,168 fresh, 34.6k to 39.4k per call, 10 / 12 / 8 / 1 calls (31). The runs differ in what they did (call counts 31 and 43), so the difference is **not attributable** to this fix. The expected effect of the fix itself is about +490 tokens per call (above).
+- **Cost control:** after the stop (21:49:38 UTC) `docker ps` showed no `herobids-agent-a1cda873-...` container, `agent_runtime_sessions.status` is `stopped`, and the last `llm.input_tokens` event (21:48:41) was not followed by another at checks at 21:50, 21:51 and 21:54. The exited container was removed with `docker rm`.
+
+### Unverified
+
+- Whether the model uses the surfaced parameter descriptions better or worse: E4 is one observation. No agent that uses the trading or browser tools was evaluated (the report's rollout section asked for one); this evaluation holds `browse_url` and `make_http_request` but not `browse_interactive`, `submit_decision` or `create_bot`, so the changed trading and browser texts were checked only by reading and by tests.
+- An OpenAI-direct provider's limit on schema size or description length (as in the Risk section; none is known in the code).
+- Token figures are character-count estimates, except the live evaluation's provider-reported usage.
+
 ## Related
 
 - [Plan 006, section 4 finding F1](../../../../features/2026/12/04/001-skill-harness/006-tool-usage-in-tool-descriptions.md), decisions D3, D4, D10 and D12, and the [checklist](../../../../features/2026/12/04/001-skill-harness/006-tool-usage-checklist.md) (D12 decision: a fact about an optional parameter goes in the tool `description`).
@@ -169,3 +247,12 @@ A worker test (next to `tool-usage-checklist.test.ts`) that builds `createToolRe
 - `apps/worker/node_modules/zod-to-json-schema/dist/esm/parsers/object.js` (`parseObjectDef`, where the wrapper is dropped; third-party)
 - `apps/worker/src/tools/*.ts` (the 90 sites listed above)
 - `apps/worker/src/agent.ts` (the three places that map definitions to `name`, `description`, `inputSchema`)
+
+## Follow-up review (2026-12-04)
+
+- `create_child_agent` `focusSkillId` "first capability skill in `skillIds`": verified. A child is created through `POST /agents`, which stores its skills with source `user_select` (`apps/api/src/routes/agents.ts`), and the default focus rule (`resolveFocus` in `packages/domain/src/skill-focus.ts`) takes the first non-harness skill by order whose source is not `dependency` or `agent_self`.
+- `create_bot` `config` "venue is resolved from your trading connection automatically": consistent with `handleManageBot` in `agent-message-broker.ts`, which resolves the venue account from the chosen connection and forwards it. Not run live.
+- `submit_decision` `confidence`: the claim "it does not set the size" was removed. The herobids code only forwards and displays the value; Traderton's own copy of the tool still says "used for position sizing hints", and the Traderton sizing path was not traced.
+- Providers: the OpenAI-compatible path (OpenRouter, DeepSeek and others) and the Anthropic path in `packages/llm/src/llm-provider.ts` send `inputSchema` unchanged. The only provider-driven rewrite is `normalizeDraft4ExclusiveBounds` in `registry.ts`, which does not touch descriptions. Not tested live against DeepSeek or OpenRouter.
+- Recursive (`z.lazy`) schemas: no tool uses one, and the claim is no longer made in the code comment.
+- Not done on purpose: pinning `zod-to-json-schema` (it needs a lockfile change; the parity test catches drift), the web approval view showing the raw 0 to 1 confidence while Telegram shows a percentage, and three small test and cast nits.

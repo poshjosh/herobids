@@ -77,7 +77,7 @@ const ReadFileParamsSchema = z.object({
 
 const readFileTool: AgentTool = {
   name: 'read_file',
-  description: `Read a page of text from a file in the agent workspace, up to ${fileLimits.maxFileBytes} bytes. Path is relative to the workspace root. Returns at most limit characters (default ${fileLimits.readDefaultChars}, max ${fileLimits.readMaxChars}) plus totalChars, totalLines and nextOffset for the next page. A large page can fill your context window: for big files prefer ${toolUse('read_file_lines', 'path', 'startLine', 'limit')} or ${toolUse('search_files', 'path', 'query')}. Files in the sandbox directory can be read to inspect code execution outputs.`,
+  description: `Read a page of text from a file in the agent workspace, up to ${fileLimits.maxFileBytes} bytes. Path is relative to the workspace root. Returns up to limit characters plus totalChars, totalLines and nextOffset for the next page. A large page can fill your context window: for big files prefer ${toolUse('read_file_lines', 'path', 'startLine', 'limit')} or ${toolUse('search_files', 'path', 'query')}. Files in the sandbox directory can be read to inspect code execution outputs.`,
   parametersSchema: ReadFileParamsSchema,
   parameters: convertZodToJsonSchema(ReadFileParamsSchema),
   category: 'read-filesystem',
@@ -127,7 +127,7 @@ const ListFilesParamsSchema = z.object({
 
 const listFilesTool: AgentTool = {
   name: 'list_files',
-  description: `List files and directories in the agent workspace. Path is relative to the workspace root (default: root). Directories are returned with a trailing slash. Returns at most limit entries (default ${fileLimits.list.defaultEntries}, max ${fileLimits.list.maxEntries}) with totalEntries and nextOffset for the next page.`,
+  description: `List files and directories in the agent workspace. Path is relative to the workspace root (default: root). Directories are returned with a trailing slash. Returns up to limit entries with totalEntries and nextOffset for the next page.`,
   parametersSchema: ListFilesParamsSchema,
   parameters: convertZodToJsonSchema(ListFilesParamsSchema),
   category: 'read-filesystem',

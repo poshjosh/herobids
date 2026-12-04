@@ -11,7 +11,7 @@ const SearchTokensParamsSchema = z.object({
   // coerce: LLMs may send numbers as strings
   minLiquidityUsd: z.coerce.number().positive().optional().describe('Minimum liquidity in USD to include a token'),
   minVolume24hUsd: z.coerce.number().positive().optional().describe('Minimum 24h volume in USD'),
-  minTokenAgeHours: z.coerce.number().positive().optional().describe('Minimum token age in hours. Tokens with unknown age pass through.'),
+  minTokenAgeHours: z.coerce.number().positive().optional().describe('Minimum token age in hours. Only tokens with a known creation time below it are blocked; tokens with unavailable age data pass through, with safety metadata noting the gap.'),
   includeBlocked: z.boolean().optional().describe('Include tokens flagged by safety policies. Default false.'),
   // coerce: LLMs may send numbers as strings
   limit: z.coerce.number().int().positive().max(50).optional().describe('Maximum number of results to return (1-50)'),
@@ -19,7 +19,7 @@ const SearchTokensParamsSchema = z.object({
 
 const searchTokensTool: AgentTool<TradingToolContext> = {
   name: 'search_tokens',
-  description: 'Search for tokens by name or symbol on DEX aggregators. Returns token details including liquidity, price, safety metadata, and network. Age filtering (minTokenAgeHours) only blocks tokens with known creation time below the threshold; tokens with unavailable age data pass through with safety metadata noting the gap.',
+  description: 'Search for tokens by name or symbol on DEX aggregators. Returns token details including liquidity, price, safety metadata, and network.',
   parametersSchema: SearchTokensParamsSchema,
   parameters: convertZodToJsonSchema(SearchTokensParamsSchema),
   category: 'read-market-data',

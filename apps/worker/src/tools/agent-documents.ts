@@ -36,7 +36,7 @@ const ReadAgentDocumentParamsSchema = z.object({
 
 const readAgentDocumentTool: AgentTool = {
   name: 'read_agent_document',
-  description: 'Read the text of a document the user sent in chat, by the document id from the "User sent document" message. Returns up to 100,000 characters per call. If nextOffset is not null, call again with that offset to read the rest. Returns an error for files with no readable text (for example a PDF whose text could not be extracted).',
+  description: 'Read the text of a document the user sent in chat, by the document id from the "User sent document" message. Returns up to 100,000 characters per call and nextOffset (null when nothing remains). Returns an error for files with no readable text (for example a PDF whose text could not be extracted).',
   parametersSchema: ReadAgentDocumentParamsSchema,
   parameters: convertZodToJsonSchema(ReadAgentDocumentParamsSchema),
   category: 'read-database',

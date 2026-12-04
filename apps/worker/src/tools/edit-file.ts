@@ -22,7 +22,7 @@ const EditFileParamsSchema = z.object({
 
 export const editFileTool: AgentTool = {
   name: 'edit_file',
-  description: `Replace exact text in an existing file in the agent workspace without rewriting the whole file. Copy oldText exactly from ${toolUse('read_file_lines', 'path', 'startLine', 'limit')}. By default oldText must match exactly one place; set replaceAll: true to change every match. Files up to ${descriptionLimits.maxFileBytes} bytes. Returns a short summary, not the file. The sandbox directory is reserved for code execution and cannot be edited here.`,
+  description: `Replace exact text in an existing file in the agent workspace without rewriting the whole file. Copy oldText exactly from ${toolUse('read_file_lines', 'path', 'startLine', 'limit')}. Files up to ${descriptionLimits.maxFileBytes} bytes. Returns a short summary, not the file. The sandbox directory is reserved for code execution and cannot be edited here.`,
   parametersSchema: EditFileParamsSchema,
   parameters: convertZodToJsonSchema(EditFileParamsSchema),
   category: 'write-filesystem',

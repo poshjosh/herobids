@@ -15,7 +15,7 @@ const UpdateMyPromptParamsSchema = z.object({
 
 export const updateMyPromptTool: AgentTool = {
   name: 'update_my_prompt',
-  description: "Replace this agent's standing goal (prompt) with the text given. Use only when the user asks to change what you are for, and use their own words rather than your paraphrase. Pass focusSkill to also make one of your skills the focus skill, when the user wants a different skill to lead the new job. The skill then becomes your creator's choice.",
+  description: "Replace this agent's standing goal (prompt) with the text given. Use only when the user asks to change what you are for, and use their own words rather than your paraphrase. Pass focusSkill to also make one of your skills the focus skill, when the user wants a different skill to lead the new job.",
   parametersSchema: UpdateMyPromptParamsSchema,
   parameters: convertZodToJsonSchema(UpdateMyPromptParamsSchema),
   category: 'write-database',

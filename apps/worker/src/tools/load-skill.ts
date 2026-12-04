@@ -66,7 +66,7 @@ export const loadSkillTool: AgentTool = {
   description:
     'Add a skill to this agent and read its first page of instructions in one call (same as add_skills then read_skill). ' +
     'Use this when you need a skill now. The lines are for this run only; the result has nextLine and the headings, and read_skill continues from there. ' +
-    'If you already read the skill in this run, the lines are not returned again (alreadyRead: true); pass refresh: true to get them again.',
+    'If you already read the skill in this run, the lines are not returned again (alreadyRead: true).',
   parametersSchema: LoadSkillParamsSchema,
   parameters: convertZodToJsonSchema(LoadSkillParamsSchema),
   category: 'write-database',

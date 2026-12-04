@@ -20,7 +20,7 @@ const logger = createLogger('tools:shell');
 const ShellExecuteParamsSchema = z.object({
   command: z.string().min(1).describe('Shell command to execute'),
   timeoutMs: z.coerce.number().int().min(1_000).max(600_000).optional()
-    .describe('Execution timeout in milliseconds (1000-600000)'),
+    .describe('Execution timeout in milliseconds (1000-600000). It is lowered to the limit your permissions allow, and that limit applies when you omit it.'),
   workingDir: z.string().optional()
     .describe('Working directory relative to workspace root'),
   description: z.string().optional()

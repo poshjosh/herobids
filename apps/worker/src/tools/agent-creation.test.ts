@@ -183,6 +183,11 @@ describe('create_child_agent input schema', () => {
     expect(createAgentTool.parametersSchema.safeParse({ name: 'c', prompt: 'p', skillIds: ['a', 'b'], focusSkillId: 'b' }).success).toBe(true);
     expect(createAgentTool.parametersSchema.safeParse({ name: 'c', prompt: 'p', focusSkillId: '' }).success).toBe(false);
   });
+  it('the focusSkillId text says the default is the first capability skill, not just the first skill', () => {
+    const schema = createAgentTool.parameters as JsonSchemaObject;
+    const text = JSON.stringify(schema);
+    expect(text).toContain('first capability skill in skillIds');
+  });
   it('passes the focus skill on to the platform with the granted skills', async () => {
     const platform = fakePlatform();
     await createAgentTool.execute(
@@ -219,10 +224,12 @@ describe('create_child_agent input schema', () => {
     expect(result.success).toBe(false);
   });
 
-  it('the description says paper is the default, shadow needs a connection and live is not supported', () => {
-    expect(createAgentTool.description).toMatch(/defaults to paper/);
-    expect(createAgentTool.description).toMatch(/shadow needs a connection/);
-    expect(createAgentTool.description).toMatch(/live is not supported yet/);
+  it('the definition says paper is the default, shadow needs a connection and live is not supported', () => {
+    // The mode text is the description of executionDefaults.mode, which reaches the model in the input schema.
+    const definition = `${createAgentTool.description}\n${JSON.stringify(createAgentTool.parameters)}`;
+    expect(definition).toMatch(/the default is paper/);
+    expect(definition).toMatch(/shadow needs a connection/);
+    expect(definition).toMatch(/live is not supported yet/);
   });
 
   it('start defaults to true when omitted', () => {

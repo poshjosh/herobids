@@ -14,7 +14,7 @@ import { createExternalBackendClient, type ExternalBackendClientResult } from '@
 import { createExternalBackendWriteBoundary, type ExternalBackendWriteBoundary } from '../external-backend/write-adapter.js';
 import { startFakeIdempotentBoundary } from '../external-backend/__tests__/fake-idempotent-boundary.js';
 import type { InstanceEventPublisher } from './instance-event-publisher.js';
-import { AgentDecisionHandler } from './agent-decision-handler.js';
+import { AgentDecisionHandler, formatApprovalConfidence } from './agent-decision-handler.js';
 
 function makeEnvelope(overrides: Partial<MessageEnvelope> = {}): MessageEnvelope {
   return {
@@ -330,5 +330,23 @@ describe('AgentDecisionHandler — submit_decision idempotency (T0.6)', () => {
     } finally {
       await backend.close();
     }
+  });
+});
+
+describe('formatApprovalConfidence', () => {
+  it('shows a 0 to 1 confidence as a percentage', () => {
+    expect(formatApprovalConfidence(0.8)).toBe('80%');
+    expect(formatApprovalConfidence(0.5)).toBe('50%');
+    expect(formatApprovalConfidence(1)).toBe('100%');
+    expect(formatApprovalConfidence(0)).toBe('0%');
+  });
+
+  it('rounds to a whole percent', () => {
+    expect(formatApprovalConfidence(0.876)).toBe('88%');
+  });
+
+  it('says not specified when there is no confidence', () => {
+    expect(formatApprovalConfidence(null)).toBe('not specified');
+    expect(formatApprovalConfidence(undefined)).toBe('not specified');
   });
 });

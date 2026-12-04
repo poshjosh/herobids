@@ -84,7 +84,7 @@ const HttpRequestParamsSchema = z.object({
     .describe('Request timeout in ms (1000-30000, default 15000)'),
   // coerce: LLMs may send numbers as strings. The maximum is operator config, checked in the tool body.
   limit: z.coerce.number().int().min(1).optional()
-    .describe('Characters of response body to return inline (default and maximum are operator limits). A longer body is saved in full and only this page is returned'),
+    .describe('Characters of response body to return inline (default and maximum are operator limits).'),
 });
 
 type HttpRequestParams = z.infer<typeof HttpRequestParamsSchema>;

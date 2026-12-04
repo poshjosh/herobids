@@ -68,7 +68,7 @@ function unavailable(): ToolResult {
 
 const getThreadTool: AgentTool = {
   name: 'get_thread',
-  description: 'Read earlier messages of your conversation with your user, oldest first. Pass before (a message id) to read messages older than it. Long bodies are cut (truncated: true); use get_message for the full text.',
+  description: 'Read earlier messages of your conversation with your user, oldest first. Long bodies are cut (truncated: true); use get_message for the full text.',
   parametersSchema: GetThreadParamsSchema,
   parameters: convertZodToJsonSchema(GetThreadParamsSchema),
   category: 'read-database',

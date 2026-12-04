@@ -33,6 +33,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - `set_focus_skill` no longer replaces a creator-set focus that the user stored while the switch was in flight: the broker reads the stored focus again inside its transaction, with the agent's skill rows locked.
+- Trade approval messages show a 0 to 1 confidence as a percentage (80%, not 0.8%), and the `create_child_agent` focus default says "first capability skill".
+- A parameter description written after `.optional()` (for example `read_file` `limit`, `browse_interactive` `value`) now reaches the model once; before, 90 parameters of 36 tools sent none and 21 sent it twice (bug report 2026/12/04/001).
 
 ## v0.12.3 - 2026-12-03
 

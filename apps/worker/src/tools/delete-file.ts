@@ -28,7 +28,7 @@ interface FolderTally {
 
 export const deleteFileTool: AgentTool = {
   name: 'delete_file',
-  description: 'Delete a file from the agent workspace. With `recursive: true`, delete a folder and its contents. The sandbox directory is reserved and cannot be deleted.',
+  description: 'Delete a file from the agent workspace. The sandbox directory is reserved and cannot be deleted.',
   parametersSchema: DeleteFileParamsSchema,
   parameters: convertZodToJsonSchema(DeleteFileParamsSchema),
   category: 'write-filesystem',

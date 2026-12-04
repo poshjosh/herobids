@@ -24,6 +24,12 @@ function generateShortCode(): string {
   return code;
 }
 
+/** The approval message's confidence line. `submit_decision` confidence is 0 to 1, so 0.8 reads as "80%". */
+export function formatApprovalConfidence(confidence: number | null | undefined): string {
+  if (confidence == null || !Number.isFinite(confidence)) return 'not specified';
+  return `${Math.round(confidence * 100)}%`;
+}
+
 /** Max age (ms) for a tracked failure entry before it's considered stale and pruned. */
 const FAILURE_ENTRY_MAX_AGE_MS = 5 * 60_000; // 5 min
 
@@ -90,7 +96,7 @@ export class AgentDecisionHandler {
       `<b>Limit price:</b> ${limitPrice ? escapeHtmlTelegram(limitPrice) : 'market'}`,
       `<b>Stop loss:</b> ${stopLoss ? escapeHtmlTelegram(stopLoss) : 'none'}`,
       `<b>Take profit:</b> ${takeProfit ? escapeHtmlTelegram(takeProfit) : 'none'}`,
-      `<b>Confidence:</b> ${confidence != null ? `${confidence}%` : 'not specified'}`,
+      `<b>Confidence:</b> ${formatApprovalConfidence(confidence)}`,
       '',
       '<b>Rationale:</b>',
       escapeHtmlTelegram(rationaleSummary),

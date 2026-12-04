@@ -32,7 +32,7 @@ const SearchFilesParamsSchema = z.object({
 
 export const searchFilesTool: AgentTool = {
   name: 'search_files',
-  description: `Search for text in one file or a whole folder of the agent workspace. Returns pointers, not whole files: for each match the file, 1-based line, character offset and the matching line (cut to ${limits.search.lineMaxChars} characters). One match is reported per line. Literal by default; set regex: true for a pattern. Skips binary files and dependency folders, and does not follow symlinks. If a scan limit is reached it returns the matches found so far with incomplete: true. Then read around a match with ${toolUse('read_file_lines', 'path', 'startLine', 'limit')} or ${toolUse('read_file', 'path', 'offset')}.`,
+  description: `Search for text in one file or a whole folder of the agent workspace. Returns pointers, not whole files: for each match the file, 1-based line, character offset and the matching line (cut to ${limits.search.lineMaxChars} characters). One match is reported per line. Skips binary files and dependency folders, and does not follow symlinks. If a scan limit is reached it returns the matches found so far with incomplete: true. Then read around a match with ${toolUse('read_file_lines', 'path', 'startLine', 'limit')} or ${toolUse('read_file', 'path', 'offset')}.`,
   parametersSchema: SearchFilesParamsSchema,
   parameters: convertZodToJsonSchema(SearchFilesParamsSchema),
   category: 'read-filesystem',

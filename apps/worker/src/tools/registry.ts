@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { AgentTool, ToolDefinition } from '@herobids/domain';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { ignoreOverride, parseDef, zodToJsonSchema } from 'zod-to-json-schema';
+import type { OverrideCallback, PostProcessCallback } from 'zod-to-json-schema';
 
 function normalizeRequiredFields(
   schema: Record<string, unknown>,
@@ -117,15 +118,14 @@ function normalizeDraft4ExclusiveBounds(
   return result;
 }
 
-/** Helper to convert Zod schema to JSON Schema for LLM function calling */
-export function convertZodToJsonSchema(
+/**
+ * The steps that follow `zodToJsonSchema`. Exported so the schema-parity test can run the same steps over the plain
+ * converter output.
+ */
+export function finalizeJsonSchema(
+  schema: Record<string, unknown>,
   zodSchema: AgentTool['parametersSchema'],
 ): Record<string, unknown> {
-  const schema = zodToJsonSchema(zodSchema, {
-    target: 'openAi',
-    $refStrategy: 'none',
-  }) as Record<string, unknown>;
-
   // The OpenAI-target JSON schema can over-mark top-level optional properties as
   // required. Normalize the required list from the Zod object shape so plain
   // optionals and effect-wrapped optionals preserve their intended contract.
@@ -134,4 +134,64 @@ export function convertZodToJsonSchema(
   // Convert Draft 4 boolean exclusiveMinimum/Maximum → Draft 7 numeric form so
   // providers that reject boolean exclusive bounds (e.g. DeepSeek) accept the schema.
   return normalizeDraft4ExclusiveBounds(normalized);
+}
+
+/**
+ * With `target: 'openAi'` `zod-to-json-schema` replaces every optional object field by its inner type made nullable, so
+ * the description of `z.string().optional().describe('x')` (which sits on the discarded `ZodOptional` wrapper) is lost,
+ * while `z.string().describe('x').optional()` keeps it. Both mean the same in Zod. Move the wrapper's description onto
+ * the inner type before the field is parsed. Only description text moves; the parsed type does not change.
+ */
+function describeInnerOfOptional(field: z.ZodTypeAny): z.ZodTypeAny {
+  if (!(field instanceof z.ZodOptional)) return field;
+  const inner = field.unwrap() as z.ZodTypeAny;
+  const description = field.description;
+  if (!description || description === inner.description) return field;
+  return z.ZodOptional.create(inner.describe(description));
+}
+
+/** Patched object definitions, so an object reached twice in one schema is patched once and `seen` still matches. Recursive (`z.lazy`) schemas are not covered by a test: no tool uses one. */
+const patchedObjectDefs = new WeakMap<z.ZodTypeDef, z.ZodObjectDef>();
+
+const hoistOptionalDescriptions: OverrideCallback = (def, refs, _seen, forceResolution) => {
+  if ((def as { typeName?: unknown }).typeName !== z.ZodFirstPartyTypeKind.ZodObject) return ignoreOverride;
+  const objectDef = def as z.ZodObjectDef;
+  const fields = Object.entries(objectDef.shape());
+  if (!fields.some(([, field]) => describeInnerOfOptional(field) !== field)) return ignoreOverride;
+
+  let patched = patchedObjectDefs.get(def);
+  if (!patched) {
+    patched = {
+      ...objectDef,
+      shape: () => Object.fromEntries(fields.map(([name, field]) => [name, describeInnerOfOptional(field)])),
+    } satisfies z.ZodObjectDef;
+    patchedObjectDefs.set(def, patched);
+  }
+  return parseDef(patched, refs, forceResolution);
+};
+
+/**
+ * The nullable wrapper that `zod-to-json-schema` adds to an optional field copies the field's description, so a
+ * constrained type (`anyOf: [type, null]`) carries the text on the member and again on the property. Keep the property's.
+ */
+const dropRepeatedNullableDescription: PostProcessCallback = (jsonSchema, def) => {
+  const { typeName, description } = def as { typeName?: unknown; description?: string };
+  if (typeName !== z.ZodFirstPartyTypeKind.ZodNullable || !description || !jsonSchema) return jsonSchema;
+  const [first] = (jsonSchema as { anyOf?: Array<{ description?: string }> }).anyOf ?? [];
+  if (first?.description === description) delete first.description;
+  return jsonSchema;
+};
+
+/** Helper to convert Zod schema to JSON Schema for LLM function calling */
+export function convertZodToJsonSchema(
+  zodSchema: AgentTool['parametersSchema'],
+): Record<string, unknown> {
+  const schema = zodToJsonSchema(zodSchema, {
+    target: 'openAi',
+    $refStrategy: 'none',
+    override: hoistOptionalDescriptions,
+    postProcess: dropRepeatedNullableDescription,
+  }) as Record<string, unknown>;
+
+  return finalizeJsonSchema(schema, zodSchema);
 }

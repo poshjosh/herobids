@@ -117,7 +117,7 @@ const CreateBotParamsSchema = z.object({
   connectionId: z.string().optional().transform(v => v === '' ? undefined : v).describe('Connection ID to use. You can find this in the Capability Readiness section as "connection=<id>". Omit to use your default trading connection.'),
   config: BotConfigInputSchema.optional().describe('Bot configuration (strategy, symbol, risk params). venue is resolved from your trading connection automatically.'),
   rationale: z.string().max(500).optional().describe('Brief rationale for creating this bot. Used for audit.'),
-  dryRun: z.boolean().optional().describe('If true, validates the bot config without creating it. Returns a preview of what would be sent.'),
+  dryRun: z.boolean().optional().describe('If true, checks the parameter shapes and returns a preview without creating the bot. Strategy, venue and risk checks run only on a real creation.'),
 });
 
 const createBotTool: AgentTool = {

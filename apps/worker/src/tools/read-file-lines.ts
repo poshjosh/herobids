@@ -24,7 +24,7 @@ const ReadFileLinesParamsSchema = z.object({
 
 export const readFileLinesTool: AgentTool = {
   name: 'read_file_lines',
-  description: `Read whole lines from a file in the agent workspace, up to ${limits.maxFileBytes} bytes. Returns the lines exactly as in the file (no line numbers, line endings kept), so the text can be passed to edit_file. At most maxChars characters are returned per call (default ${limits.readDefaultChars}, max ${limits.readMaxChars}); use nextLine to continue. Prefer this over read_file for large files, and use ${toolUse('search_files', 'path', 'query')} to find the right line first.`,
+  description: `Read whole lines from a file in the agent workspace, up to ${limits.maxFileBytes} bytes. Returns the lines exactly as in the file (no line numbers, line endings kept), so the text can be passed to edit_file. Returns whole lines up to maxChars characters per call; use nextLine to continue. Prefer this over read_file for large files, and use ${toolUse('search_files', 'path', 'query')} to find the right line first.`,
   parametersSchema: ReadFileLinesParamsSchema,
   parameters: convertZodToJsonSchema(ReadFileLinesParamsSchema),
   category: 'read-filesystem',
