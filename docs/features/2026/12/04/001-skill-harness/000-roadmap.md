@@ -89,7 +89,7 @@ Facts, verified 2026-12-04. Read the scripts before running them.
 | Task | How |
 |------|-----|
 | Prerequisites | `.env` from `.env.example` (an LLM provider key is required, or the worker and agent containers exit), and `.env.ops.dev` from `.env.ops.dev.example` (login and setup credentials used by the scripts). A GitHub token with `read:packages` (README). |
-| Build and start the stack | `scripts/shell/run/build-and-run.sh` runs `pnpm build`, `pnpm lint`, builds `herobids-agent:latest`, then `docker compose -f docker-compose.yaml -f docker-compose.dev.yaml up -d --build`. API on `http://localhost:3000`. |
+| Build and start the stack | `scripts/shell/run/build-and-run.sh` runs `pnpm build`, `pnpm lint`, builds `herobids-agent:latest`, then `docker compose -f docker-compose.yaml -f docker-compose.dev.yaml up -d --build`. API on `http://localhost:3000`. **The API also needs the traderton boundary on `localhost:8080`**: without it the API crashes at start in a restart loop (`failed to fetch preset catalog from traderton`), even for non-trading agents. Verified 2026-12-04. Start it first, non-destructively, with `ROOT=$PWD TRADERTON_DIR=$PWD/../traderton bash -c 'source scripts/shell/run/boundary.sh && ensure_boundary_up'`. Then run `WEB_PORT=8090 EXTRA_COMPOSE_FILES="-f docker/xstack.override.yml" scripts/shell/run/build-and-run.sh` (8080 is taken by the boundary; the overlay points api and worker at it). `.env` and traderton's `.env` must carry matching boundary credentials. |
 | Full reset | `scripts/shell/run/reset-and-run.sh`. **Destroys all local volumes** (`down -v`, `docker system prune -f`), then rebuilds and runs `quick-setup.sh` and `create-agents.sh`. Use it only when a clean database is needed. |
 | Create an agent | `POST /agents` (`apps/api/src/routes/agents.ts`) with `name`, `prompt` (at most 8000 characters) and `skillIds`. Slugs and external refs are accepted, for example `"skillIds":["openaidom/skills/job-search"]`. Authenticate as in `scripts/shell/ops/quick-setup.sh`. |
 | Start and stop | `POST /agents/:id/start`, `POST /agents/:id/stop` (no restart route; restart is stop then start). Stop and start discard workspace files. |
@@ -203,7 +203,7 @@ Numbers give the default order. "Depends on" shows what can run in parallel: pla
 
 | # | Unit of work | Depends on | Exit check | Blocked by (section 7) | Status |
 |---|--------------|-----------|------------|------------------------|--------|
-| 0 | Step 0: job-search test agent and baseline (section 8.1) | none | Section 8.2 baseline row filled from evaluator reports | none | TODO |
+| 0 | Step 0: job-search test agent and baseline (section 8.1) | none | Section 8.2 baseline row filled from evaluator reports | none | DONE (2026-12-04) |
 | 001 | [Skill requirements](./001-skill-requirements.md): external skills declare needs (`metadata.requires`), the platform assigns providers | 0 | Its §2 D1 to D12 | none | TODO (full plan, written 2026-11-19) |
 | 002 | [System skill classes](./002-system-skill-classes.md): harness or capability, and the requirement words each capability skill provides | 0, and 001 Phase 1 | Its stub's exit check; no prompt change | none | TODO (stub) |
 | 003 | [Focus skill and skill index](./003-focus-skill-and-index.md) | 001, 002 | H3, and H4 for whole skills | none | TODO (stub) |
@@ -256,7 +256,14 @@ Steps:
    - the model from the evaluation limits above, for both scout and judge
 
    The `job-search` skill pauses work that depends on missing configuration, so anything not supplied would make the run wait for a user. Read the installed skill's "Configure" step to get the full list.
-2. **Run it** on local docker compose until it has completed 4 judge runs. The builtin baseline in the evaluator skill used a 15-minute search interval.
+2. **Run it** on local docker compose until it has completed 4 judge runs. Stop the agent after collecting the evaluator's evidence (stopping discards its workspace).
+   - **Interval: 1 minute** (`tickIntervalMs` 60000, and "Search interval = 1 minute" in the job text). Decided 2026-12-04 by the owner's instruction to use the shortest interval the platform allows, so 4 judge runs finish quickly; it replaces the 15-minute interval that this step used to name. The owner believed the minimum is 5 minutes. Verified: it is lower.
+     - `POST /agents` accepts any integer of at least 1000 ms (`apps/api/src/routes/agents.ts`, `optionalPositiveIntegerSchema(1000)`).
+     - The web form allows at least 1 minute (`MIN_TICK_INTERVAL_MINUTES`, `apps/web/src/features/agents/tick-interval.ts`), and the operator floor for `agentRuntime.nonTradingDefaults.tickIntervalMs` is 60000 (`packages/domain/src/config/schema.ts`).
+     - The job-search skill's run allowance is at least 1 minute.
+     - 1 minute is the lowest value all of these agree on. 1000 ms is accepted by the API only and would make the agent a busy loop, so it was not used. 5 minutes appears only as the email skill's suggested tick.
+   - **Evaluator checks that assumed 15 minutes** (`.github/skills/evaluate-job-search-agent/SKILL.md`): the builtin baseline (agent 42008a23) used 15 minutes, and the run allowance (half the interval, 1 to 30 minutes) feeds L4, L9 and CO9. The checks are unchanged. At 1 minute the allowance is 1 minute (7.5 minutes at 15), and those checks are scored against the interval actually used. See the Baseline row.
+   - **Every later row uses the same 1-minute interval.** Raising it to compare with the builtin baseline needs the owner.
 3. **Run `evaluate-job-search-agent`** (`.github/skills/evaluate-job-search-agent/SKILL.md`) with `baseline=builtin`. Record the `openaidom-skills` commit it ran (check P1).
 4. **Repeat steps 2 and 3** only if the result is not clear (see the evaluation limits).
 5. **Fill the Baseline row below.** Use the same script, interval, model and number of judge runs for every later row.
@@ -266,7 +273,7 @@ Steps:
 | When | Agent, build, skill commit | System prompt chars | Input tokens per judge run | Cost per run | P5 / D1 / D7 / CO1 | Report |
 |------|---------------------------|--------------------|----------------------------|--------------|--------------------|--------|
 | Pre-baseline (not an evaluator run; from `.ignore/product/prompts/job-searcher/judge-system-prompt-1.md`) | `da94c8e1`, unknown, unknown | 60.7k | not measured | $2.06 over a 10h56m session (from its user context) | not measured | none |
-| Baseline (Step 0) | | | | | | |
+| Baseline (Step 0), 2026-12-04, evaluation 1 of 1 | `31d50df3`, `herobids-agent:latest` built 2026-12-04 10:25 UTC from `herobids` `e25f5ede`, `openaidom-skills` `0b1315ce` (P1 PASS). Local docker compose; `anthropic/claude-haiku-5.5` for scout and judge via OpenRouter; tick and search interval 1 minute; 4 judge runs (runs 1 to 4 of the agent) | 38,119 (judge prompt at run 4: base 8.7k, job-search 21.8k, `## Your Job` 2.3k; no `long-running-task`) | 45,683 mean total prompt tokens per run (fresh + cached, over all of a run's calls: 96,216 / 42,469 / 21,707 / 22,338); 21,934 mean fresh input; 21.7k to 22.3k per model call | $0.25 platform figure for the session at the start of run 4 (runs 1 to 3), about $0.08 per run; not split per run | **FAIL / FAIL / FAIL (vacuous) / FAIL**. The agent could not search: with only `job-search` selected it has no web, HTTP or file tool and no `long-running-task` (P3 and P5 FAIL), so it made no request, wrote no `sources` or `search-ledger`, and ran no LTT procedure. It saved its profile and settings, told the user searching is blocked, then did nothing in runs 3 and 4. D7 is FAIL because no ledger record exists, though with 0 requests the rule has nothing to test. Run lengths 21.3 / 6.7 / 2.9 / 2.9 s. Interval note: the evaluator's builtin baseline used 15 minutes; checks L4, L9 and CO9 depend on the interval and were scored against 1 minute (allowance 1 minute), none decided a verdict here. A second evaluation was not run: the missing tools are structural, so the result is clear | `.ignore/eval/2026/12/04/31d50df3-eea2-4f4d-b0c1-1403de1cd251/01/REPORT.md` (not committed) |
 
 ## 9. References
 
@@ -277,3 +284,20 @@ Steps:
 - [Configuration best practices](../../../../../best-practices/configuration.md), [agent runtime best practices](../../../../../best-practices/agent-runtime.md)
 - Evaluator: `.github/skills/evaluate-job-search-agent/SKILL.md`
 - Pending capability program (requirement words follow its ids): [`000-capability-foundations`](../../../../pending/000-capability-foundations/000-README.md)
+
+## 10. Outstanding Issues
+
+Issues from code reviews that are not critical or high. Grouped by unit of work.
+
+### Unit 0 (job-search test agent and baseline)
+
+- **Medium, for the owner:** check T5 ("input tokens per judge run below the baseline") compares against a baseline mean (45,683 total prompt tokens per run) that is depressed by two runs that did no work. A run that actually searches makes more calls. Per-call prompt size (21.7k to 22.3k) and system prompt characters (38,119) are the stable figures. H7 is frozen (OD-1), so the owner should say which figure is the T5 comparison.
+- **Medium:** the model called a 1-minute search interval "not workable" and proposed 1 hour, because the skill text says "every `<search-interval>` hours". Once the agent has tools, this can change behaviour between rows. Known confounder; the skill wording fix belongs in `openaidom-skills`.
+- **Medium:** `create-job-search-test-agent.sh` reuses an existing agent named `job-search-test` and only warns. A stale agent with other settings would break row comparability. Compare `tickIntervalMs`, models and `skillIds`, and fail on mismatch.
+- **Low:** `AGENT_TICK_INTERVAL_MS` is only checked as digits (a leading zero breaks `jq`; values below 60000 pass; the summary line hard-codes "1 minute"; nothing ties the job text's search interval to the tick).
+- **Low:** `--start` on an already running agent can fail the script.
+- **Low:** `--env production` has no guard although the agent spends LLM money (same as `create-eval-agents.sh`).
+- **Low:** `--help` prints the shebang line (inherited from `create-eval-agents.sh`).
+- **Low:** section 2.4 lacks two setup findings: `.env.ops.dev` sets `PRELOAD_OLLAMA_MODELS`, which overrides the command line; a local user over the soft billing limit logs `billing_warning` but the judge still runs.
+- **Low:** baseline row wording: "evaluation 1 of 1" (the limit is at most 3); the prompt breakdown omits `## Agent Memory` (2.2k); the cell is very long.
+- **Low:** the 1-minute rationale mixes layers: the 60000 floor is the operator default's (`nonTradingDefaults`), not a per-agent floor.

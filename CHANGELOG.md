@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+### Added
+- `scripts/shell/run/create-job-search-test-agent.sh` and `docs/agents/prompts/job-search-test-agent-prompt.md`: the job-search test agent of the skill harness roadmap (only `openaidom/skills/job-search` selected, full configuration and a fictional candidate in the job text, `anthropic/claude-haiku-5.5`, 1 minute tick and search interval). The roadmap's section 8.2 has the baseline measured with it.
 
 ## v0.12.3 - 2026-12-03
 
