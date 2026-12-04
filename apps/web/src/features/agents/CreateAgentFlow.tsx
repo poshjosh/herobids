@@ -7,6 +7,8 @@ import { agents as agentsApi, capabilities as capabilitiesApi, connections as co
 import { Button, FieldLabel, ErrorBanner, inputStyle } from '../../lib/ui.js';
 import { formatExecutionMode, formatSkillSelection, hasCapabilityFamily, resolvePromptTemplate, resolveGoalPlaceholderKey, selectedSkillsHaveCapabilityFamily } from './agent-display.js';
 import { SkillPicker } from './SkillPicker.js';
+import { FocusSkillSelect } from './FocusSkillSelect.js';
+import { listFocusCandidates, resolveFocusSkillId, useKnownSkills } from './focus-skill.js';
 import { ChildGrantScopeFields } from './ChildGrantScopeFields.js';
 import { localizeApiError } from '../../lib/localize-api-error.js';
 import { mapApiErrorToFieldErrors } from './api-field-errors.js';
@@ -62,6 +64,8 @@ interface IntentState {
   technicalPreFilterEnabled: boolean;
   technicalConfig: TechnicalConfigFormState;
   skillIds: string[];
+  /** The creator's focus skill pick; null until chosen (the first selected capability skill is then used). */
+  focusSkillId: string | null;
   /** Authorization mode: 'direct' | 'approval_required'. */
   authorizationMode: 'direct' | 'approval_required';
   executionMode: 'test' | 'live';
@@ -173,6 +177,7 @@ export function CreateAgentFlow({
     technicalPreFilterEnabled: false,
     technicalConfig: defaultTechnicalConfigFormState(),
     skillIds: [],
+    focusSkillId: null,
     authorizationMode: 'direct',
     executionMode: 'test',
     provider: '',
@@ -399,6 +404,9 @@ export function CreateAgentFlow({
   }, [intent.capital, riskDefaultsQuery.data?.dailyMaxLossPct]);
 
   const selectedSkills = skills.filter((skill) => intent.skillIds.includes(skill.id));
+  const { known: knownSkills, rememberSkills } = useKnownSkills(skills);
+  const focusCandidates = listFocusCandidates(intent.skillIds, knownSkills);
+  const focusSkillId = resolveFocusSkillId(focusCandidates, intent.focusSkillId);
   const hasBotManagementSkill = selectedSkillsHaveCapabilityFamily(intent.skillIds, skills, 'trading');
   const tickIntervalValidationMessageId = getTickIntervalValidationMessageId(intent.tickIntervalMins);
   const tickIntervalError = tickIntervalValidationMessageId
@@ -516,6 +524,7 @@ export function CreateAgentFlow({
         technicalPreFilterEnabled: intent.technicalPreFilterEnabled,
         technical: technicalPayload,
         skillIds: intent.skillIds,
+        focusSkillId,
         hasBotManagementSkill,
         requiresTradingSetup,
         executionMode: intent.executionMode,
@@ -769,11 +778,17 @@ export function CreateAgentFlow({
                   initialSkills={skills}
                   selectedSkillIds={intent.skillIds}
                   onChange={(skillIds) => setIntent((state) => ({ ...state, skillIds }))}
+                  onSkillsKnown={rememberSkills}
                   loading={skillsLoading}
                   errorMessage={skillsError}
                 />
               </div>
             )}
+            <FocusSkillSelect
+              candidates={focusCandidates}
+              value={focusSkillId}
+              onChange={(nextFocusSkillId) => setIntent((state) => ({ ...state, focusSkillId: nextFocusSkillId }))}
+            />
           </div>
 
           {showChildGrantScope && (

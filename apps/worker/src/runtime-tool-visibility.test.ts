@@ -319,8 +319,8 @@ describe('tool-visibility budget for base + web-access + email + programming (WP
 
   it("the unique tool set fits within careful's maxVisibleToolSchemas", () => {
     const uniqueTools = new Set(resolvedSkills.flatMap((skill) => skill.requiredTools));
-    // base(28: 23 + message_peer_agent + read_agent_document + list_agent_documents + get_thread + get_message; the child tools moved to child-agent-management) + web-access(+4 unique) + email(+1) + programming(+2) = 35.
-    expect(uniqueTools.size).toBe(35);
+    // base(29: 23 + message_peer_agent + read_agent_document + list_agent_documents + get_thread + get_message + set_focus_skill; the child tools moved to child-agent-management) + web-access(+4 unique) + email(+1) + programming(+2) = 36.
+    expect(uniqueTools.size).toBe(36);
     expect(uniqueTools.size).toBeLessThanOrEqual(careful.maxVisibleToolSchemas);
   });
 

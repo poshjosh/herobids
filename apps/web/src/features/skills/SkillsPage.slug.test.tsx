@@ -33,6 +33,7 @@ function makeSkill(overrides: Partial<Skill> = {}): Skill {
     id: 'skill-1',
     slug: 'test-skill',
     authorId: null,
+    skillClass: 'capability',
     sourceKind: 'system',
     publicationStatus: 'published',
     hasStagedRevision: false,

@@ -18,6 +18,7 @@ import type {
   ConnectionRequestResult,
   PeerSendResult,
   UpdatePromptResult,
+  SetFocusSkillResult,
 } from '@herobids/domain';
 import { INSTANCE_MESSAGE_TYPES, MARKET_MONITOR_MESSAGE_TYPES, AGENT_STREAM_MAXLEN } from '@herobids/domain';
 import type { TechnicalScanState } from '../runtime-composition.js';
@@ -150,6 +151,12 @@ export class InstanceEventPublisher {
    */
   async publishUpdatePromptReply(requestMessageId: string, result: UpdatePromptResult): Promise<void> {
     const replyKey = `agent:update-prompt:reply:${requestMessageId}`;
+    await this.redis.lpush(replyKey, JSON.stringify(result));
+    await this.redis.expire(replyKey, 60);
+  }
+  /** Publish the outcome of a `set_focus_skill` request so the tool can BLPOP it. */
+  async publishSetFocusSkillReply(requestMessageId: string, result: SetFocusSkillResult): Promise<void> {
+    const replyKey = `agent:set-focus-skill:reply:${requestMessageId}`;
     await this.redis.lpush(replyKey, JSON.stringify(result));
     await this.redis.expire(replyKey, 60);
   }

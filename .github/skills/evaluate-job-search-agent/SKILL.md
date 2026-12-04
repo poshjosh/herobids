@@ -94,6 +94,8 @@ Without it a test of old code looks like a failed change.
 | P4 Image age | `docker image inspect herobids-agent:latest --format '{{.Created}}'` is later than the commits you are testing (the tool changes live in the agent image) |
 | P5 Skills present | Resolved skills include `long-running-task` and `job-search`. PASS if `long-running-task` is assigned, by any route (selected by the user, added at run time with `add_skills`, or assigned by the platform for the skill's `metadata.requires` with `agent_skills.assignment_source = 'dependency'`). Record a finding if the source is not `dependency` on an agent created with only `job-search` (the requirement was not resolved), and note any `broker.timeout` on an `add_skills` call |
 | P6 Requirement resolution | Check the pieces: the installed `SKILL.md` declares `metadata.requires`; `logs/worker.log` and `logs/agent.log` contain `skill_requirement_resolved` for the agent (grep the per-word `requirement` field of the lines, each with its `providers`, rather than counting lines) and no `skill_requirement_unmet` or `skill_requirement_unrecognised` for it; `agent_skills` has at least `long-running-task`, `file-management` and `web-access` (the last from the `web-research` word) with `assignment_source = 'dependency'` and a `requirements_resolved_for` value on the `job-search` row. A restart adds no duplicate rows. If the skill declares no `requires` (an old skill commit), report P6 as not applicable and say P5 passed without it |
+| P7 Focus and index | From the saved judge system prompt (`docker exec herobids-redis-1 redis-cli GET agent:prompt:<agent-id>`): exactly one `## Focus Skill: <name>` block, placed after the `## Skills` index and before `## Your Job`; every assigned capability skill that is not the focus is one line of the index (job-search is the focus on an agent created with only `job-search`, and the platform skills added by dependency are index lines); harness skills (`base`, `long-running-task`) are `## Skill: <name>` blocks in full. `GET /agents/<id>` agrees (`focusSkillId`, `focusSource`: `creator` when chosen at creation, else `default` or `agent`). Record the prompt length of each part (harness, index, focus) |
+| P8 Reading on demand | A skill that is only an index line was read with `read_skill` (a system, user or external ref) before the agent relied on its instructions, and no `skill.not_external` or `skill.not_assigned` error came back for a skill the agent holds. If the agent called `set_focus_skill`, its result names the scope (`run` when the creator chose the focus, `persistent` otherwise), the next tick's prompt shows the creator's focus again for `run`, and the visible tool list in the prompt is the same before and after the switch. Record a finding for each `read_skill` or `load_skill` of a skill that is already in the prompt in full (the focus skill or a harness skill): its body is repeated in that run's history |
 
 If P1 to P4 fail, report "not testing the intended build" first, and mark every later check that depends on it UNVERIFIED.
 
@@ -250,7 +252,7 @@ Compute and compare with the baseline (Step 9 table). Compute per run and overal
 
 Write `<output-folder>/REPORT.md`:
 
-1. **Summary:** agent id, period, deployment target, build under test (P1 to P6), headline result.
+1. **Summary:** agent id, period, deployment target, build under test (P1 to P8), headline result.
 2. **Verdict per change** (PASS, FAIL, PARTIAL, N/A, UNVERIFIED, each with the check ids and a one-line reason):
 
    | Change | Checks |

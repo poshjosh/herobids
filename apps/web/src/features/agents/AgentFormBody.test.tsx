@@ -15,6 +15,7 @@ const BASE_FORM_STATE: AgentFormState = {
   technicalPreFilterEnabled: false,
   technicalConfig: defaultTechnicalConfigFormState(),
   skillIds: [],
+  focusSkillId: null,
   connectionIds: [],
   executionMode: '',
   capital: '',

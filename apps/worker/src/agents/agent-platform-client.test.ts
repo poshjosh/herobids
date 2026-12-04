@@ -116,6 +116,15 @@ describe('agent platform client', () => {
     expect(result).toEqual({ ok: true, data: { id: 'child-1', depth: 1, status: 'starting', duplicate: false, started: true, startError: null } });
   });
 
+  it('forwards the focus skill when creating a child, and nothing when none is given', async () => {
+    const fetchImpl = fetchReturning(jsonResponse(201, {
+      id: 'child-1', depth: 1, status: 'starting', duplicate: false, started: true, startError: null,
+    }));
+    await makeClient(fetchImpl).createChildAgent({ name: 'c', prompt: 'p', skillIds: ['a', 'b'], focusSkillId: 'b', start: true });
+    await makeClient(fetchImpl).createChildAgent({ name: 'c', prompt: 'p', skillIds: ['a', 'b'], start: true });
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body))).toMatchObject({ skillIds: ['a', 'b'], focusSkillId: 'b' });
+    expect(JSON.parse(String(fetchImpl.mock.calls[1]![1]?.body))).not.toHaveProperty('focusSkillId');
+  });
   it('forwards executionDefaults in the request body when creating a child', async () => {
     const fetchImpl = fetchReturning(jsonResponse(201, {
       id: 'child-1', depth: 1, status: 'starting', duplicate: false, started: true, startError: null,

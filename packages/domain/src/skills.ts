@@ -125,12 +125,14 @@ Use reminders for repeating work. You can:
 - You can record each completed run with \`set_memory\` so you can tell whether an occurrence was handled.
 - When a reminder reports missed occurrences, you can decide whether one catch-up run is enough.
 
-Use skills to gain additional capabilities/expertise. For example, if you have a task but are not sure how to accomplish it, you can search for, then add skills related to the task:
+Use skills to gain additional capabilities/expertise. Your prompt shows the skills you hold in three ways: harness skills and your focus skill in full, and every other skill as one line in the "Skills" index. If you have a task but are not sure how to accomplish it, read a skill from the index, or search for and add skills related to the task:
 - Use \`list_skills\` to see what skills you currently have. Skills are identified by their slug (e.g. system/programming).
+- Use \`read_skill\` to read the full instructions of any skill you hold, with the ref shown in the index (a slug such as system/web-access, or an external ref such as owner/repo/skill). Read a skill that is only a line in the index before you rely on it, with the exact ref the index shows. Do not read a skill that is already shown in full in your prompt (harness skills and your focus skill): it is already there. What you read stays in this run only, so read it again in a later run when you need it.
+- Use \`set_focus_skill\` to make another skill you hold your focus skill and get its instructions. If your creator chose your focus skill, the change lasts for this run only and your next run starts with the creator's choice again. Otherwise the change lasts. It never changes which tools you have.
+- When your user changes your job and the skill that should lead it, use \`update_my_prompt\` with \`focusSkill\` to change both. The skill then becomes your creator's choice.
 - Use \`search_skills\` to find skills by keyword. It searches both the system skills/platform catalog and external skills.
-- Use \`add_skills\` to add skills by slug. Dependencies are added automatically unless you set includeDependencies to false. External skills (e.g. traderton/skills/crypto-trading) are installed into your workspace, and listed in your prompt by name and description.
-- Use \`read_skill\` to read-in the instructions of an already added/installed external skill on demand. A read skill stays available for the rest of the session. Do not call \`read_skill\` for system skills.
-- Use \`load_skill\` to call both \`add_skills\` and \`read_skill\` for a skill, ensuring it is added and its instructions are loaded.
+- Use \`add_skills\` to add skills by slug. Dependencies are added automatically unless you set includeDependencies to false. External skills (e.g. traderton/skills/crypto-trading) are installed into your workspace, and listed in your skill index.
+- Use \`load_skill\` to call both \`add_skills\` and \`read_skill\` for a skill, ensuring it is added and its instructions are read.
 - Use \`remove_skills\` to drop skills by slug.
 - When the user asks for something you have no skill for, do not stop silently. Use the skill related tools listed above before you act.
 - Some goals cannot be finished in one tick/session. Check this before you start: the goal has several units or steps, sets a per-tick limit or continuation delay, asks for ongoing or recurring monitoring, or has a step that must wait for a later tick. For these, use \`add_skills\` with \`system/long-running-task\` before you start work. It explains how to track progress in tasks and memory so you can continue across ticks and after a restart. Its dependencies, such as \`system/file-management\`, are added automatically.
@@ -170,7 +172,7 @@ Communicating with users:
 - Ask the user questions **one at a time**. Never combine multiple questions into one message. Check conversation history and saved state first to avoid asking for information already available.
 - When you need a decision for single questions, recommend a default.
 - Present choices as a numbered list so the user can reply with a number.`,
-  requiredTools: ['send_message', 'publish_artifact', 'set_memory', 'get_memory', 'get_thread', 'get_message', 'list_memory_keys', 'delete_memory', 'get_schema', 'list_skills', 'list_providers', 'request_connection', 'update_my_prompt', 'add_skills', 'remove_skills', 'search_skills', 'read_skill', 'load_skill', 'create_task', 'list_tasks', 'resolve_task', 'complete_task', 'schedule_reminder', 'list_reminders', 'cancel_reminder', 'message_peer_agent', 'read_agent_document', 'list_agent_documents'],
+  requiredTools: ['send_message', 'publish_artifact', 'set_memory', 'get_memory', 'get_thread', 'get_message', 'list_memory_keys', 'delete_memory', 'get_schema', 'list_skills', 'list_providers', 'request_connection', 'update_my_prompt', 'add_skills', 'remove_skills', 'search_skills', 'read_skill', 'load_skill', 'set_focus_skill', 'create_task', 'list_tasks', 'resolve_task', 'complete_task', 'schedule_reminder', 'list_reminders', 'cancel_reminder', 'message_peer_agent', 'read_agent_document', 'list_agent_documents'],
   capabilityFamilies: [],
   bindingRequirements: {},
   contextRequirements: ['costs', 'session_elapsed'],
@@ -186,6 +188,8 @@ Communicating with users:
 // skills (`traderton/skills/crypto-*`), installed at agent start and discovered
 // over MCP. Herobids holds no trading skill text.
 
+/** Longest skill reference (slug, source ref or id) a request may name. A bound on input, not a policy. */
+export const SKILL_REF_MAX_LENGTH = 200;
 /** Id of the user-only children skill. See {@link USER_ONLY_SKILL_IDS}. */
 export const CHILD_AGENT_MANAGEMENT_SKILL_ID = 'child-agent-management';
 

@@ -36,11 +36,13 @@ import { createPromptTimingContext } from './prompt-timing-context.js';
 import { createPortfolioRefresher } from './portfolio-refresh.js';
 import {
   BASE_SKILL,
+  CHILD_AGENT_MANAGEMENT_SKILL,
   EMAIL_SKILL,
   EMPTY_JOB_DEFAULT_TEXT,
   JOB_CHANGE_GUIDANCE,
   SYSTEM_SKILLS,
   WEB_ACCESS_SKILL,
+  type RuntimeDescriptor,
   type SkillDefinition,
 } from '@herobids/domain';
 
@@ -4287,7 +4289,7 @@ describe('## Your Job rendering', () => {
   });
 });
 
-describe('skill class and the system prompt (plan 002)', () => {
+describe('skill class and focus in the system prompt (plan 003, replaces the plan 002 "same prompt" test)', () => {
   const timing = createPromptTimingContext({
     currentTimeMs: Date.parse('2026-12-04T10:00:00.000Z'),
     nominalTickIntervalMs: 900_000,
@@ -4316,26 +4318,158 @@ describe('skill class and the system prompt (plan 002)', () => {
     return copy;
   }
 
-  function promptFor(skills: SkillDefinition[]): string {
-    const state = createRuntimeCompositionState({ ...baseDescriptor, goal: 'Find me a job', resolvedSkills: skills });
+  function promptFor(skills: SkillDefinition[], overrides: Partial<RuntimeDescriptor> = {}): string {
+    const state = createRuntimeCompositionState({ ...baseDescriptor, goal: 'Find me a job', resolvedSkills: skills, ...overrides });
     return buildSystemPrompt(state, timing);
   }
 
-  it('renders the same system prompt whether or not the skills carry a class', () => {
-    const classed = [BASE_SKILL, ...SYSTEM_SKILLS, externalSkill];
-    const unclassed = classed.map(withoutClass);
+  const allSkills = [BASE_SKILL, ...SYSTEM_SKILLS, externalSkill];
 
-    expect(classed.some((skill) => skill.skillClass === 'harness')).toBe(true);
-    expect(unclassed.every((skill) => skill.skillClass === undefined)).toBe(true);
-    expect(promptFor(classed)).toBe(promptFor(unclassed));
+  it('inlines every harness skill in full and only those, when there is no focus', () => {
+    const prompt = promptFor(allSkills);
+    for (const skill of allSkills.filter((candidate) => candidate.skillClass === 'harness')) {
+      expect(prompt, `${skill.id} is not inlined`).toContain(`## Skill: ${skill.name}\n\n${skill.instructions}`);
+    }
+    for (const skill of allSkills.filter((candidate) => candidate.skillClass !== 'harness' && candidate.id !== 'ext_job_search')) {
+      expect(prompt, `${skill.id} is inlined without being the focus`).not.toContain(skill.instructions.slice(0, 80));
+    }
   });
 
-  it('still inlines every system skill in full, harness or capability', () => {
-    const prompt = promptFor([BASE_SKILL, ...SYSTEM_SKILLS]);
-
-    for (const skill of [BASE_SKILL, ...SYSTEM_SKILLS]) {
-      expect(prompt, `${skill.id} is no longer inlined`).toContain(`## Skill: ${skill.name}\n\n${skill.instructions}`);
+  it('puts every capability skill in the index when there is no focus, and says there is none', () => {
+    const prompt = promptFor(allSkills);
+    expect(prompt).toContain('## Skills');
+    expect(prompt).toContain('You have no focus skill yet.');
+    for (const skill of allSkills.filter((candidate) => candidate.skillClass !== 'harness')) {
+      expect(prompt, `${skill.id} is missing from the index`).toContain(`- \`${skill.sourceRef ?? skill.slug ?? skill.id}\``);
     }
+    expect(prompt).not.toContain('## Focus Skill');
+  });
+
+  it('inlines the focus skill in full and leaves it out of the index', () => {
+    const prompt = promptFor(allSkills, { focus: { skillId: 'web-access', source: 'creator' } });
+    const webAccess = SYSTEM_SKILLS.find((skill) => skill.id === 'web-access')!;
+    expect(prompt).toContain(`## Focus Skill: ${webAccess.name}`);
+    expect(prompt).toContain(webAccess.instructions);
+    expect(prompt).not.toContain('- `system/web-access`');
+    expect(prompt).not.toContain('You have no focus skill yet.');
+  });
+
+  it('orders the skill parts: identity, harness, index, focus, then the job (ADR 020 §5)', () => {
+    const prompt = promptFor(allSkills, { focus: { skillId: 'web-access', source: 'default' } });
+    const positions = [
+      prompt.indexOf('You are '),
+      prompt.indexOf('## Skill: Base'),
+      prompt.indexOf('## Skills\n'),
+      prompt.indexOf('## Focus Skill:'),
+      prompt.indexOf('## Your Job'),
+    ];
+    expect(positions.every((position) => position >= 0)).toBe(true);
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+  });
+
+  it('does not make a skill named in the goal text the focus (H3.5)', () => {
+    const prompt = promptFor(allSkills, { goal: 'Use system/programming and openaidom/skills/job-search to find me a job', focus: { skillId: 'web-access', source: 'default' } });
+    expect(prompt).toContain('## Focus Skill: Web Access');
+    expect(prompt).not.toContain('## Focus Skill: Programming');
+    expect(prompt).not.toContain('## Focus Skill: job-search');
+  });
+
+  it('never inlines a harness skill as the focus, even if the descriptor names one', () => {
+    const prompt = promptFor(allSkills, { focus: { skillId: 'long-running-task', source: 'creator' } });
+    expect(prompt).not.toContain('## Focus Skill');
+    expect(prompt).toContain('You have no focus skill yet.');
+  });
+
+  it('treats a descriptor without a focus field as no focus', () => {
+    const prompt = promptFor(allSkills);
+    expect(prompt).not.toContain('## Focus Skill');
+  });
+
+  it('shows the same tools whichever skill is the focus (H3.6)', () => {
+    const toolLine = (prompt: string) => prompt.split('\n').find((line) => line.startsWith('You can call the following tools:'));
+    const a = toolLine(promptFor(allSkills, { focus: { skillId: 'web-access', source: 'creator' } }));
+    const b = toolLine(promptFor(allSkills, { focus: { skillId: 'programming', source: 'creator' } }));
+    const none = toolLine(promptFor(allSkills));
+    expect(a).toBeDefined();
+    expect(a).toBe(b);
+    expect(a).toBe(none);
+  });
+
+  it('keeps the visible tool set when the focus is switched in place', () => {
+    const state = createRuntimeCompositionState({ ...baseDescriptor, resolvedSkills: allSkills, focus: { skillId: 'web-access', source: 'creator' } });
+    const before = getVisibleToolNames(state);
+    state.runtimeDescriptor.focus = { skillId: 'programming', source: 'agent' };
+    expect(getVisibleToolNames(state)).toEqual(before);
+  });
+
+  it('cuts a long description on the index line at the configured limit and marks the cut', () => {
+    const long = { ...externalSkill, description: 'x'.repeat(500) };
+    const state = createRuntimeCompositionState({ ...baseDescriptor, resolvedSkills: [BASE_SKILL, long] });
+    const prompt = buildSystemPrompt(state, timing, undefined, undefined, { descriptionMaxChars: 100 });
+    expect(prompt).toContain('x'.repeat(50));
+    expect(prompt).not.toContain('x'.repeat(150));
+    expect(prompt).toContain('…');
+  });
+});
+
+describe('the children block (plan 003, C1)', () => {
+  const timing = createPromptTimingContext({
+    currentTimeMs: Date.parse('2026-12-04T10:00:00.000Z'),
+    nominalTickIntervalMs: 900_000,
+    expectedNextTickAtMs: Date.parse('2026-12-04T10:15:00.000Z'),
+  });
+  const withChildren = [BASE_SKILL, CHILD_AGENT_MANAGEMENT_SKILL];
+
+  function promptFor(options: { skills?: SkillDefinition[]; childCount?: number; focus?: RuntimeDescriptor['focus'] }): string {
+    const state = createRuntimeCompositionState(
+      // Other tests change the shared budgets in place, so this block's own budget is set here.
+      { ...baseDescriptor, budgets: { ...baseDescriptor.budgets, maxContextBlockChars: 4_000 }, resolvedSkills: options.skills ?? withChildren, focus: options.focus ?? null },
+      { workspaceRoot: null, childCount: options.childCount },
+    );
+    return buildSystemPrompt(state, timing);
+  }
+
+  it('tells an agent with children to check them each run and where to read how', () => {
+    const prompt = promptFor({ childCount: 2 });
+    expect(prompt).toContain('## Child Agents');
+    expect(prompt).toContain('You have 2 child agents. Check on them at the start of each run with `list_child_agents`.');
+    expect(prompt).toContain('`system/child-agent-management`');
+  });
+
+  it('uses the singular for one child', () => {
+    expect(promptFor({ childCount: 1 })).toContain('You have 1 child agent. Check');
+  });
+
+  it('says nothing without children, or when the count is unknown', () => {
+    expect(promptFor({ childCount: 0 })).not.toContain('## Child Agents');
+    expect(promptFor({ childCount: undefined })).not.toContain('## Child Agents');
+  });
+
+  it('says nothing when the agent does not hold the skill, because it cannot use the child tools', () => {
+    expect(promptFor({ skills: [BASE_SKILL], childCount: 3 })).not.toContain('## Child Agents');
+  });
+
+  it('says nothing when the skill is the focus, because its text already carries the duty', () => {
+    const prompt = promptFor({ childCount: 3, focus: { skillId: CHILD_AGENT_MANAGEMENT_SKILL.id, source: 'creator' } });
+    expect(prompt).not.toContain('## Child Agents');
+    expect(prompt).toContain('Each tick/session check the child agents you have');
+  });
+});
+
+describe('the focus survives the ways the runtime replaces its descriptor (plan 003)', () => {
+  it('takes the focus from an agent.runtime.config_update, which replaces the whole descriptor', () => {
+    const state = createRuntimeCompositionState({ ...baseDescriptor, focus: { skillId: 'web-access', source: 'default' } });
+    applyRuntimeMessage(state, {
+      type: 'agent.runtime.config_update',
+      payload: { reason: 'readiness_changed', runtimeDescriptor: { ...baseDescriptor, focus: { skillId: 'programming', source: 'creator' } } },
+    });
+    expect(state.runtimeDescriptor.focus).toEqual({ skillId: 'programming', source: 'creator' });
+  });
+
+  it('reads an update without a focus as no focus, so a stale one is not kept', () => {
+    const state = createRuntimeCompositionState({ ...baseDescriptor, focus: { skillId: 'web-access', source: 'creator' } });
+    applyRuntimeMessage(state, { type: 'agent.runtime.config_update', payload: { reason: 'readiness_changed', runtimeDescriptor: baseDescriptor } });
+    expect(state.runtimeDescriptor.focus).toBeUndefined();
   });
 });
 

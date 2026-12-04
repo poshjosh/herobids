@@ -767,6 +767,8 @@ agentRuntime:
     maxAutoAssigned: 5                 # most platform skills one resolution may add (0 = report only; ceiling 8)
     maxWordsPerSkill: 10               # most words read from one skill's requires; the rest are ignored (ceiling 20)
     brokerTimeoutSeconds: 15           # how long start-up or add_skills waits for the broker to confirm one assignment (ceiling 60)
+  skillIndex:
+    descriptionMaxChars: 300           # most characters of a skill's description on its line of the prompt's skill index; a cut is marked with an ellipsis (min 40, ceiling 1000)
 # Market intelligence — always-on discovery coordinator and monitor.
 # Controls the background market intelligence subsystem that wakes agents
 # when market conditions match their registered watches.

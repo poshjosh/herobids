@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { PEER_DROP_DETAILS } from './conversations/conversation.js';
 import { FINISH_RUN_STATUSES, FINISH_RUN_REASON_MAX_LENGTH } from './tools.js';
+import { SKILL_REF_MAX_LENGTH } from './skills.js';
 // Trading-owned protocol/enums relocated to a trading-owned module for trading-layer
 // independence (source-fix request 002). Imported here for internal use (schema
 // composition + message-type map) and re-exported below so the public API surface of
@@ -264,18 +265,54 @@ export const ConnectionRequestPayloadSchema = z.object({
 });
 export type ConnectionRequestPayload = z.infer<typeof ConnectionRequestPayloadSchema>;
 
-/** Brokered prompt update — agent rewrites its own standing goal. */
+/** The focus skill after a brokered change (ADR 020 §2): what the next run's prompt will inline. */
+export const FocusStateSchema = z.object({
+  skillId: z.string().min(1),
+  source: z.enum(['creator', 'agent', 'default']),
+});
+
+/** Brokered prompt update: the agent rewrites its own standing goal, and optionally its focus skill (a creator-approved change). */
 export const UpdatePromptPayloadSchema = z.object({
   prompt: z.string().min(1).max(8000),
+  /** The skill to store as the creator's focus with the new goal. Must be assigned to the agent and not a harness skill. */
+  focusSkillId: z.string().min(1).max(SKILL_REF_MAX_LENGTH).optional(),
   requestMessageId: z.string().min(1),
 });
 export type UpdatePromptPayload = z.infer<typeof UpdatePromptPayloadSchema>;
-
 export const UpdatePromptResultSchema = z.discriminatedUnion('status', [
-  z.object({ status: z.literal('ok'), promptLength: z.number().int().nonnegative() }),
+  z.object({
+    status: z.literal('ok'),
+    promptLength: z.number().int().nonnegative(),
+    /** Set when the call changed the focus: the focus the next run will use. */
+    focus: FocusStateSchema.optional(),
+  }),
   z.object({ status: z.literal('error'), error: z.string().min(1), errorCode: z.string().min(1) }),
 ]);
 export type UpdatePromptResult = z.infer<typeof UpdatePromptResultSchema>;
+
+/** Error code of a focus write that lost a race with another focus write on the same agent. Retrying is safe. */
+export const FOCUS_CONFLICT_ERROR_CODE = 'focus.conflict';
+/** Brokered focus switch (`set_focus_skill`): the agent asks to make one of its skills the focus. */
+export const SetFocusSkillPayloadSchema = z.object({
+  skillId: z.string().min(1).max(SKILL_REF_MAX_LENGTH),
+  requestMessageId: z.string().min(1),
+});
+export type SetFocusSkillPayload = z.infer<typeof SetFocusSkillPayloadSchema>;
+/**
+ * `scope` says how long the switch lasts: `run` when the creator chose the focus (the next run starts with the
+ * creator's choice again, so nothing is stored), `persistent` otherwise (stored with the assignment). `focus` is what
+ * the next run will use, which is the creator's focus for `run`.
+ */
+export const SetFocusSkillResultSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('ok'),
+    scope: z.enum(['run', 'persistent']),
+    skillId: z.string().min(1),
+    focus: FocusStateSchema,
+  }),
+  z.object({ status: z.literal('error'), error: z.string().min(1), errorCode: z.string().min(1) }),
+]);
+export type SetFocusSkillResult = z.infer<typeof SetFocusSkillResultSchema>;
 
 /**
  * Hard ceiling on a peer message body at every boundary (tool, broker payload, stream payload, and the configured
@@ -533,6 +570,7 @@ export const AGENT_MESSAGE_TYPES = {
   MANAGE_AGENT_SKILLS: 'agent.manage_skills',
   REQUEST_CONNECTION: 'agent.request_connection',
   UPDATE_PROMPT: 'agent.update_prompt',
+  SET_FOCUS_SKILL: 'agent.set_focus_skill',
   PEER_SEND: 'agent.peer.send',
   PEER_DROP: 'agent.peer.drop',
 } as const;
@@ -772,6 +810,7 @@ export const MESSAGE_PAYLOAD_SCHEMAS: Record<string, z.ZodType> = {
   [AGENT_MESSAGE_TYPES.MANAGE_AGENT_SKILLS]: ManageAgentSkillsPayloadSchema,
   [AGENT_MESSAGE_TYPES.REQUEST_CONNECTION]: ConnectionRequestPayloadSchema,
   [AGENT_MESSAGE_TYPES.UPDATE_PROMPT]: UpdatePromptPayloadSchema,
+  [AGENT_MESSAGE_TYPES.SET_FOCUS_SKILL]: SetFocusSkillPayloadSchema,
   [AGENT_MESSAGE_TYPES.PEER_SEND]: PeerSendPayloadSchema,
   [AGENT_MESSAGE_TYPES.PEER_DROP]: PeerDropPayloadSchema,
   [INSTANCE_MESSAGE_TYPES.CONTEXT_SNAPSHOT]: ContextSnapshotPayloadSchema,

@@ -3004,8 +3004,8 @@ describe('GET /agents/:id — activeSession suppression for terminal-state agent
     expect(res.statusCode).toBe(200);
     // The stale session must not leak into the response — regression for bug 005.
     expect(res.json().activeSession).toBeNull();
-    // Three SELECTs: agent lookup + skill assignment lookup + chat addresses lookup.
-    expect(db.select).toHaveBeenCalledTimes(3);
+    // Four SELECTs: agent lookup + skill assignment lookup + focus lookup + chat addresses lookup.
+    expect(db.select).toHaveBeenCalledTimes(4);
   });
 
   it('returns the activeSession for an active agent that has an unhealthy session', async () => {
@@ -3029,8 +3029,8 @@ describe('GET /agents/:id — activeSession suppression for terminal-state agent
     expect(res.statusCode).toBe(200);
     expect(res.json().activeSession).toMatchObject({ id: 'session-42', status: 'unhealthy' });
     expect(res.json()).toMatchObject({ provider: 'openai', lightModel: 'gpt-4o-mini', heavyModel: 'gpt-4o' });
-    // Four SELECTs: agent lookup + session lookup + skill assignment lookup + chat addresses lookup.
-    expect(db.select).toHaveBeenCalledTimes(4);
+    // Five SELECTs: agent lookup + session lookup + skill assignment lookup + focus lookup + chat addresses lookup.
+    expect(db.select).toHaveBeenCalledTimes(5);
   });
 
   it('exposes startupProgress for a starting session and never the placement or key fields', async () => {

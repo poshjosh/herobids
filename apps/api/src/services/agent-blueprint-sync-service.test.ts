@@ -319,6 +319,71 @@ describe('ensurePublishedBlueprintForAgent', () => {
     expect(skillInserts[1]!.orderIndex).toBe(1);
   });
 
+  // ── Focus skill (plan 003) ─────────────────────────────────────────────────
+  it('carries only the creator\'s focus skill into the blueprint revision', async () => {
+    const tracker = makeInsertTracker();
+    const agent = makeAgentRow({ blueprintId: null, blueprintRevisionId: null });
+    const selectResults: unknown[][] = [
+      [agent],
+      [
+        { skillId: 'skill-a', skillRevisionId: 'skill-a:v1', focusSource: null },
+        { skillId: 'skill-b', skillRevisionId: 'skill-b:v1', focusSource: 'creator' },
+        { skillId: 'skill-c', skillRevisionId: 'skill-c:v1', focusSource: null },
+      ],
+    ];
+    await ensurePublishedBlueprintForAgent(buildMockDb(selectResults, tracker), agent.id, agent.userId);
+    const skillInserts = tracker.inserted.filter((r) => 'orderIndex' in r && 'skillId' in r);
+    expect(skillInserts.map((row) => row['isFocus'])).toEqual([false, true, false]);
+  });
+
+  it('does not carry an agent-set focus into the blueprint', async () => {
+    const tracker = makeInsertTracker();
+    const agent = makeAgentRow({ blueprintId: null, blueprintRevisionId: null });
+    const selectResults: unknown[][] = [
+      [agent],
+      [{ skillId: 'skill-a', skillRevisionId: 'skill-a:v1', focusSource: 'agent' }],
+    ];
+    await ensurePublishedBlueprintForAgent(buildMockDb(selectResults, tracker), agent.id, agent.userId);
+    const skillInserts = tracker.inserted.filter((r) => 'orderIndex' in r && 'skillId' in r);
+    expect(skillInserts.map((row) => row['isFocus'])).toEqual([false]);
+  });
+
+  it('creates a new revision when only the creator\'s focus changed', async () => {
+    const tracker = makeInsertTracker();
+    const agent = makeAgentRow({ blueprintId: 'bp-1', blueprintRevisionId: 'rev-1' });
+    const payload = agentProjectedPayload(agent);
+    const revision = makeRevisionRow({ id: 'rev-1', blueprintId: 'bp-1', payload: payload as unknown as Record<string, unknown> });
+    const selectResults: unknown[][] = [
+      [agent],
+      [{ skillId: 'skill-a', skillRevisionId: 'skill-a:v1', focusSource: 'creator' }],
+      [makeBlueprintRow({ id: 'bp-1', currentRevisionId: 'rev-1', publishedRevisionId: 'rev-1' })],
+      [revision],
+      // The stored revision has the same skill and no focus.
+      [{ skillId: 'skill-a', skillRevisionId: 'skill-a:v1', isFocus: false }],
+      [makeBlueprintRow({ id: 'bp-1', currentRevisionId: 'rev-1', publishedRevisionId: 'rev-1' })],
+    ];
+    const result = await ensurePublishedBlueprintForAgent(buildMockDb(selectResults, tracker), agent.id, agent.userId);
+    expect(result.ok && result.data.action).toBe('revised');
+    expect(tracker.inserted.filter((r) => r['version'] === 2)).toHaveLength(1);
+    expect(tracker.inserted.filter((r) => 'orderIndex' in r && 'skillId' in r).map((row) => row['isFocus'])).toEqual([true]);
+  });
+
+  it('keeps the revision when the focus is the same', async () => {
+    const tracker = makeInsertTracker();
+    const agent = makeAgentRow({ blueprintId: 'bp-1', blueprintRevisionId: 'rev-1' });
+    const payload = agentProjectedPayload(agent);
+    const revision = makeRevisionRow({ id: 'rev-1', blueprintId: 'bp-1', payload: payload as unknown as Record<string, unknown> });
+    const selectResults: unknown[][] = [
+      [agent],
+      [{ skillId: 'skill-a', skillRevisionId: 'skill-a:v1', focusSource: 'creator' }],
+      [makeBlueprintRow({ id: 'bp-1', currentRevisionId: 'rev-1', publishedRevisionId: 'rev-1' })],
+      [revision],
+      [{ skillId: 'skill-a', skillRevisionId: 'skill-a:v1', isFocus: true }],
+    ];
+    const result = await ensurePublishedBlueprintForAgent(buildMockDb(selectResults, tracker), agent.id, agent.userId);
+    expect(result.ok && result.data.action).toBe('unchanged');
+  });
+
   // ── Test 1c: Skill portability check fails → 'blueprint.skill_portability' ──
 
   it('returns blueprint.skill_portability when validateSkillPortability fails', async () => {

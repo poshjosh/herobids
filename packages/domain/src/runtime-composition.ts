@@ -1,5 +1,6 @@
 import type { CapabilityReadiness } from './platform.js';
 import type { SkillDefinition } from './skills.js';
+import type { ResolvedFocus } from './skill-focus.js';
 
 export interface RuntimeFamilyBindingDescriptor {
   family: string;
@@ -61,6 +62,11 @@ export interface RuntimeDescriptor {
   /** Authorization mode for agent-direct trade decisions: 'direct' (execute immediately) or 'approval_required' (require user approval). */
   authorizationMode: string;
   resolvedSkills: SkillDefinition[];
+  /**
+   * The focus skill: the one capability skill inlined in the system prompt (ADR 020 §2). Absent or null means no focus,
+   * which is also how a descriptor built before this field existed reads.
+   */
+  focus?: ResolvedFocus | null;
   grantedConnectionsByFamily: Record<string, RuntimeFamilyBindingDescriptor[]>;
   defaultConnectionByFamily: Record<string, string | null>;
   readinessByFamily: Record<string, CapabilityReadiness>;

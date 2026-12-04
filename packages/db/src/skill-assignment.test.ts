@@ -3,6 +3,8 @@ import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import {
   getRequirementsResolvedFor,
+  getStoredFocus,
+  setStoredFocusInTx,
   resolveSkillIdsBySlugOrId,
   setRequirementsResolvedForInTx,
   syncAgentSkillAssignments,
@@ -547,5 +549,116 @@ describe.skipIf(!BASE_URL)('syncAgentSkillAssignmentsInTx without provenance con
       { skillId: b.skillId, skillRevisionId: b.skillRevisionId, orderIndex: 2 },
     ]);
     expect(await readEvents()).toEqual([]);
+  });
+});
+
+// ── Focus skill (plan 003): one per agent, survives a full replace ──
+
+describe.skipIf(!BASE_URL)('focus skill storage (integration)', () => {
+  let scratch: ScratchDatabase;
+  let pool: postgres.Sql;
+  let db: Database;
+  let a: { skillId: string; skillRevisionId: string };
+  let b: { skillId: string; skillRevisionId: string };
+
+  beforeAll(async () => {
+    scratch = await createScratchDatabase(BASE_URL!, '9999_all.sql');
+    const { host, port, user, pass, database } = scratch.sql.options;
+    pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
+    db = drizzle(pool, { schema }) as unknown as Database;
+  }, 120_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await scratch?.drop();
+  });
+
+  beforeEach(async () => {
+    await truncate(scratch.sql, 'agent_skills', 'skill_usage_events', 'skills', 'agents', 'users');
+    await scratch.sql`INSERT INTO users (id, username, display_name, email) VALUES
+      ('user-U', 'owner', 'Owner', 'owner@example.test')`;
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status) VALUES
+      ('agent-1', 'user-U', 'Momo', 'p', 'active')`;
+    a = await upsertExternalSkill(db, { sourceRef: 'o/r/a', name: 'a', description: '' });
+    b = await upsertExternalSkill(db, { sourceRef: 'o/r/b', name: 'b', description: '' });
+  });
+
+  const sync = (
+    assignments: Array<{ skillId: string; skillRevisionId: string }>,
+    options?: { focusSkillId?: string | null },
+  ) => db.transaction((tx) => syncAgentSkillAssignmentsInTx(tx, 'agent-1', 'user-U', assignments, 'user_select', options));
+
+  async function focusRows() {
+    const rows = await scratch.sql`SELECT skill_id, focus_source FROM agent_skills
+      WHERE agent_id = 'agent-1' AND focus_source IS NOT NULL`;
+    return rows.map((row) => ({ skillId: row['skill_id'] as string, source: row['focus_source'] as string }));
+  }
+
+  it('stores the creator\'s focus with the assignment', async () => {
+    await sync([a, b], { focusSkillId: b.skillId });
+    expect(await focusRows()).toEqual([{ skillId: b.skillId, source: 'creator' }]);
+  });
+
+  it('keeps the focus through a full replace that omits it', async () => {
+    await sync([a, b], { focusSkillId: b.skillId });
+    await sync([b, a]);
+    expect(await focusRows()).toEqual([{ skillId: b.skillId, source: 'creator' }]);
+  });
+
+  it('keeps an agent-set focus through a full replace', async () => {
+    await sync([a, b]);
+    await db.transaction((tx) => setStoredFocusInTx(tx, 'agent-1', a.skillId, 'agent'));
+    await sync([a, b]);
+    expect(await focusRows()).toEqual([{ skillId: a.skillId, source: 'agent' }]);
+  });
+
+  it('replaces the focus when the creator picks another skill, leaving exactly one', async () => {
+    await sync([a, b], { focusSkillId: a.skillId });
+    await sync([a, b], { focusSkillId: b.skillId });
+    expect(await focusRows()).toEqual([{ skillId: b.skillId, source: 'creator' }]);
+  });
+
+  it('clears the focus when asked to with null', async () => {
+    await sync([a, b], { focusSkillId: a.skillId });
+    await sync([a, b], { focusSkillId: null });
+    expect(await focusRows()).toEqual([]);
+  });
+
+  it('removes the focus together with its skill', async () => {
+    await sync([a, b], { focusSkillId: b.skillId });
+    await sync([a]);
+    expect(await focusRows()).toEqual([]);
+  });
+
+  it('refuses a focus that is not one of the assignments', async () => {
+    await expect(sync([a], { focusSkillId: b.skillId })).rejects.toThrow(/not one of the agent's assignments/);
+    expect(await focusRows()).toEqual([]);
+  });
+
+  it('refuses a second focus on the same agent at the database', async () => {
+    await sync([a, b]);
+    await expect(scratch.sql`UPDATE agent_skills SET focus_source = 'creator' WHERE agent_id = 'agent-1'`).rejects.toThrow();
+  });
+
+  it('refuses a focus source other than creator or agent', async () => {
+    await sync([a]);
+    await expect(scratch.sql`UPDATE agent_skills SET focus_source = 'default' WHERE agent_id = 'agent-1'`).rejects.toThrow();
+  });
+
+  it('reads back the stored focus', async () => {
+    await sync([a, b]);
+    expect(await getStoredFocus(db, 'agent-1')).toBeNull();
+    await db.transaction((tx) => setStoredFocusInTx(tx, 'agent-1', b.skillId, 'agent'));
+    expect(await getStoredFocus(db, 'agent-1')).toEqual({ skillId: b.skillId, source: 'agent' });
+  });
+
+  it('reports false when the skill to focus is not assigned', async () => {
+    await sync([a]);
+    expect(await db.transaction((tx) => setStoredFocusInTx(tx, 'agent-1', b.skillId, 'agent'))).toBe(false);
+  });
+  it('keeps the old focus when the new skill is not assigned', async () => {
+    await sync([a], { focusSkillId: a.skillId });
+    expect(await db.transaction((tx) => setStoredFocusInTx(tx, 'agent-1', b.skillId, 'agent'))).toBe(false);
+    expect(await focusRows()).toEqual([{ skillId: a.skillId, source: 'creator' }]);
   });
 });

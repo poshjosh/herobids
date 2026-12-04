@@ -1,37 +1,34 @@
-// Phase 4 T7 — read_skill loads an installed external skill's body from the
-// workspace and marks it loaded for the session.
+// read_skill returns the full instructions of any skill the agent holds (system, user, external), for this run.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolContext } from '@herobids/domain';
 import { readSkillTool } from './read-skill.js';
+import {
+  EXTERNAL_REF,
+  EXTERNAL_SKILL,
+  SYSTEM_LONG_RUNNING,
+  SYSTEM_PROGRAMMING,
+  USER_SKILL,
+  makeExternalSession,
+  makeSkillSession,
+} from './skill-session.fixture.js';
 
-const REF = 'traderton/skills/crypto-trading';
 const SKILL_DIR = 'crypto-trading';
 
 let workspaceRoot: string;
 let agentId: string;
 
-function makeSession(available = true) {
-  const loaded = new Map<string, string>();
-  return {
-    assignedRefs: () => [REF],
-    availabilityFor: () => ({ available, name: 'Crypto Trading', description: 'trade' }),
-    markLoaded: (ref: string, body: string) => loaded.set(ref, body),
-    isLoaded: (ref: string) => loaded.has(ref),
-    _loaded: loaded,
-  };
-}
-
 function makeCtx(
-  session: ReturnType<typeof makeSession> | undefined,
-  installer?: { install: ReturnType<typeof vi.fn> },
+  session: ReturnType<typeof makeSkillSession> | undefined,
+  options: { external?: ToolContext['externalSkillSession']; installer?: { install: ReturnType<typeof vi.fn> } } = {},
 ): ToolContext {
   return {
     agentId,
-    externalSkillSession: session,
-    externalSkillInstaller: installer,
+    skillSession: session,
+    externalSkillSession: options.external ?? makeExternalSession(),
+    externalSkillInstaller: options.installer,
   } as unknown as ToolContext;
 }
 
@@ -49,19 +46,16 @@ function fakeInstaller(options: { writeSkill: boolean; ok?: boolean; error?: str
   return { install };
 }
 
+const skillPath = () => join(workspaceRoot, '.agents', 'skills', SKILL_DIR, 'SKILL.md');
+
 beforeEach(async () => {
   workspaceRoot = await mkdtemp(join(tmpdir(), 'read-skill-'));
   agentId = 'agent-under-test';
-  // read_skill resolves the workspace via getWorkspacePaths(agentId), which
-  // honours AGENT_WORKSPACE_ROOT — point it at our temp dir.
+  // The workspace is resolved with getWorkspacePaths(agentId), which honours AGENT_WORKSPACE_ROOT.
   process.env['AGENT_WORKSPACE_ROOT'] = workspaceRoot;
   const dir = join(workspaceRoot, '.agents', 'skills', SKILL_DIR);
   await mkdir(dir, { recursive: true });
-  await writeFile(
-    join(dir, 'SKILL.md'),
-    '---\nname: crypto-trading\ndescription: trade\n---\nBODY LINE ONE\nBODY LINE TWO\n',
-    'utf-8',
-  );
+  await writeFile(skillPath(), '---\nname: crypto-trading\ndescription: trade\n---\nBODY LINE ONE\nBODY LINE TWO\n', 'utf-8');
 });
 
 afterEach(async () => {
@@ -70,244 +64,203 @@ afterEach(async () => {
 });
 
 describe('read_skill', () => {
-  it('loads the installed SKILL.md body (frontmatter stripped) and marks it loaded', async () => {
-    const session = makeSession(true);
-    const result = await readSkillTool.execute({ ref: REF }, makeCtx(session));
+  it('reads the installed SKILL.md of an external skill, frontmatter stripped', async () => {
+    const session = makeSkillSession();
+    const result = await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(session));
     expect(result.success).toBe(true);
     const data = result.data as Record<string, unknown>;
-    expect(data.loaded).toBe(true);
+    expect(data.available).toBe(true);
+    expect(data.ref).toBe(EXTERNAL_REF);
     expect(String(data.instructions)).toContain('BODY LINE ONE');
     expect(String(data.instructions)).not.toContain('name: crypto-trading');
-    expect(session.isLoaded(REF)).toBe(true);
+    expect(session._read.has(EXTERNAL_SKILL.id)).toBe(true);
   });
 
-  it('accepts the owner/repo@skill form as well as owner/repo/skill', async () => {
-    const session = makeSession(true);
-    const result = await readSkillTool.execute({ ref: 'traderton/skills@crypto-trading' }, makeCtx(session));
+  it('reads a system skill from its definition (H4: system)', async () => {
+    const result = await readSkillTool.execute({ ref: 'system/programming' }, makeCtx(makeSkillSession()));
     expect(result.success).toBe(true);
-    expect((result.data as Record<string, unknown>).loaded).toBe(true);
+    const data = result.data as Record<string, unknown>;
+    expect(data.instructions).toBe('PROGRAMMING BODY');
+    expect(data.skillClass).toBe('capability');
+    expect(data.ref).toBe('system/programming');
   });
 
-  it('rejects a ref not assigned to the agent', async () => {
-    const session = makeSession(true);
-    const result = await readSkillTool.execute({ ref: 'someone/else/skill' }, makeCtx(session));
+  it('reads a user skill from its definition (H4: user)', async () => {
+    const result = await readSkillTool.execute({ ref: 'alice/weather' }, makeCtx(makeSkillSession()));
+    expect((result.data as Record<string, unknown>).instructions).toBe('WEATHER BODY');
+  });
+
+  it('reads a harness skill too, and says it is one', async () => {
+    const result = await readSkillTool.execute({ ref: 'system/long-running-task' }, makeCtx(makeSkillSession()));
+    const data = result.data as Record<string, unknown>;
+    expect(data.instructions).toBe('LRT BODY');
+    expect(data.skillClass).toBe('harness');
+  });
+
+  it('accepts the skill id and the owner/repo@skill spelling of an external ref', async () => {
+    const byId = await readSkillTool.execute({ ref: 'programming' }, makeCtx(makeSkillSession()));
+    expect((byId.data as Record<string, unknown>).instructions).toBe('PROGRAMMING BODY');
+    const bySpelling = await readSkillTool.execute({ ref: 'traderton/skills@crypto-trading' }, makeCtx(makeSkillSession()));
+    expect(String((bySpelling.data as Record<string, unknown>).instructions)).toContain('BODY LINE ONE');
+  });
+
+  it('no longer refuses a system skill with skill.not_external', async () => {
+    const result = await readSkillTool.execute({ ref: 'system/programming' }, makeCtx(makeSkillSession()));
+    expect(result.errorCode).not.toBe('skill.not_external');
+  });
+
+  it('refuses a skill the agent does not hold', async () => {
+    const result = await readSkillTool.execute({ ref: 'someone/else/skill' }, makeCtx(makeSkillSession()));
     expect(result.success).toBe(false);
+    expect(result.errorCode).toBe('skill.not_assigned');
+    expect(String(result.error)).toContain('add_skills');
+  });
+
+  it('refuses a system skill that is not assigned', async () => {
+    const result = await readSkillTool.execute({ ref: 'system/email' }, makeCtx(makeSkillSession([SYSTEM_PROGRAMMING])));
     expect(result.errorCode).toBe('skill.not_assigned');
   });
 
-  it('rejects a system skill with skill.not_external and does not attempt an install', async () => {
+  it('refuses a bare name that is not a ref, slug or id of a held skill', async () => {
+    const result = await readSkillTool.execute({ ref: 'crypto-trading' }, makeCtx(makeSkillSession()));
+    expect(result.success).toBe(false);
+    expect(result.errorCode).toBe('skill.not_assigned');
+  });
+  it('still installs a missing SKILL.md when refresh is true on a skill already read', async () => {
+    const session = makeSkillSession();
+    await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(session));
+    await rm(join(workspaceRoot, '.agents', 'skills', SKILL_DIR), { recursive: true, force: true });
     const installer = fakeInstaller({ writeSkill: true });
-    const result = await readSkillTool.execute({ ref: 'system/programming' }, makeCtx(undefined, installer));
-    expect(result.success).toBe(false);
-    expect(result.errorCode).toBe('skill.not_external');
-    expect(String(result.error)).toContain('add_skills');
-    expect(installer.install).not.toHaveBeenCalled();
+    const result = await readSkillTool.execute({ ref: EXTERNAL_REF, refresh: true }, makeCtx(session, { installer }));
+    expect(String((result.data as Record<string, unknown>).instructions)).toContain('INSTALLED BODY');
+    expect(installer.install).toHaveBeenCalledTimes(1);
   });
-
-  it('rejects a system skill that is assigned, with skill.not_external', async () => {
-    const session = makeSession(true);
-    const result = await readSkillTool.execute({ ref: 'system/email' }, makeCtx(session));
-    expect(result.success).toBe(false);
-    expect(result.errorCode).toBe('skill.not_external');
+  it('with refresh still refuses an unassigned skill and still reports an unavailable one', async () => {
+    const refused = await readSkillTool.execute({ ref: 'someone/else/skill', refresh: true }, makeCtx(makeSkillSession()));
+    expect(refused.errorCode).toBe('skill.not_assigned');
+    const unavailable = await readSkillTool.execute(
+      { ref: EXTERNAL_REF, refresh: true },
+      makeCtx(makeSkillSession(), { external: makeExternalSession({ available: false }) }),
+    );
+    expect((unavailable.data as Record<string, unknown>).available).toBe(false);
   });
-
-  it('rejects an unknown system skill with skill.unknown and lists the valid slugs', async () => {
-    const result = await readSkillTool.execute({ ref: 'system/programing' }, makeCtx(undefined));
-    expect(result.success).toBe(false);
-    expect(result.errorCode).toBe('skill.unknown');
-    expect(String(result.error)).toContain('system/programming');
-  });
-
-  it('rejects a bare name with skill.invalid_ref', async () => {
-    const result = await readSkillTool.execute({ ref: 'programming' }, makeCtx(undefined));
-    expect(result.success).toBe(false);
-    expect(result.errorCode).toBe('skill.invalid_ref');
-    expect(String(result.error)).toContain('search_skills');
+  it('says so when there is no skill session', async () => {
+    const result = await readSkillTool.execute({ ref: 'system/programming' }, makeCtx(undefined));
+    expect(result.errorCode).toBe('skill.session_unavailable');
   });
 
   it('reports temporarily unavailable when this session marked the install failed', async () => {
-    const session = makeSession(false);
-    const result = await readSkillTool.execute({ ref: REF }, makeCtx(session));
+    const result = await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(makeSkillSession(), { external: makeExternalSession({ available: false }) }));
     expect(result.success).toBe(true);
     const data = result.data as Record<string, unknown>;
-    expect(data.loaded).toBe(false);
     expect(data.available).toBe(false);
-    expect(session.isLoaded(REF)).toBe(false);
+    expect(String(data.message)).toContain('temporarily unavailable');
+    expect(data).not.toHaveProperty('instructions');
   });
 
   it('reports not-installed when the body file is absent and the install fails', async () => {
     await rm(join(workspaceRoot, '.agents', 'skills', SKILL_DIR), { recursive: true, force: true });
-    const session = makeSession(true);
     const installer = fakeInstaller({ writeSkill: false, ok: false, error: 'network down' });
-    const result = await readSkillTool.execute({ ref: REF }, makeCtx(session, installer));
-    expect(result.success).toBe(true);
+    const result = await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(makeSkillSession(), { installer }));
     const data = result.data as Record<string, unknown>;
-    expect(data.loaded).toBe(false);
+    expect(data.available).toBe(false);
     expect(String(data.message)).toContain('network down');
   });
 
-  it('installs a missing assigned skill on read, then loads its body', async () => {
+  it('installs a missing assigned skill on read, then returns its body', async () => {
     await rm(join(workspaceRoot, '.agents', 'skills', SKILL_DIR), { recursive: true, force: true });
-    const session = makeSession(true);
     const installer = fakeInstaller({ writeSkill: true });
-    const result = await readSkillTool.execute({ ref: REF }, makeCtx(session, installer));
-    expect(result.success).toBe(true);
-    const data = result.data as Record<string, unknown>;
-    expect(data.loaded).toBe(true);
-    expect(String(data.instructions)).toContain('INSTALLED BODY');
+    const result = await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(makeSkillSession(), { installer }));
+    expect(String((result.data as Record<string, unknown>).instructions)).toContain('INSTALLED BODY');
     expect(installer.install).toHaveBeenCalledTimes(1);
-    expect(session.isLoaded(REF)).toBe(true);
   });
 
   it('does not run the installer when the body is already present', async () => {
-    const session = makeSession(true);
     const installer = fakeInstaller({ writeSkill: true });
-    const result = await readSkillTool.execute({ ref: REF }, makeCtx(session, installer));
-    expect((result.data as Record<string, unknown>).loaded).toBe(true);
+    await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(makeSkillSession(), { installer }));
     expect(installer.install).not.toHaveBeenCalled();
   });
 
-  it('lists the tools visible for a loaded skill and names any tagged tool that was dropped', async () => {
-    const base = makeSession(true);
-    const session = {
-      ...base,
-      toolReportFor: () => ({
-        outcome: 'tools_exposed',
-        toolNames: ['get_price'],
-        droppedTools: [{ name: 'ghost_tool', reason: 'not_in_local_registry' }],
-      }),
-    };
-    const result = await readSkillTool.execute({ ref: REF }, makeCtx(session));
+  it('reports not-written when the install exits 0 but produces no SKILL.md', async () => {
+    await rm(join(workspaceRoot, '.agents', 'skills', SKILL_DIR), { recursive: true, force: true });
+    const installer = fakeInstaller({ writeSkill: false });
+    const result = await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(makeSkillSession(), { installer }));
+    expect(String((result.data as Record<string, unknown>).message)).toContain('was not written');
+  });
+
+  it('lists the tools visible for an external skill and names any tagged tool that was dropped', async () => {
+    const external = makeExternalSession({
+      toolReport: { outcome: 'tools_exposed', toolNames: ['get_price'], droppedTools: [{ name: 'ghost_tool', reason: 'not_in_local_registry' }] },
+    });
+    const result = await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(makeSkillSession(), { external }));
     const data = result.data as Record<string, unknown>;
-    expect(data.loaded).toBe(true);
     expect(data.tools).toEqual(['get_price']);
     expect(data.droppedTools).toEqual([{ name: 'ghost_tool', reason: 'not_in_local_registry' }]);
     expect(String(data.toolNotice)).toContain('ghost_tool');
   });
 
   it('says the backend is unreachable when the skill was discovered as unreachable', async () => {
-    const base = makeSession(true);
-    const session = {
-      ...base,
-      toolReportFor: () => ({ outcome: 'backend_unreachable', toolNames: [], droppedTools: [] }),
-    };
-    const result = await readSkillTool.execute({ ref: REF }, makeCtx(session));
-    const data = result.data as Record<string, unknown>;
-    expect(data.loaded).toBe(true);
-    expect(String(data.toolNotice)).toContain('backend unreachable');
-  });
-
-  it('reports not-written when the install exits 0 but produces no SKILL.md', async () => {
-    await rm(join(workspaceRoot, '.agents', 'skills', SKILL_DIR), { recursive: true, force: true });
-    const session = makeSession(true);
-    const installer = fakeInstaller({ writeSkill: false });
-    const result = await readSkillTool.execute({ ref: REF }, makeCtx(session, installer));
-    const data = result.data as Record<string, unknown>;
-    expect(data.loaded).toBe(false);
-    expect(String(data.message)).toContain('was not written');
+    const external = makeExternalSession({ toolReport: { outcome: 'backend_unreachable', toolNames: [], droppedTools: [] } });
+    const result = await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(makeSkillSession(), { external }));
+    expect(String((result.data as Record<string, unknown>).toolNotice)).toContain('backend unreachable');
   });
 });
 
-describe('read_skill on an already-loaded skill', () => {
-  const skillPath = () => join(workspaceRoot, '.agents', 'skills', SKILL_DIR, 'SKILL.md');
-
-  it('returns the body on the first call and no instructions on the second', async () => {
-    const session = makeSession(true);
-    const first = await readSkillTool.execute({ ref: REF }, makeCtx(session));
-    expect(String((first.data as Record<string, unknown>).instructions)).toContain('BODY LINE ONE');
-
-    const second = await readSkillTool.execute({ ref: REF }, makeCtx(session));
-    expect(second.success).toBe(true);
+describe('read_skill read twice in one run (bug 2026/11/15/001)', () => {
+  it('returns the body the first time and a pointer the second time', async () => {
+    const session = makeSkillSession();
+    const first = await readSkillTool.execute({ ref: 'system/programming' }, makeCtx(session));
+    expect((first.data as Record<string, unknown>).instructions).toBe('PROGRAMMING BODY');
+    const second = await readSkillTool.execute({ ref: 'system/programming' }, makeCtx(session));
     const data = second.data as Record<string, unknown>;
-    expect(data.loaded).toBe(true);
-    expect(data.available).toBe(true);
-    expect(data.alreadyLoaded).toBe(true);
+    expect(data.alreadyRead).toBe(true);
     expect(data).not.toHaveProperty('instructions');
     expect(String(data.message)).toContain('refresh: true');
   });
 
-  it('does not read SKILL.md from disk or run the installer on a repeat call', async () => {
-    const session = makeSession(true);
+  it('does not touch the disk or the installer on a repeat read of an external skill', async () => {
+    const session = makeSkillSession();
     const installer = fakeInstaller({ writeSkill: true });
-    await readSkillTool.execute({ ref: REF }, makeCtx(session, installer));
-    // Removing the file proves the repeat call does not touch the disk: a read
-    // would fall into the install path.
+    await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(session, { installer }));
     await rm(skillPath());
-
-    const second = await readSkillTool.execute({ ref: REF }, makeCtx(session, installer));
-    expect((second.data as Record<string, unknown>).alreadyLoaded).toBe(true);
+    const second = await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(session, { installer }));
+    expect((second.data as Record<string, unknown>).alreadyRead).toBe(true);
     expect(installer.install).not.toHaveBeenCalled();
-    expect(session._loaded.get(REF)).toContain('BODY LINE ONE');
   });
 
-  it('keeps the tool report fields on the repeat response', async () => {
-    const session = {
-      ...makeSession(true),
-      toolReportFor: () => ({
-        outcome: 'tools_exposed',
-        toolNames: ['get_price'],
-        droppedTools: [{ name: 'ghost_tool', reason: 'not_in_local_registry' }],
-      }),
-    };
-    await readSkillTool.execute({ ref: REF }, makeCtx(session));
-    const second = await readSkillTool.execute({ ref: REF }, makeCtx(session));
-    const data = second.data as Record<string, unknown>;
-    expect(data.alreadyLoaded).toBe(true);
-    expect(data.tools).toEqual(['get_price']);
-    expect(data.droppedTools).toEqual([{ name: 'ghost_tool', reason: 'not_in_local_registry' }]);
-    expect(String(data.toolNotice)).toContain('ghost_tool');
+  it('keeps the tool report on the repeat response', async () => {
+    const external = makeExternalSession({
+      toolReport: { outcome: 'tools_exposed', toolNames: ['get_price'], droppedTools: [] },
+    });
+    const session = makeSkillSession();
+    await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(session, { external }));
+    const second = await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(session, { external }));
+    expect((second.data as Record<string, unknown>).tools).toEqual(['get_price']);
   });
 
-  it('re-reads SKILL.md and updates the stored body when refresh is true', async () => {
-    const session = makeSession(true);
-    await readSkillTool.execute({ ref: REF }, makeCtx(session));
+  it('returns the body again when refresh is true, re-reading the file', async () => {
+    const session = makeSkillSession();
+    await readSkillTool.execute({ ref: EXTERNAL_REF }, makeCtx(session));
     await writeFile(skillPath(), '---\nname: crypto-trading\ndescription: trade\n---\nUPDATED BODY\n', 'utf-8');
-
-    const result = await readSkillTool.execute({ ref: REF, refresh: true }, makeCtx(session));
+    const result = await readSkillTool.execute({ ref: EXTERNAL_REF, refresh: true }, makeCtx(session));
     const data = result.data as Record<string, unknown>;
-    expect(data.loaded).toBe(true);
-    expect(data).not.toHaveProperty('alreadyLoaded');
+    expect(data).not.toHaveProperty('alreadyRead');
     expect(String(data.instructions)).toContain('UPDATED BODY');
-    expect(session._loaded.get(REF)).toContain('UPDATED BODY');
   });
 
-  it('still installs a missing SKILL.md when refresh is true on a loaded skill', async () => {
-    const session = makeSession(true);
-    await readSkillTool.execute({ ref: REF }, makeCtx(session));
-    await rm(join(workspaceRoot, '.agents', 'skills', SKILL_DIR), { recursive: true, force: true });
-    const installer = fakeInstaller({ writeSkill: true });
-
-    const result = await readSkillTool.execute({ ref: REF, refresh: true }, makeCtx(session, installer));
-    expect(String((result.data as Record<string, unknown>).instructions)).toContain('INSTALLED BODY');
-    expect(installer.install).toHaveBeenCalledTimes(1);
+  it('reads a different skill even when another was read', async () => {
+    const session = makeSkillSession();
+    await readSkillTool.execute({ ref: 'system/programming' }, makeCtx(session));
+    const result = await readSkillTool.execute({ ref: 'alice/weather' }, makeCtx(session));
+    expect((result.data as Record<string, unknown>).instructions).toBe('WEATHER BODY');
   });
 
-  it('loads a different ref even when another skill is already loaded', async () => {
-    const otherRef = 'traderton/skills/other-skill';
-    const dir = join(workspaceRoot, '.agents', 'skills', 'other-skill');
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, 'SKILL.md'), '---\nname: other-skill\ndescription: x\n---\nOTHER BODY\n', 'utf-8');
-    const session = { ...makeSession(true), assignedRefs: () => [REF, otherRef] };
-    await readSkillTool.execute({ ref: REF }, makeCtx(session));
-
-    const result = await readSkillTool.execute({ ref: otherRef }, makeCtx(session));
-    const data = result.data as Record<string, unknown>;
-    expect(data).not.toHaveProperty('alreadyLoaded');
-    expect(String(data.instructions)).toContain('OTHER BODY');
-  });
-
-  it('still rejects a not-assigned ref and still reports an unavailable skill', async () => {
-    const loadedSession = makeSession(true);
-    loadedSession.markLoaded('someone/else/skill', 'stale');
-    const notAssigned = await readSkillTool.execute({ ref: 'someone/else/skill' }, makeCtx(loadedSession));
-    expect(notAssigned.errorCode).toBe('skill.not_assigned');
-
-    const unavailableSession = makeSession(false);
-    unavailableSession.markLoaded(REF, 'old body');
-    const unavailable = await readSkillTool.execute({ ref: REF }, makeCtx(unavailableSession));
-    const data = unavailable.data as Record<string, unknown>;
-    expect(data.available).toBe(false);
-    expect(data).not.toHaveProperty('alreadyLoaded');
+  it('is a new read in a new run, because the runtime clears what was read', async () => {
+    const session = makeSkillSession([USER_SKILL]);
+    await readSkillTool.execute({ ref: 'alice/weather' }, makeCtx(session));
+    session._read.clear();
+    const result = await readSkillTool.execute({ ref: 'alice/weather' }, makeCtx(session));
+    expect((result.data as Record<string, unknown>).instructions).toBe('WEATHER BODY');
   });
 
   it('exposes refresh as an optional boolean in the tool JSON schema', () => {

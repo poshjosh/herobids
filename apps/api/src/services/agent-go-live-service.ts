@@ -91,12 +91,14 @@ export async function cloneAgentAsLive(params: GoLiveParams): Promise<GoLiveResu
     .innerJoin(connections, eq(agentConnections.connectionId, connections.id))
     .where(and(eq(agentConnections.agentId, sourceAgentId), eq(agentConnections.status, 'active')));
 
-  const sourceSkillRows = await db.select({ skillId: agentSkills.skillId })
+  const sourceSkillRows = await db.select({ skillId: agentSkills.skillId, focusSource: agentSkills.focusSource })
     .from(agentSkills)
     .where(eq(agentSkills.agentId, sourceAgentId))
     .orderBy(asc(agentSkills.orderIndex), asc(agentSkills.skillId));
 
   const sourceSkillIds = sourceSkillRows.map((r) => r.skillId);
+  // The live copy keeps the creator's own choice of focus (ADR 020 §2); an agent-set or default focus is not carried.
+  const sourceCreatorFocusId = sourceSkillRows.find((r) => r.focusSource === 'creator')?.skillId;
 
   const profileConnections: TradingProfileConnection[] = activeConnections.map((connection, index) => ({
     connectionId: connection.connectionId,
@@ -263,7 +265,7 @@ export async function cloneAgentAsLive(params: GoLiveParams): Promise<GoLiveResu
     const result = await createAgentFromPayload(
       tx,
       livePayload,
-      assignmentResolution.assignments ?? [],
+      (assignmentResolution.assignments ?? []).map((assignment) => ({ ...assignment, focus: assignment.skillId === sourceCreatorFocusId })),
       {
         userId,
         agentId: newAgentId,

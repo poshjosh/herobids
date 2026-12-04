@@ -18,7 +18,7 @@ export interface CreateBlueprintWithRevisionParams {
   strategyType: string | null;
   style: string | null;
   venueType: string | null;
-  skills?: Array<{ skillId: string; skillRevisionId: string; orderIndex?: number }>;
+  skills?: Array<{ skillId: string; skillRevisionId: string; orderIndex?: number; isFocus?: boolean }>;
   changeSummary?: string | null;
   createdByUserId: string;
 }
@@ -82,6 +82,7 @@ export class BlueprintRepository {
             skillId: s.skillId,
             skillRevisionId: s.skillRevisionId,
             orderIndex: s.orderIndex ?? i,
+            isFocus: s.isFocus ?? false,
           })),
         );
       }

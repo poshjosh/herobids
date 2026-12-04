@@ -5,7 +5,7 @@ import { and, asc, desc, eq, gte, ilike, inArray, isNull, lte, or, sql } from 'd
 import type { SQL } from 'drizzle-orm';
 import type { Database } from '@herobids/db';
 import type { PlanSkillsEntitlements, PlansConfig, ExternalSkillProvider, ExternalSkillSummary, SourceKind } from '@herobids/domain';
-import { buildSkillSlug, findUnknownSkillTools, inferDependsOn, slugify, tokenize, expandToken } from '@herobids/domain';
+import { buildSkillSlug, findUnknownSkillTools, inferDependsOn, lookupSkillClass, slugify, tokenize, expandToken, type SkillClass } from '@herobids/domain';
 import { agentSkills, agents, skillEntitlements, skillLikes, skillRevisions, skillUsageEvents, skills, users, deriveSourceKind } from '@herobids/db';
 import { resolvePlanSkillEntitlements } from '../plan-guards.js';
 
@@ -98,6 +98,8 @@ type SkillView = {
   slug: string;
   authorId: string | null;
   sourceKind: SourceKind;
+  /** `harness` skills are always in the agent's prompt and cannot be its focus skill; everything else is `capability` (ADR 020 §1). */
+  skillClass: SkillClass;
   publicationStatus: 'draft' | 'private' | 'published' | 'delisted' | 'archived';
   hasStagedRevision: boolean;
   priceCents: number;
@@ -372,6 +374,7 @@ async function buildSkillViews(
       slug: row.slug,
       authorId: row.authorId,
       sourceKind: sourceKindForSkill(row),
+      skillClass: lookupSkillClass(row.id),
       isBackendApproved: approval.approved,
       publicationStatus: row.publicationStatus as SkillView['publicationStatus'],
       hasStagedRevision: latestVersion > currentRevisionVersion,
@@ -544,6 +547,7 @@ export function mapExternalToSkillView(ext: ExternalSkillSummary): SkillView {
     description: ext.description,
     authorId: null,
     sourceKind: 'external',
+    skillClass: 'capability',
     publicationStatus: 'published',
     hasStagedRevision: false,
     priceCents: 0,

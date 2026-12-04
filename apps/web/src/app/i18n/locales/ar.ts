@@ -355,6 +355,8 @@ export const messages: Record<string, string> = {
   'agents.create.skills': 'المهارات',
   'agents.create.skills.editLabel': 'تعديل المهارات',
   'agents.create.skills.addLabel': 'إضافة مهارات',
+  'agents.focusSkill.label': 'المهارة الأساسية',
+  'agents.focusSkill.hint': 'التعليمات الكاملة للمهارة الأساسية موجودة في موجّه الوكيل. أما بقية المهارات فتُعرض في قائمة وتُقرأ عند الحاجة.',
   'agents.create.executionMode.test': 'تجريبي — محاكاة، بدون أموال حقيقية',
   'agents.create.executionMode.live': 'حي — تنفيذ أوامر حقيقية',
   'agents.create.models.title': 'نماذج الذكاء الاصطناعي',

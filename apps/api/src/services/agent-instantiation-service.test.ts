@@ -391,6 +391,22 @@ describe('createAgentFromPayload', () => {
     expect(tracker.skillRows[0]!.assignmentSource).toBe('go_live');
   });
 
+  it('stores the blueprint\'s focus skill as the creator\'s choice and no other focus', async () => {
+    const tracker = makeInsertTracker();
+    const tx = buildMockTx(tracker);
+    const skillRefs: SkillRef[] = [
+      { skillId: 'skill-a', skillRevisionId: 'skill-a:v1' },
+      { skillId: 'skill-b', skillRevisionId: 'skill-b:v1', focus: true },
+    ];
+    await createAgentFromPayload(tx, makePayload(), skillRefs, { userId: 'user-1', blueprintId: 'bp-1', blueprintRevisionId: 'rev-1' });
+    expect(tracker.skillRows.map((row) => row.focusSource)).toEqual([null, 'creator']);
+  });
+  it('stores no focus for a blueprint without one, so the default rule applies', async () => {
+    const tracker = makeInsertTracker();
+    const tx = buildMockTx(tracker);
+    await createAgentFromPayload(tx, makePayload(), [{ skillId: 'skill-a', skillRevisionId: 'skill-a:v1' }], { userId: 'user-1' });
+    expect(tracker.skillRows[0]!.focusSource).toBeNull();
+  });
   it('creates agent_skills rows with correct order', async () => {
     const tracker = makeInsertTracker();
     const tx = buildMockTx(tracker);

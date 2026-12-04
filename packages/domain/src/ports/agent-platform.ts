@@ -33,6 +33,8 @@ export interface CreateChildAgentInput {
   name: string;
   prompt: string;
   skillIds?: string[];
+  /** The child's focus skill: one of `skillIds`, never a harness skill. The creator's choice, so the child can switch it for one run only. */
+  focusSkillId?: string;
   connectionIds?: string[];
   /** Execution mode and slippage for a trading child. `live` is not offered: the API refuses it for agent-created children. */
   executionDefaults?: { mode?: 'paper' | 'shadow'; slippageBps?: number | null };

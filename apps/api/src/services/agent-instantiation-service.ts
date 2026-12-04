@@ -24,6 +24,8 @@ export interface AgentFromPayloadContext {
 export interface SkillRef {
   skillId: string;
   skillRevisionId: string;
+  /** The blueprint's focus skill. The new agent gets it as its creator-set focus (ADR 020 §2). */
+  focus?: boolean;
 }
 
 export interface AgentFromPayloadResult {
@@ -159,6 +161,7 @@ export async function createAgentFromPayload(
         orderIndex: i,
         assignedByUserId: context.userId,
         assignmentSource: context.blueprintId ? 'blueprint_instantiate' : 'go_live',
+        focusSource: s.focus ? 'creator' : null,
       })),
     );
   }

@@ -7,6 +7,22 @@
 
 import type { TradingToolContext, ToolCategory, AgentTool as TradingContractAgentTool } from './trading/tool-contract.js';
 import type { ThreadReader } from './conversations/thread-reader.js';
+import type { SkillClass } from './skills.js';
+import type { ResolvedFocus } from './skill-focus.js';
+
+/** A skill the agent holds, as the skill tools see it (plan 003). */
+export interface AssignedSkillView {
+  id: string;
+  /** The system or user skill's slug, such as `system/programming`. */
+  slug?: string;
+  /** An external skill's skills.sh ref, such as `owner/repo/skill`. */
+  sourceRef?: string;
+  name: string;
+  description: string;
+  skillClass: SkillClass;
+  /** The definition's instructions. An external skill's body is read from its installed `SKILL.md` instead. */
+  instructions: string;
+}
 
 /**
  * Full platform tool execution context. Extends the trading-clean
@@ -85,15 +101,26 @@ export interface ToolContext extends TradingToolContext {
    * has no per-runtime API key or API base URL, in which case those tools are never visible.
    */
   agentPlatform?: import('./ports/agent-platform.js').AgentPlatformPort;
+  /**
+   * The agent's skills and focus skill for `read_skill`, `load_skill` and `set_focus_skill` (plan 003). Absent in
+   * contexts with no skills (tests, onboarding chat). The runtime wires it to the live runtime state.
+   */
+  skillSession?: {
+    /** Every skill the agent holds, `base` and harness skills included, in prompt order. */
+    assignedSkills(): AssignedSkillView[];
+    /** The focus the next run will use, or null. */
+    focus(): ResolvedFocus | null;
+    /** Replace the focus the runtime holds, after the broker changed or confirmed it. The prompt is not rebuilt mid-run. */
+    applyFocus(focus: ResolvedFocus): void;
+    /** Whether this skill's instructions were already returned in the current run. */
+    hasRead(skillId: string): boolean;
+    markRead(skillId: string): void;
+  };
   externalSkillSession?: {
     /** Canonical refs of the agent's assigned external skills. */
     assignedRefs(): string[];
     /** Install availability recorded at agent start for a ref, if known. */
     availabilityFor(sourceRef: string): { available: boolean; name: string; description: string; unavailableReason?: string } | undefined;
-    /** Mark a ref's body loaded for this session (included on later ticks). */
-    markLoaded(sourceRef: string, body: string): void;
-    /** Whether a ref's body is already loaded this session. */
-    isLoaded(sourceRef: string): boolean;
     /** Backend tools visible for a ref after the latest discovery, if known. */
     toolReportFor?(sourceRef: string): { outcome: string; toolNames: string[]; droppedTools: Array<{ name: string; reason: string }> } | undefined;
     /** Connection readiness by family in the live runtime descriptor (for the "no linked mailbox yet" note). */
@@ -193,6 +220,7 @@ export const KNOWN_AGENT_TOOL_NAMES = [
   'remove_watch',
   'request_connection',
   'update_my_prompt',
+  'set_focus_skill',
   'resolve_bot',
   'resolve_task',
   'resolve_watch',
@@ -273,7 +301,8 @@ export const TOOL_CATALOG: Record<string, ToolCatalogEntry> = {
   add_skills:          { category: 'write-database',      description: 'Add skills to this agent from the skill catalog. Skills become available immediately.' },
   remove_skills:       { category: 'write-database',      description: 'Remove skills from this agent. Tools from removed skills become unavailable immediately.' },
   request_connection:  { category: 'write-database',      description: 'Request a connection to a provider. Returns a short-lived link to send to the user.' },
-  update_my_prompt:    { category: 'write-database',      description: "Replace this agent's standing goal (prompt), only when the user asks, in their own words. Takes effect on the next run." },
+  update_my_prompt:    { category: 'write-database',      description: "Replace this agent's standing goal (prompt), only when the user asks, in their own words. Takes effect on the next run. With focusSkill it also sets the focus skill." },
+  set_focus_skill:     { category: 'write-database',      description: "Switch which assigned skill is your focus skill, the one whose full instructions are in your prompt, and get its instructions. If your creator chose the focus, the switch lasts for this run only; otherwise it lasts. It changes no tools." },
 
   // read-market-data
   search_tokens:       { category: 'read-market-data',    description: 'Search for tokens by name/symbol on DEX aggregators. Returns liquidity, price, safety metadata, network.' },
@@ -333,8 +362,8 @@ export const TOOL_CATALOG: Record<string, ToolCatalogEntry> = {
   list_agent_documents: { category: 'read-database',    description: 'List the documents you hold, up to 100 (no paging). Lists only materialized, available documents. Call it before a send that uses documentIds. Returns documentId values for the send tools and for read_agent_document.' },
   list_files:          { category: 'read-filesystem',     description: 'List files and directories in the agent workspace.' },
   stat_file:           { category: 'read-filesystem',     description: 'Get metadata about a file/directory: exists, type, size, modification time.' },
-  read_skill:          { category: 'read-filesystem',     description: "Load an external skill's full instructions by its ref. The prompt lists external skills by name and description; read_skill loads the one you need for the rest of the session." },
-  load_skill:          { category: 'write-database',      description: 'Add an external skill and load its full instructions in one call (add_skills then read_skill). Skips the add if the skill is already assigned.' },
+  read_skill:          { category: 'read-filesystem',     description: "Read the full instructions of any skill you hold, by its ref. The skill index in your prompt lists the skills that are not shown in full. The result lasts for this run." },
+  load_skill:          { category: 'write-database',      description: 'Add a skill and read its full instructions in one call (add_skills then read_skill). Skips the add if the skill is already assigned.' },
 
   // write-filesystem
   write_file:          { category: 'write-filesystem',    description: 'Create or overwrite a file in the agent workspace (up to 16,000 characters per call).' },

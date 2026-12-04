@@ -7,13 +7,18 @@ import {
   SYSTEM_SKILLS,
   findUnknownSkillTools,
   getRuntimeFamiliesForProvider,
+  resolveFocus,
+  STORED_FOCUS_SOURCES,
 } from '@herobids/domain';
 import type {
   CapabilityReadiness,
+  FocusCandidate,
   RuntimeBudgetPolicy,
   RuntimeDescriptor,
+  ResolvedFocus,
   RuntimeFamilyBindingDescriptor,
   SkillDefinition,
+  StoredFocusSource,
 } from '@herobids/domain';
 
 const SYSTEM_SKILLS_BY_ID: Record<string, SkillDefinition> = Object.fromEntries(
@@ -132,6 +137,7 @@ function inferSkillFromRevisionRow(row: {
   capabilityFamilies: string[];
   suggestedTickIntervalMs: number | null;
   sourceRef: string | null;
+  slug?: string | null;
 }): SkillDefinition {
   const systemSkill = SYSTEM_SKILLS_BY_ID[row.skillId];
   if (systemSkill) {
@@ -154,6 +160,8 @@ function inferSkillFromRevisionRow(row: {
 
   return {
     id: row.skillId,
+    // The ref the agent passes to `read_skill` (the index shows it). External skills use their source ref instead.
+    ...(row.slug ? { slug: row.slug } : {}),
     name: row.name,
     description: row.description,
     instructions: row.instructions,
@@ -174,8 +182,15 @@ function inferSkillFromRevisionRow(row: {
   };
 }
 
+/** A stored focus value read from the database; anything unexpected reads as no stored focus. */
+function toStoredFocusSource(value: string | null): StoredFocusSource | null {
+  return STORED_FOCUS_SOURCES.find((source) => source === value) ?? null;
+}
+
 export interface RuntimeCapabilityDescriptor {
   resolvedSkills: SkillDefinition[];
+  /** The agent's focus skill (ADR 020 §2), or null when it has none. */
+  focus: ResolvedFocus | null;
   grantedConnectionsByFamily: Record<string, RuntimeFamilyBindingDescriptor[]>;
   readinessByFamily: Record<string, CapabilityReadiness>;
   defaultConnectionByFamily: Record<string, string | null>;
@@ -201,6 +216,10 @@ export async function resolveRuntimeCapabilityDescriptor(
       // The external skill's installed source ref (T4): prefer the catalog row
       // (refreshed at install), fall back to the pinned revision snapshot.
       sourceRef: skills.sourceRef,
+      slug: skills.slug,
+      orderIndex: agentSkills.orderIndex,
+      assignmentSource: agentSkills.assignmentSource,
+      focusSource: agentSkills.focusSource,
     })
     .from(agentSkills)
     .innerJoin(skills, eq(agentSkills.skillId, skills.id))
@@ -214,6 +233,7 @@ export async function resolveRuntimeCapabilityDescriptor(
   } => typeof row.skillId === 'string' && Array.isArray(row.requiredTools));
 
   const resolvedSkills: SkillDefinition[] = [BASE_SKILL];
+  const focusCandidates: FocusCandidate[] = [];
 
   if (normalizedAssignedRows.length > 0) {
     const seenSkillIds = new Set<string>();
@@ -232,8 +252,16 @@ export async function resolveRuntimeCapabilityDescriptor(
         seenSkillIds.add(row.skillId);
         continue;
       }
-      resolvedSkills.push(inferSkillFromRevisionRow(row));
+      const resolvedSkill = inferSkillFromRevisionRow(row);
+      resolvedSkills.push(resolvedSkill);
       seenSkillIds.add(row.skillId);
+      focusCandidates.push({
+        skillId: row.skillId,
+        orderIndex: row.orderIndex,
+        assignmentSource: row.assignmentSource,
+        storedFocus: toStoredFocusSource(row.focusSource),
+        skillClass: resolvedSkill.skillClass,
+      });
     }
   }
 
@@ -310,6 +338,7 @@ export async function resolveRuntimeCapabilityDescriptor(
 
   return {
     resolvedSkills,
+    focus: resolveFocus(focusCandidates),
     grantedConnectionsByFamily,
     readinessByFamily,
     defaultConnectionByFamily,
@@ -346,6 +375,7 @@ export function buildRuntimeDescriptor(input: {
     executionMode: input.executionMode ?? 'paper',
     authorizationMode: input.authorizationMode ?? 'direct',
     resolvedSkills: input.capabilityDescriptor.resolvedSkills,
+    focus: input.capabilityDescriptor.focus,
     grantedConnectionsByFamily: input.capabilityDescriptor.grantedConnectionsByFamily,
     defaultConnectionByFamily: input.capabilityDescriptor.defaultConnectionByFamily,
     readinessByFamily: input.capabilityDescriptor.readinessByFamily,

@@ -600,6 +600,14 @@ describe('AgentRuntimePolicySchema', () => {
     expect(parse({ brokerTimeoutSeconds: 61 }).success).toBe(false);
     expect(parse({ brokerTimeoutSeconds: 0 }).success).toBe(false);
   });
+  it('defaults the skill index description limit and keeps it within its ceiling', () => {
+    const parse = (skillIndex?: unknown) => AgentRuntimePolicySchema.safeParse({ defaultBudgets: REQUIRED_RUNTIME_BUDGETS, llm: {}, ...(skillIndex === undefined ? {} : { skillIndex }) });
+    expect(parse().success && parse().data?.skillIndex).toEqual({ descriptionMaxChars: 300 });
+    expect(parse({ descriptionMaxChars: 1000 }).success).toBe(true);
+    expect(parse({ descriptionMaxChars: 40 }).success).toBe(true);
+    expect(parse({ descriptionMaxChars: 1001 }).success).toBe(false);
+    expect(parse({ descriptionMaxChars: 39 }).success).toBe(false);
+  });
   it('rejects reminders when minRepeatIntervalMs exceeds maxRepeatIntervalMs', () => {
     const result = AgentRuntimePolicySchema.safeParse({
       defaultBudgets: REQUIRED_RUNTIME_BUDGETS,

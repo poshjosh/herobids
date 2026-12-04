@@ -353,6 +353,8 @@ export const messages: Record<string, string> = {
   'agents.create.skills': 'Skills',
   'agents.create.skills.editLabel': 'Edit skills',
   'agents.create.skills.addLabel': 'Add skills',
+  'agents.focusSkill.label': 'Focus skill',
+  'agents.focusSkill.hint': "The focus skill's full instructions are in the agent's prompt. Other skills are listed and read on demand.",
   'agents.create.executionMode.test': 'Test — simulated, no real money',
   'agents.create.executionMode.live': 'Live — real order placement',
   'agents.create.models.title': 'AI models',

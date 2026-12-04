@@ -461,11 +461,18 @@ export interface AgentActivityFeedResponse {
 // Skills
 // ---------------------------------------------------------------------------
 
+export type SkillClass = 'harness' | 'capability';
+
+/** Who chose the agent's effective focus skill; `default` = nobody, the platform picked the first capability skill. */
+export type FocusSource = 'creator' | 'agent' | 'default';
+
 export interface Skill {
   id: string;
   slug: string;
   authorId: string | null;
   sourceKind: 'system' | 'user' | 'external';
+  /** `harness` skills are always in the agent's prompt and cannot be its focus skill. */
+  skillClass: SkillClass;
   publicationStatus: 'draft' | 'private' | 'published' | 'delisted' | 'archived';
   hasStagedRevision: boolean;
   priceCents: number;
@@ -1026,6 +1033,9 @@ export interface Agent {
   name: string;
   prompt: string;
   skillIds: string[];
+  /** Effective focus skill (the one whose full instructions are in the prompt); null when no capability skill. */
+  focusSkillId: string | null;
+  focusSource: FocusSource | null;
   status: string;
   pauseState: Record<string, unknown> | null;
   toolPolicy: Record<string, unknown> | null;
@@ -1366,6 +1376,8 @@ export const agents = {
     name?: string;
     prompt?: string;
     skillIds?: string[];
+    /** Must be one of `skillIds` and not a harness skill. */
+    focusSkillId?: string;
     connectionIds?: string[];
     toolPolicy?: Record<string, unknown>;
     modelPolicy?: Record<string, unknown>;
@@ -1400,6 +1412,8 @@ export const agents = {
     name?: string;
     prompt?: string;
     skillIds?: string[];
+    /** Omitted = keep the stored focus; null = clear it (platform default applies); a string = the creator's choice. */
+    focusSkillId?: string | null;
     connectionIds?: string[];
     toolPolicy?: Record<string, unknown>;
     modelPolicy?: Record<string, unknown>;

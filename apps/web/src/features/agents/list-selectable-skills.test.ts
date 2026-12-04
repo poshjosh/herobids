@@ -7,6 +7,7 @@ function makeSkill(overrides: Partial<Skill> & Pick<Skill, 'id' | 'name' | 'sour
   return {
     slug: overrides.id,
     authorId: null,
+    skillClass: 'capability',
     publicationStatus: 'published',
     hasStagedRevision: false,
     priceCents: 0,

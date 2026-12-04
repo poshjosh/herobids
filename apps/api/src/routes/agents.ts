@@ -25,7 +25,8 @@ import {
   syncAgentSkillAssignmentsInTx,
   ensureExternalSkillIds,
 } from '@herobids/db';
-import { AgentCreationConfigSchema, type AgentCreationConfig, type PlansConfig } from '@herobids/domain';
+import { AgentCreationConfigSchema, SKILL_REF_MAX_LENGTH, type AgentCreationConfig, type PlansConfig } from '@herobids/domain';
+import { readAgentFocus, readOneAgentFocus, resolveFocusChoice } from '../services/agent-focus.js';
 import { childAllowanceForNewAssignment } from '../agents/child-allowance-assignment.js';
 import { AgentRepository, DecisionApprovalRepository } from '@herobids/db';
 import type { ExternalBackendClient, ExternalBackendClientResult, ExternalBackendSubject } from '@herobids/domain/external-backend';
@@ -336,6 +337,8 @@ const CreateAgentBaseSchema = z.object({
   prompt: z.string().max(8000).optional(),
   technical: TechnicalConfigSchema.optional(),
   skillIds: z.array(z.string().min(1)).optional(),
+  /** The creator's choice of focus skill (ADR 020 §2): one of `skillIds`, not a harness skill. Absent: the platform default applies. */
+  focusSkillId: z.string().min(1).max(SKILL_REF_MAX_LENGTH).optional(),
   toolPolicy: z.record(z.unknown()).optional(),
   modelPolicy: z.record(z.unknown()).optional(),
   provider: z.string().min(1).max(200).optional(),
@@ -436,6 +439,8 @@ const UpdateAgentSchema = z.object({
   prompt: z.string().max(8000).optional(),
   style: z.enum(['careful', 'balanced', 'bold']).nullable().optional(),
   skillIds: z.array(z.string().min(1)).optional(),
+  /** Omitted: the stored focus stays. `null`: clear it (the platform default applies). A value: the creator's choice. */
+  focusSkillId: z.string().min(1).max(SKILL_REF_MAX_LENGTH).nullable().optional(),
   toolPolicy: z.record(z.unknown()).optional(),
   modelPolicy: z.record(z.unknown()).optional(),
   provider: z.string().min(1).max(200).nullable().optional(),
@@ -966,6 +971,13 @@ export async function agentRoutes(
       if (!resolvedIds) return;
       parsed.data.skillIds = resolvedIds;
     }
+    // The creator's focus must be one of the granted skills (ADR 020 §2).
+    let createFocusSkillId: string | undefined;
+    if (parsed.data.focusSkillId !== undefined) {
+      const focus = await resolveFocusChoice(db, parsed.data.focusSkillId, parsed.data.skillIds ?? []);
+      if (!focus.ok) return reply.status(400).send(focus.body);
+      createFocusSkillId = focus.skillId;
+    }
 
     // Fast-fail for user creations before any profile-boundary write. The same plan check runs again
     // under the user's lock inside the creation transaction, which is the authoritative one.
@@ -1339,7 +1351,7 @@ export async function agentRoutes(
             detail: { childAgentLimit: childAllowance.childAgentLimit, source: 'skill_assigned' },
           });
         }
-        await syncAgentSkillAssignmentsInTx(tx, agentId, request.userId, assignmentResolution.assignments ?? []);
+        await syncAgentSkillAssignmentsInTx(tx, agentId, request.userId, assignmentResolution.assignments ?? [], 'user_select', { focusSkillId: createFocusSkillId });
         if (parsed.data.chatAddresses !== undefined) {
           await applyChatAddresses(tx, { userId: request.userId, agentId }, parsed.data.chatAddresses);
         }
@@ -1448,8 +1460,9 @@ export async function agentRoutes(
 
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     const skillIds = await listSkillIdsForAgent(db, agentId);
+    const focusFields = await readOneAgentFocus(db, agentId);
     setCreateAgentOutcome(request, 'success');
-    const [createdOut] = await withAgentChatAddresses(db, request.userId, [{ ...decorateAgentResponse({ ...agent!, skillIds }, tickDefaults), ...enrichAgentResponse(agent!) }]);
+    const [createdOut] = await withAgentChatAddresses(db, request.userId, [{ ...decorateAgentResponse({ ...agent!, skillIds, ...focusFields }, tickDefaults), ...enrichAgentResponse(agent!) }]);
     return reply.status(201).send({
       ...createdOut,
       ...(childAllowance?.notice ? { childAgentLimitNotice: childAllowance.notice } : {}),
@@ -1463,11 +1476,13 @@ export async function agentRoutes(
       .where(eq(agents.userId, request.userId))
       .orderBy(agents.createdAt);
     const skillIdsByAgentId = await listSkillIdsByAgentId(db, rows.map((row) => row.id));
+    const focusByAgentId = await readAgentFocus(db, rows.map((row) => row.id));
     // One query returns the chat addresses for every listed agent.
     return reply.send(await withAgentChatAddresses(db, request.userId, rows.map((agent) => ({
       ...decorateAgentResponse({
         ...agent,
         skillIds: skillIdsByAgentId.get(agent.id) ?? [],
+        ...(focusByAgentId.get(agent.id) ?? { focusSkillId: null, focusSource: null }),
       }, tickDefaults),
       ...enrichAgentResponse(agent),
     }))));
@@ -1586,8 +1601,9 @@ export async function agentRoutes(
       .orderBy(desc(agentRuntimeSessions.startedAt));
 
     const skillIds = await listSkillIdsForAgent(db, id);
+    const focusFields = await readOneAgentFocus(db, id);
     const tradingState = await readTradingStateForResponse(request, agent);
-    const [agentOut] = await withAgentChatAddresses(db, request.userId, [{ ...decorateAgentResponse({ ...agent, ...tradingState, skillIds }, tickDefaults), ...enrichAgentResponse(agent), activeSession: session ? toPublicRuntimeSession(session, startupProgressGate) : null }]);
+    const [agentOut] = await withAgentChatAddresses(db, request.userId, [{ ...decorateAgentResponse({ ...agent, ...tradingState, skillIds, ...focusFields }, tickDefaults), ...enrichAgentResponse(agent), activeSession: session ? toPublicRuntimeSession(session, startupProgressGate) : null }]);
     return reply.send(agentOut);
   });
 
@@ -1861,6 +1877,15 @@ export async function agentRoutes(
     if (assignmentResolution.error) {
       return reply.status(400).send({ error: assignmentResolution.error.code, details: assignmentResolution.error.details ?? [], message: assignmentResolution.error.message });
     }
+    // The creator's focus (ADR 020 §2). Omitted keeps the stored one; a skill removed above takes its focus with it.
+    let patchFocusSkillId: string | null | undefined;
+    if (typeof parsed.data.focusSkillId === 'string') {
+      const focus = await resolveFocusChoice(db, parsed.data.focusSkillId, mergedSkillIds);
+      if (!focus.ok) return reply.status(400).send(focus.body);
+      patchFocusSkillId = focus.skillId;
+    } else if (parsed.data.focusSkillId === null) {
+      patchFocusSkillId = null;
+    }
 
     const {
       provider: _provider,
@@ -1870,6 +1895,7 @@ export async function agentRoutes(
       dailySpendBudgetUsd: _dailySpendBudgetUsd,
       dexWatchlistSymbols: _dexWatchlistSymbols,
       modelPolicy: _modelPolicy,
+      focusSkillId: _focusSkillId,
       skillIds: _skillIds,
       capital: _capital,
       risk: _risk,
@@ -1885,6 +1911,7 @@ export async function agentRoutes(
       ...agentUpdates
     } = parsed.data;
     void _skillIds;
+    void _focusSkillId;
     void _capital;
     void _risk;
     void _executionDefaults;
@@ -2512,7 +2539,7 @@ export async function agentRoutes(
             detail: { childAgentLimit: childAllowance.childAgentLimit, source: 'skill_assigned' },
           });
         }
-        await syncAgentSkillAssignmentsInTx(tx, id, request.userId, assignmentResolution.assignments ?? []);
+        await syncAgentSkillAssignmentsInTx(tx, id, request.userId, assignmentResolution.assignments ?? [], 'user_select', { focusSkillId: patchFocusSkillId });
         if (chatAddressesUpdate !== undefined) {
           await applyChatAddresses(tx, { userId: request.userId, agentId: id }, chatAddressesUpdate);
         }
@@ -2545,7 +2572,8 @@ export async function agentRoutes(
 
     const [updated] = await db.select().from(agents).where(eq(agents.id, id));
     const skillIds = await listSkillIdsForAgent(db, id);
-    const [updatedOut] = await withAgentChatAddresses(db, request.userId, [{ ...decorateAgentResponse({ ...updated!, skillIds }, tickDefaults), ...enrichAgentResponse(updated!) }]);
+    const focusFields = await readOneAgentFocus(db, id);
+    const [updatedOut] = await withAgentChatAddresses(db, request.userId, [{ ...decorateAgentResponse({ ...updated!, skillIds, ...focusFields }, tickDefaults), ...enrichAgentResponse(updated!) }]);
     return reply.send({ ...updatedOut, ...(childAllowance?.notice ? { childAgentLimitNotice: childAllowance.notice } : {}) });
   });
 
@@ -3899,13 +3927,16 @@ export async function agentRoutes(
     const skillRows = await db.select({
       skillId: agentSkills.skillId,
       skillRevisionId: agentSkills.skillRevisionId,
+      focusSource: agentSkills.focusSource,
     }).from(agentSkills)
       .where(eq(agentSkills.agentId, agent.id))
       .orderBy(agentSkills.orderIndex);
 
+    // Only the creator's own choice of focus travels with the blueprint; an agent-set or default focus does not.
     const skillRefs = skillRows.map((s) => ({
       skillId: s.skillId,
       skillRevisionId: s.skillRevisionId,
+      focus: s.focusSource === 'creator',
     }));
 
     const blueprintId = crypto.randomUUID();
@@ -3962,6 +3993,7 @@ export async function agentRoutes(
             skillId: s.skillId,
             skillRevisionId: s.skillRevisionId,
             orderIndex: i,
+            isFocus: s.focus,
           })),
         );
       }

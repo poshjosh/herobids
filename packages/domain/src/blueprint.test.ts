@@ -232,6 +232,40 @@ describe('CreateBlueprintSchema', () => {
     });
     expect(result.success).toBe(true);
   });
+
+  describe('focus skill', () => {
+    it('accepts one skill marked as the focus', () => {
+      const result = CreateBlueprintSchema.safeParse({
+        payload: validAgentIntelligencePayload,
+        skills: [{ skillId: 's1', skillRevisionId: 'r1' }, { skillId: 'web-access', skillRevisionId: 'r2', focus: true }],
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it('rejects two focus skills', () => {
+      const result = CreateBlueprintSchema.safeParse({
+        payload: validAgentIntelligencePayload,
+        skills: [{ skillId: 's1', skillRevisionId: 'r1', focus: true }, { skillId: 's2', skillRevisionId: 'r2', focus: true }],
+      });
+      expect(result.success).toBe(false);
+    });
+
+    it('rejects a harness skill as the focus', () => {
+      const result = CreateBlueprintSchema.safeParse({
+        payload: validAgentIntelligencePayload,
+        skills: [{ skillId: 'long-running-task', skillRevisionId: 'r1', focus: true }],
+      });
+      expect(result.success).toBe(false);
+    });
+
+    it('treats focus: false as no focus', () => {
+      const result = CreateBlueprintSchema.safeParse({
+        payload: validAgentIntelligencePayload,
+        skills: [{ skillId: 's1', skillRevisionId: 'r1', focus: false }, { skillId: 's2', skillRevisionId: 'r2', focus: false }],
+      });
+      expect(result.success).toBe(true);
+    });
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════

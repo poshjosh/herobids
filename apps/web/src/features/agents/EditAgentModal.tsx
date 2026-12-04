@@ -6,6 +6,8 @@ import { agents as agentsApi, capabilities as capabilitiesApi, connections as co
 import { Modal, Button, FieldLabel, ErrorBanner, inputStyle } from '../../lib/ui.js';
 import { formatExecutionMode, hasCapabilityFamily, listSelectableSkills, resolveSelectedSkills, resolvePromptTemplate, resolveGoalPlaceholderKey, selectedSkillsHaveCapabilityFamily } from './agent-display.js';
 import { SkillPicker } from './SkillPicker.js';
+import { FocusSkillSelect } from './FocusSkillSelect.js';
+import { listFocusCandidates, resolveFocusSkillId, resolveFocusSkillPatch, useKnownSkills } from './focus-skill.js';
 import { localizeApiError } from '../../lib/localize-api-error.js';
 import { mapApiErrorToFieldErrors } from './api-field-errors.js';
 import { ModelSelectionFields, resolveDefaultModelSelection } from '../settings/ModelSelectionFields.js';
@@ -66,6 +68,7 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
     queryFn: () => authApi.me(),
   });
   const selectableSkills = listSelectableSkills(skillsQuery.data?.skills ?? []);
+  const { known: knownSkills, rememberSkills } = useKnownSkills(selectableSkills);
   const selectableSkillIds = new Set(selectableSkills.map((skill) => skill.id));
   const preservedSkillIds = (initialData.skillIds ?? []).filter((skillId) => !selectableSkillIds.has(skillId));
   const initialTickIntervalIsLegacy = initialData.tickIntervalMs != null && !isWholeMinuteTickInterval(initialData.tickIntervalMs);
@@ -295,6 +298,11 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
   }, [agentConnectionsQuery.isSuccess, agentConnectionsQuery.data?.connections, agentGenericConnectionsQuery.isSuccess, agentGenericConnectionsQuery.data?.connections]);
 
   const selectedSkills = resolveSelectedSkills(form.skillIds, selectableSkills);
+  const initialFocusSkillId = initialData.focusSkillId ?? null;
+  // A draft restored after an OAuth return may predate the focus field.
+  const focusChoice = form.focusSkillId ?? null;
+  const focusCandidates = listFocusCandidates(form.skillIds, knownSkills);
+  const focusSkillId = resolveFocusSkillId(focusCandidates, focusChoice);
   const hasBotManagementSkill = selectedSkillsHaveCapabilityFamily(form.skillIds, selectableSkills, 'trading');
   const tickIntervalValidationMessageId = getTickIntervalValidationMessageId(form.tickIntervalMins);
   const tickIntervalError = tickIntervalValidationMessageId
@@ -447,6 +455,12 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
           ? form.strategyPreset
           : undefined,
         skillIds,
+        focusSkillId: resolveFocusSkillPatch({
+          initialFocusSkillId,
+          choice: focusChoice,
+          selectedSkillIds: form.skillIds,
+          known: knownSkills,
+        }),
         hasBotManagementSkill,
         executionMode: form.executionMode,
         hasTradingCapability,
@@ -640,8 +654,14 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
                   });
                 }
               }}
+              onSkillsKnown={rememberSkills}
               loading={skillsQuery.isLoading}
               errorMessage={skillsQuery.error instanceof Error ? skillsQuery.error.message : null}
+            />
+            <FocusSkillSelect
+              candidates={focusCandidates}
+              value={focusSkillId}
+              onChange={(nextFocusSkillId) => setForm((prev) => ({ ...prev, focusSkillId: nextFocusSkillId }))}
             />
           </div>
 

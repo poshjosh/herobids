@@ -99,9 +99,11 @@ import { createBoundaryPriceService } from './traderton/hybrid-price-adapter.js'
 import { initEmailTools } from './tools/email.js';
 import { cleanupBrowserSessions } from './tools/browser.js';
 import { getWorkspacePaths } from './tools/workspace.js';
-import { applySkillRequirementsAtStart, installExternalSkillsAtStart, type InstallableExternalSkill } from './external-skill-startup.js';
+import { applySkillRequirementsAtStart, installExternalSkillsAtStart, readInstalledSkillBody, type InstallableExternalSkill } from './external-skill-startup.js';
+import { toAssignedSkillViews } from './skill-prompt.js';
 import { npxSkillsCliInstaller } from './tools/skills.js';
 import { runStructuredToolLoop, type LengthRecoveryOptions } from './structured-tool-loop.js';
+import { createSkillReadTracker } from './skill-read-tracker.js';
 import { UnresolvedToolFailureTracker, buildContinuationCompletionFields, decideContinuationNudge, decideFinalTextPersistence, recordFinishRun, type FinishRunRecord } from './continuation-guard.js';
 import { resolveJudgeMaxTokens } from './judge-max-tokens.js';
 import { describeCutResult } from './stale-result-hints.js';
@@ -783,6 +785,8 @@ async function refreshAgentPlatformToolExposure(): Promise<void> {
     }
   }
   setAgentPlatformToolAvailability(allowance);
+  // A failed read leaves the count unknown, so the prompt says nothing about children (fail closed, like the tools).
+  runtimeState.context.childCount = allowance?.childCount;
 }
 
 // The runtime-authorised tool set is derived from the active runtime descriptor.
@@ -2368,6 +2372,7 @@ async function executeTool(call: ToolCall, phase: 'scout' | 'judge' = 'judge'): 
       runtimeState.runtimeDescriptor = {
         ...runtimeState.runtimeDescriptor,
         resolvedSkills: refreshedSkills,
+        focus: capabilityDescriptor.focus,
         grantedConnectionsByFamily: capabilityDescriptor.grantedConnectionsByFamily,
         readinessByFamily: capabilityDescriptor.readinessByFamily,
         defaultConnectionByFamily: capabilityDescriptor.defaultConnectionByFamily,
@@ -2388,19 +2393,23 @@ async function executeTool(call: ToolCall, phase: 'scout' | 'judge' = 'judge'): 
     usageBilling: usageBillingService
       ? { recordBrowserSession: usageBillingService.recordBrowserSession.bind(usageBillingService) }
       : undefined,
-    // Phase 4 T7: progressive disclosure for external skills. Reads/writes the
-    // live per-session state on runtimeState so a skill loaded via read_skill
-    // stays in the prompt for the rest of the session.
+    // Plan 003: the agent's skills and focus, for read_skill, load_skill and set_focus_skill. Reads and writes the
+    // live runtime state. `applyFocus` changes the descriptor in place on purpose: the focus never touches tools
+    // (ADR 020 §2), and a new descriptor object would make tool visibility re-baseline.
+    skillSession: {
+      assignedSkills: () => toAssignedSkillViews(runtimeState.runtimeDescriptor.resolvedSkills, runtimeState.externalSkills),
+      focus: () => runtimeState.runtimeDescriptor.focus ?? null,
+      applyFocus: (focus) => { runtimeState.runtimeDescriptor.focus = focus; },
+      hasRead: skillReads.hasRead,
+      markRead: skillReads.markRead,
+    },
+    // Phase 4 T7: per-session state for external skills (install availability, backend tool report).
     externalSkillSession: {
       assignedRefs: () =>
         runtimeState.runtimeDescriptor.resolvedSkills
           .map((s) => s.sourceRef)
           .filter((ref): ref is string => typeof ref === 'string'),
       availabilityFor: (sourceRef: string) => runtimeState.externalSkills.availability.get(sourceRef),
-      markLoaded: (sourceRef: string, body: string) => {
-        runtimeState.externalSkills.loadedBodies.set(sourceRef, body);
-      },
-      isLoaded: (sourceRef: string) => runtimeState.externalSkills.loadedBodies.has(sourceRef),
       toolReportFor: (sourceRef: string) => runtimeState.externalSkills.toolReport.get(sourceRef),
       familyReadiness: () => runtimeState.runtimeDescriptor.readinessByFamily,
       setRequirementLines: (sourceRef: string, lines: string[]) => {
@@ -2581,6 +2590,8 @@ let tickInFlight = false;
 let currentTickId = '';
 /** The tick in flight, set once it starts; runTrackedActiveTick reads it to emit agent.tick.completed. */
 let activeTick: { tickId: string; replied: boolean } | null = null;
+/** Skills `read_skill` or `set_focus_skill` already returned in the conversation now running: cleared when the run starts and again when its judge starts (the scout and the judge are separate conversations). */
+const skillReads = createSkillReadTracker();
 let previousContextHash: string | null = null;
 let previousFullUserContext: string | null = null;
 let effectiveTickIntervalMs = costProfile.tickIntervalMs;
@@ -2914,8 +2925,31 @@ async function runTrackedActiveTick(): Promise<void> {
   }
 }
 
+/**
+ * Reads the focus skill's installed instructions when it is an external skill, so the system prompt can inline them
+ * (ADR 020 §2). A skill whose install failed, or whose file cannot be read, leaves no body and the prompt says so.
+ */
+async function refreshFocusBody(): Promise<void> {
+  const focusId = runtimeState.runtimeDescriptor.focus?.skillId;
+  const ref = focusId
+    ? runtimeState.runtimeDescriptor.resolvedSkills.find((skill) => skill.id === focusId)?.sourceRef
+    : undefined;
+  if (!ref || runtimeState.externalSkills.availability.get(ref)?.available === false) {
+    runtimeState.externalSkills.focusBody = null;
+    return;
+  }
+  try {
+    const body = await readInstalledSkillBody(workspacePaths.root, ref);
+    runtimeState.externalSkills.focusBody = body === null ? null : { ref, body };
+  } catch (err) {
+    logger.warn({ err, ref }, 'Could not read the focus skill instructions — the prompt will say so');
+    runtimeState.externalSkills.focusBody = null;
+  }
+}
+
 async function runActiveTick(): Promise<void> {
   tickCount++;
+  skillReads.startConversation();
   refreshToolCircuits();
   logger.info({ tickCount }, 'Agent tick starting');
 
@@ -3985,7 +4019,8 @@ async function runActiveTick(): Promise<void> {
       expectedNextTickAtMs: nextTickDueAt > 0 ? nextTickDueAt : promptNowMs + effectiveTickIntervalMs,
       nextReminderIso: runtimeState.metrics.scheduledReminders[0]?.triggerAt ?? null,
     });
-    const systemPrompt = composeSystemPrompt(runtimeState, promptTiming, undefined, enrichmentPolicy);
+    await refreshFocusBody();
+    const systemPrompt = composeSystemPrompt(runtimeState, promptTiming, undefined, enrichmentPolicy, agentRuntimePolicy.skillIndex);
     // Redis keys for prompt surfaces (served by GET /agents/:id/prompt)
     const judgeSystemPromptKey = `agent:prompt:${AGENT_ID}`;
     const judgeUserContextPromptKey = `agent:prompt:judge-user-context:${AGENT_ID}`;
@@ -4511,6 +4546,8 @@ async function runActiveTick(): Promise<void> {
         }
       }
     };
+    // The judge is a new conversation: a skill the scout read is not in its history, so read_skill must return it in full.
+    skillReads.startConversation();
     const judgeLoopResult = await runStructuredToolLoop({
       providerConfig: {
         provider: provider,
@@ -4953,6 +4990,7 @@ async function main(): Promise<void> {
             runtimeState.runtimeDescriptor = {
               ...runtimeState.runtimeDescriptor,
               resolvedSkills: capability.resolvedSkills,
+              focus: capability.focus,
               grantedConnectionsByFamily: capability.grantedConnectionsByFamily,
               readinessByFamily: capability.readinessByFamily,
               defaultConnectionByFamily: capability.defaultConnectionByFamily,

@@ -215,6 +215,7 @@ ToolOwnershipEntry>` rather than deriving it from skills or categories.
 | `search_web` | `general` | Reusable web-research expertise. |
 | `send_email` | `native:messaging` | Provider-linked message delivery. |
 | `send_message` | `native:messaging` | Brokered platform message delivery. |
+| `set_focus_skill` | `core` | Switches which skill is the agent's focus skill ([ADR 020](../../../tech/architecture/adrs/2026/12/020-skill-prompt-tiers-and-single-focus-skill.md)). Changes no tools. |
 | `set_memory` | `core` | Generic agent memory operation. |
 | `start_bot` | `external:trading` | Trading bot lifecycle. |
 | `stat_file` | `core` | Agent workspace operation. |

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { lookupSkillClass } from './skill-focus.js';
 import {
   StrategyIdentitySchema,
   RiskPostureSchema,
@@ -167,6 +168,11 @@ export type BlueprintRevisionPayload = z.infer<typeof BlueprintRevisionPayloadSc
 export const BlueprintSkillRefSchema = z.object({
   skillId: z.string(),
   skillRevisionId: z.string(),
+  /**
+   * Marks the revision's focus skill (ADR 020 §2): at most one per revision, never a harness skill. An agent created
+   * from the revision gets it as its creator-set focus.
+   */
+  focus: z.boolean().optional(),
 });
 export type BlueprintSkillRef = z.infer<typeof BlueprintSkillRefSchema>;
 
@@ -197,10 +203,25 @@ export const CreateBlueprintRevisionSchema = z.object({
   expectedBaseRevisionId: z.string().optional(),
 }).strict();
 
+/** Adds an issue when more than one skill ref is the focus, or the focus is a harness skill. */
+export function refineBlueprintFocus(
+  skills: ReadonlyArray<{ skillId: string; focus?: boolean | undefined }> | undefined,
+  ctx: z.RefinementCtx,
+): void {
+  const focused = (skills ?? []).filter((ref) => ref.focus === true);
+  if (focused.length > 1) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'A blueprint can have at most one focus skill', path: ['skills'] });
+  }
+  if (focused.some((ref) => lookupSkillClass(ref.skillId) === 'harness')) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'A harness skill cannot be the focus skill', path: ['skills'] });
+  }
+}
+
 export const CreateBlueprintSchema = z.object({
   payload: BlueprintRevisionPayloadSchema,
   skills: z.array(BlueprintSkillRefSchema).optional(),
 }).strict().superRefine((data, ctx) => {
+  refineBlueprintFocus(data.skills, ctx);
   if (data.payload.kind === 'bot' && data.skills && data.skills.length > 0) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,

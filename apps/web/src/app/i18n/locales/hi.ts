@@ -355,6 +355,8 @@ export const messages: Record<string, string> = {
   'agents.create.skills': 'कौशल',
   'agents.create.skills.editLabel': 'कौशल संपादित करें',
   'agents.create.skills.addLabel': 'कौशल जोड़ें',
+  'agents.focusSkill.label': 'मुख्य कौशल',
+  'agents.focusSkill.hint': 'मुख्य कौशल के पूरे निर्देश एजेंट के प्रॉम्प्ट में होते हैं। अन्य कौशल सूचीबद्ध रहते हैं और ज़रूरत पड़ने पर पढ़े जाते हैं।',
   'agents.create.executionMode.test': 'टेस्ट — सिमुलेटेड, कोई वास्तविक पैसा नहीं',
   'agents.create.executionMode.live': 'लाइव — वास्तविक ऑर्डर प्लेसमेंट',
   'agents.create.models.title': 'AI मॉडल',

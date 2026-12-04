@@ -33,14 +33,20 @@ import {
   PeerSendPayloadSchema,
   isUserOnlySkill,
   AGENT_STREAM_MAXLEN,
+  STORED_FOCUS_SOURCES,
+  checkFocusChoice,
+  describeFocusChoiceError,
+  FOCUS_CONFLICT_ERROR_CODE,
+  lookupSkillClass,
+  resolveFocus,
 } from '@herobids/domain';
 import type { ConversationService, NotificationClass, PeerMessagingService, PeerSendResult } from '@herobids/domain';
 import type { OutboundAttachmentPort, OutboundDeliveryStatus, OutboundFile, ChatOutboundBody, StagedOutboundCopies } from '@herobids/domain';
-import type { AgentRepository, ConnectionOwnershipRepository, Database } from '@herobids/db';
+import type { AgentRepository, ConnectionOwnershipRepository, Database, DatabaseTransaction } from '@herobids/db';
 import type { NotificationDispatchEvent, NotificationDispatchOutcome } from '../notifications/notification-dispatcher.js';
-import type { UpdatePromptPayload, UpdatePromptResult, Result, DomainError } from '@herobids/domain';
+import type { UpdatePromptPayload, UpdatePromptResult, SetFocusSkillPayload, SetFocusSkillResult, FocusCandidate, Result, DomainError } from '@herobids/domain';
 import { eq, inArray } from 'drizzle-orm';
-import { agentSkills, skills, users, resolveSkillAssignmentsForUser, syncAgentSkillAssignments, setRequirementsResolvedForInTx } from '@herobids/db';
+import { agents, agentSkills, skills, users, resolveSkillAssignmentsForUser, syncAgentSkillAssignments, setRequirementsResolvedForInTx, setStoredFocusInTx } from '@herobids/db';
 import { randomUUID, randomBytes } from 'node:crypto';
 import type { ChatDelivery, ChatDeliveryResult } from '../alerting/chat-delivery.js';
 import type { EmailClient } from '../alerting/email-client.js';
@@ -57,6 +63,17 @@ import { markThreadDelivery } from '../thread-delivery.js';
 import { AGENT_USER_MESSAGE_TYPE } from '../tick-gate-state.js';
 
 const logger = createLogger('agent-message-broker');
+/** Thrown inside a transaction when the skill to focus is not assigned, so the transaction rolls back. */
+class FocusNotAssignedError extends Error {}
+/** A PostgreSQL unique violation (23505), directly or as the cause of a wrapped query error. */
+function isUniqueViolation(err: unknown): boolean {
+  let current: unknown = err;
+  for (let depth = 0; depth < 3 && typeof current === 'object' && current !== null; depth++) {
+    if ((current as { code?: unknown }).code === '23505') return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
 
 /** Brokered send_message rate limit: max messages per agent per minute. */
 const SEND_MESSAGE_MAX_PER_MINUTE = 20;
@@ -92,6 +109,7 @@ export const CAPABILITY_BY_MESSAGE_TYPE: Record<string, string> = {
   [AGENT_MESSAGE_TYPES.MANAGE_AGENT_SKILLS]: 'manage_agent_skills',
   [AGENT_MESSAGE_TYPES.REQUEST_CONNECTION]: 'request_connection',
   [AGENT_MESSAGE_TYPES.UPDATE_PROMPT]: 'update_my_prompt',
+  [AGENT_MESSAGE_TYPES.SET_FOCUS_SKILL]: 'set_focus_skill',
   [AGENT_MESSAGE_TYPES.PEER_SEND]: 'message_peer_agent',
 };
 
@@ -440,6 +458,13 @@ export class AgentMessageBroker {
           );
           break;
 
+        case AGENT_MESSAGE_TYPES.SET_FOCUS_SKILL:
+          await this.handleSetFocusSkill(
+            effectiveAgentId,
+            envelope,
+            envelope.payload as unknown as SetFocusSkillPayload,
+          );
+          break;
         case AGENT_MESSAGE_TYPES.REQUEST_CONNECTION:
           await this.handleRequestConnection(
             effectiveAgentId,
@@ -1512,11 +1537,126 @@ export class AgentMessageBroker {
         await publishReply({ status: 'error', error: 'Agent not found', errorCode: 'agent.not_found' });
         return;
       }
+      // A focus change is checked before anything is written, so a refused focus leaves the goal as it was.
+      if (payload.focusSkillId !== undefined) {
+        const refusal = await this.checkFocusSkillChoice(agentId, payload.focusSkillId);
+        if (refusal) {
+          await publishReply({ status: 'error', error: refusal.error, errorCode: refusal.errorCode });
+          return;
+        }
+      }
+      if (payload.focusSkillId !== undefined) {
+        // The change is creator-approved (the tool is for a user's own words), so the focus is the creator's choice.
+        // The goal and the focus commit together: a focus that cannot be stored rolls the new goal back.
+        const focusSkillId = payload.focusSkillId;
+        await this.db!.transaction(async (tx) => {
+          await tx.update(agents).set({ prompt: payload.prompt, updatedAt: new Date() }).where(eq(agents.id, agentId));
+          await this.storeFocusOrThrow(tx, agentId, focusSkillId, 'creator');
+        });
+        await publishReply({ status: 'ok', promptLength: payload.prompt.length, focus: { skillId: focusSkillId, source: 'creator' } });
+        return;
+      }
       await this.agentRepo.updateAgent(agentId, { prompt: payload.prompt });
       await publishReply({ status: 'ok', promptLength: payload.prompt.length });
     } catch (err) {
+      if (err instanceof FocusNotAssignedError) {
+        await publishReply({ status: 'error', error: describeFocusChoiceError('focus.not_assigned'), errorCode: 'focus.not_assigned' });
+        return;
+      }
+      if (isUniqueViolation(err)) {
+        // Two focus writes for one agent met at the one-focus index; the loser is safe to retry.
+        await publishReply({ status: 'error', error: 'Another focus change for this agent was in progress. Try again.', errorCode: FOCUS_CONFLICT_ERROR_CODE });
+        return;
+      }
       logger.error({ agentId, err }, 'handleUpdatePrompt failed');
       await publishReply({ status: 'error', error: 'Could not update the prompt. Please try again.', errorCode: 'broker.internal_error' });
+    }
+  }
+
+  /** Stores the focus in the caller's transaction; throws (so the transaction rolls back) when the skill is not assigned. */
+  private async storeFocusOrThrow(
+    tx: DatabaseTransaction,
+    agentId: string,
+    skillId: string,
+    source: 'creator' | 'agent',
+  ): Promise<void> {
+    if (!(await setStoredFocusInTx(tx, agentId, skillId, source))) throw new FocusNotAssignedError();
+  }
+  /** The agent's skills as the focus rule sees them, from the database (the authority, not the runtime's view). */
+  private async loadFocusCandidates(agentId: string): Promise<FocusCandidate[]> {
+    const rows = await this.db!
+      .select({
+        skillId: agentSkills.skillId,
+        orderIndex: agentSkills.orderIndex,
+        assignmentSource: agentSkills.assignmentSource,
+        focusSource: agentSkills.focusSource,
+      })
+      .from(agentSkills)
+      .where(eq(agentSkills.agentId, agentId));
+    return rows.map((row) => ({
+      skillId: row.skillId,
+      orderIndex: row.orderIndex,
+      assignmentSource: row.assignmentSource,
+      storedFocus: STORED_FOCUS_SOURCES.find((source) => source === row.focusSource) ?? null,
+      skillClass: lookupSkillClass(row.skillId),
+    }));
+  }
+
+  /** Null when the skill can be the agent's focus; otherwise the refusal the tool shows. Needs the database. */
+  private async checkFocusSkillChoice(agentId: string, skillId: string): Promise<{ error: string; errorCode: string } | null> {
+    if (!this.db) return { error: 'Database not available', errorCode: 'db_unavailable' };
+    const candidates = await this.loadFocusCandidates(agentId);
+    const check = checkFocusChoice(skillId, candidates.map((candidate) => ({ id: candidate.skillId, skillClass: candidate.skillClass })));
+    return check.ok ? null : { error: describeFocusChoiceError(check.code), errorCode: check.code };
+  }
+
+  /**
+   * Handle `set_focus_skill`: switch the agent's focus skill (ADR 020 §2). The stored focus decides the scope. A
+   * creator-set focus is never changed: the switch lasts for the run only and nothing is written, so the next run
+   * starts with the creator's choice. Otherwise the switch is stored. The reply carries the focus the next run uses.
+   */
+  private async handleSetFocusSkill(
+    agentId: string,
+    envelope: MessageEnvelope,
+    payload: SetFocusSkillPayload,
+  ): Promise<void> {
+    const requestMessageId = (envelope.payload as Record<string, unknown>).requestMessageId as string | undefined;
+    const publishReply = async (result: SetFocusSkillResult) => {
+      if (requestMessageId) {
+        await this.eventPublisher.publishSetFocusSkillReply(requestMessageId, result);
+      }
+    };
+
+    try {
+      if (!this.db) {
+        await publishReply({ status: 'error', error: 'Database not available', errorCode: 'db_unavailable' });
+        return;
+      }
+      const candidates = await this.loadFocusCandidates(agentId);
+      const check = checkFocusChoice(payload.skillId, candidates.map((candidate) => ({ id: candidate.skillId, skillClass: candidate.skillClass })));
+      if (!check.ok) {
+        await publishReply({ status: 'error', error: describeFocusChoiceError(check.code), errorCode: check.code });
+        return;
+      }
+      const current = resolveFocus(candidates);
+      if (current?.source === 'creator') {
+        await publishReply({ status: 'ok', scope: 'run', skillId: payload.skillId, focus: { skillId: current.skillId, source: 'creator' } });
+        return;
+      }
+      await this.db.transaction((tx) => this.storeFocusOrThrow(tx, agentId, payload.skillId, 'agent'));
+      await publishReply({ status: 'ok', scope: 'persistent', skillId: payload.skillId, focus: { skillId: payload.skillId, source: 'agent' } });
+    } catch (err) {
+      if (err instanceof FocusNotAssignedError) {
+        await publishReply({ status: 'error', error: describeFocusChoiceError('focus.not_assigned'), errorCode: 'focus.not_assigned' });
+        return;
+      }
+      if (isUniqueViolation(err)) {
+        // Two focus writes for one agent met at the one-focus index; the loser is safe to retry.
+        await publishReply({ status: 'error', error: 'Another focus change for this agent was in progress. Try again.', errorCode: FOCUS_CONFLICT_ERROR_CODE });
+        return;
+      }
+      logger.error({ agentId, err }, 'handleSetFocusSkill failed');
+      await publishReply({ status: 'error', error: 'Could not change the focus skill. Please try again.', errorCode: 'broker.internal_error' });
     }
   }
 
@@ -1865,6 +2005,10 @@ export class AgentMessageBroker {
       case AGENT_MESSAGE_TYPES.UPDATE_PROMPT: {
         const requestMessageId = payload.requestMessageId as string | undefined;
         return requestMessageId ? `agent:update-prompt:reply:${requestMessageId}` : undefined;
+      }
+      case AGENT_MESSAGE_TYPES.SET_FOCUS_SKILL: {
+        const requestMessageId = payload.requestMessageId as string | undefined;
+        return requestMessageId ? `agent:set-focus-skill:reply:${requestMessageId}` : undefined;
       }
       case AGENT_MESSAGE_TYPES.PEER_SEND: {
         const requestMessageId = payload.requestMessageId as string | undefined;

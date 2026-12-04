@@ -710,6 +710,56 @@ describe.skipIf(SKIP)('agent-created child agents (integration)', () => {
       expect(childSkills.map((row) => row.skillId)).toEqual([held.skillId]);
     });
 
+    it('an agent key may name a focus among the granted skills; it is stored as the creator\'s choice', async () => {
+      const userId = await seedUser(db);
+      const first = await seedSystemSkill(db);
+      const second = await seedSystemSkill(db);
+      const parent = await seedAgent(db, userId, { childAgentLimit: 1 });
+      await grantSkillToAgent(db, parent.agentId, first);
+      await grantSkillToAgent(db, parent.agentId, second);
+      const app = await appWith({});
+      const res = await postAsAgent(app, parent.rawKey, {
+        name: 'Child',
+        prompt: 'Help.',
+        skillIds: [first.skillId, second.skillId],
+        focusSkillId: second.skillId,
+      });
+      expect(res.statusCode).toBe(201);
+      const [child] = await childrenOf(db, parent.agentId);
+      const focusRows = await db.select().from(agentSkills).where(and(eq(agentSkills.agentId, child!.id), sql`${agentSkills.focusSource} IS NOT NULL`));
+      expect(focusRows.map((row) => [row.skillId, row.focusSource])).toEqual([[second.skillId, 'creator']]);
+    });
+    it('a focus outside the granted skills is refused with 400 and no child is created', async () => {
+      const userId = await seedUser(db);
+      const held = await seedSystemSkill(db);
+      const other = await seedSystemSkill(db);
+      const parent = await seedAgent(db, userId, { childAgentLimit: 1 });
+      await grantSkillToAgent(db, parent.agentId, held);
+      await grantSkillToAgent(db, parent.agentId, other);
+      const app = await appWith({});
+      const res = await postAsAgent(app, parent.rawKey, { name: 'Child', prompt: 'Help.', skillIds: [held.skillId], focusSkillId: other.skillId });
+      expect(res.statusCode).toBe(400);
+      expect(JSON.stringify(res.json())).toContain('focusSkillId');
+      expect(await childrenOf(db, parent.agentId)).toHaveLength(0);
+    });
+    it('a harness skill as the focus is refused with 400 and no child is created', async () => {
+      const userId = await seedUser(db);
+      const capability = await seedSystemSkill(db);
+      const harness = await seedSystemSkill(db, 'long-running-task');
+      const parent = await seedAgent(db, userId, { childAgentLimit: 1 });
+      await grantSkillToAgent(db, parent.agentId, capability);
+      await grantSkillToAgent(db, parent.agentId, harness);
+      const app = await appWith({});
+      const res = await postAsAgent(app, parent.rawKey, {
+        name: 'Child',
+        prompt: 'Help.',
+        skillIds: [capability.skillId, harness.skillId],
+        focusSkillId: harness.skillId,
+      });
+      expect(res.statusCode).toBe(400);
+      expect(JSON.stringify(res.json())).toMatch(/harness/i);
+      expect(await childrenOf(db, parent.agentId)).toHaveLength(0);
+    });
     it('a connection the parent is not assigned is refused', async () => {
       const userId = await seedUser(db);
       const connectionId = await seedConnection(db, userId);

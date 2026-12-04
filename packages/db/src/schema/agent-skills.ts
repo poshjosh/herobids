@@ -1,4 +1,5 @@
-import { pgTable, text, timestamp, index, integer, uniqueIndex } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+import { pgTable, text, timestamp, index, integer, uniqueIndex, check } from 'drizzle-orm/pg-core';
 import { agents } from './agents.js';
 import { skills } from './skills.js';
 import { skillRevisions } from './skill-revisions.js';
@@ -22,7 +23,16 @@ export const agentSkills = pgTable('agent_skills', {
    * re-resolved, which is what keeps a provider the user removed from coming back.
    */
   requirementsResolvedFor: text('requirements_resolved_for'),
+  /**
+   * Set on the agent's focus skill (ADR 020 §2), at most one per agent. `creator`: chosen by the user or the parent
+   * agent; the agent can switch it for one run only. `agent`: set by the agent with `set_focus_skill`; lasting. Null
+   * on every other row. The default focus is computed from the rows and never stored. Removing the skill removes the
+   * row, so the focus goes with it.
+   */
+  focusSource: text('focus_source'),
 }, (t) => [
+  check('ck_agent_skills_focus_source', sql`${t.focusSource} IS NULL OR ${t.focusSource} IN ('creator', 'agent')`),
+  uniqueIndex('uq_agent_skills_one_focus').on(t.agentId).where(sql`${t.focusSource} IS NOT NULL`),
   uniqueIndex('uq_agent_skills_agent_skill').on(t.agentId, t.skillId),
   index('idx_agent_skills_skill_revision_id').on(t.skillRevisionId),
   index('idx_agent_skills_agent_id').on(t.agentId),

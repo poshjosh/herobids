@@ -5,6 +5,7 @@ import {
   clearEditAgentOAuthDraft,
   applyOAuthReturnToForm,
 } from './edit-agent-oauth-draft.js';
+import type { EditAgentOAuthDraft } from './edit-agent-oauth-draft.js';
 import type { AgentFormState } from './agent-form-state.js';
 import { defaultTechnicalConfigFormState } from './technical-config-helpers.js';
 
@@ -39,6 +40,7 @@ function makeFormState(overrides: Partial<AgentFormState> = {}): AgentFormState 
     technicalPreFilterEnabled: false,
     technicalConfig: defaultTechnicalConfigFormState(),
     skillIds: ['traderton/skills/crypto-trading'],
+    focusSkillId: null,
     connectionIds: ['conn-1'],
     executionMode: 'test',
     capital: '1500',
@@ -71,6 +73,7 @@ function makeDraft(overrides: Partial<{
   style: 'balanced' | 'bold' | 'careful';
   modelOverrideEnabled: boolean;
   modelForm: { provider: string; lightModel: string; heavyModel: string };
+  runtimePolicyOverrides: EditAgentOAuthDraft['runtimePolicyOverrides'];
 }> = {}) {
   const formState = makeFormState(overrides.form ?? {});
   const { pendingFiles: _, ...serializableForm } = formState;
@@ -80,7 +83,7 @@ function makeDraft(overrides: Partial<{
     style: (overrides.style ?? 'balanced') as 'balanced' | 'bold' | 'careful',
     modelOverrideEnabled: overrides.modelOverrideEnabled ?? false,
     modelForm: overrides.modelForm ?? { provider: '', lightModel: '', heavyModel: '' },
-    runtimePolicyOverrides: null,
+    runtimePolicyOverrides: overrides.runtimePolicyOverrides ?? null,
   };
 }
 

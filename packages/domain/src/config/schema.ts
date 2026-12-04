@@ -1602,6 +1602,16 @@ export const SkillRequirementsConfigSchema = z.object({
 });
 export type SkillRequirementsConfig = z.infer<typeof SkillRequirementsConfigSchema>;
 
+/**
+ * The skill index in the system prompt (ADR 020 §3, plan 003). An index line carries a skill's description, which for
+ * a skill from a third-party repository is untrusted text, so it is cut at a limit and the cut is marked.
+ */
+export const SkillIndexConfigSchema = z.object({
+  /** Most characters of a skill's description on its index line. */
+  descriptionMaxChars: z.number().int().min(40).max(1000).default(300),
+});
+export type SkillIndexConfig = z.infer<typeof SkillIndexConfigSchema>;
+
 export const AgentRuntimeConfigSchema = z.object({
   failureBackoff: z.object({
     backoffThreshold: z.number().int().min(1).default(3),
@@ -1864,6 +1874,7 @@ export const AgentRuntimeConfigSchema = z.object({
     maxNudges: z.number().int().min(0).default(2),
   }).default({}),
   skillRequirements: SkillRequirementsConfigSchema.default({}),
+  skillIndex: SkillIndexConfigSchema.default({}),
 });
 
 export const AgentRuntimePolicySchema = AgentRuntimeConfigSchema.extend({

@@ -96,6 +96,8 @@ export interface CreateAgentIntentPayloadInput {
   technicalPreFilterEnabled: boolean;
   technical: TechnicalConfig | null;
   skillIds: string[];
+  /** The creator's focus skill: one of `skillIds`, never a harness skill. Omitted when no capability skill is selected. */
+  focusSkillId?: string | null;
   hasBotManagementSkill: boolean;
   requiresTradingSetup: boolean;
   executionMode: 'test' | 'live';
@@ -144,6 +146,8 @@ export interface UpdateAgentPayloadInput {
   technicalPreFilterEnabled: boolean;
   technical: TechnicalConfig | null;
   skillIds: string[];
+  /** undefined = keep the stored focus (omit from the PATCH); null = clear it; a string = the creator's choice. */
+  focusSkillId?: string | null;
   hasBotManagementSkill: boolean;
   executionMode: 'test' | 'live' | 'paper' | 'shadow' | '';
   hasTradingCapability: boolean;
@@ -191,6 +195,7 @@ export function buildCreateAgentPayload(input: CreateAgentIntentPayloadInput): {
   name: string;
   prompt: string;
   skillIds: string[];
+  focusSkillId?: string;
   connectionIds?: string[];
   executionVenue?: string;
   provider?: string | null;
@@ -245,6 +250,7 @@ export function buildCreateAgentPayload(input: CreateAgentIntentPayloadInput): {
     name: input.name.trim(),
     prompt: includeIntelligence ? input.goal.trim() : '',
     skillIds: includeIntelligence ? [...input.skillIds] : [],
+    ...(includeIntelligence && input.focusSkillId && input.skillIds.includes(input.focusSkillId) ? { focusSkillId: input.focusSkillId } : {}),
     ...((input.connectionIds ?? []).length > 0 ? { connectionIds: input.connectionIds } : {}),
     ...(input.executionVenue?.trim() ? { executionVenue: input.executionVenue.trim() } : {}),
     ...(includeIntelligence && !input.modelPayload.inherits && input.modelPayload.provider ? {
@@ -282,6 +288,7 @@ export function buildUpdateAgentPayload(input: UpdateAgentPayloadInput): {
   name: string;
   prompt: string;
   skillIds: string[];
+  focusSkillId?: string | null;
   connectionIds?: string[];
   costPreset: 'minimal' | 'standard' | 'premium' | 'custom' | null;
   dailySpendBudgetUsd: number | null;
@@ -353,6 +360,7 @@ export function buildUpdateAgentPayload(input: UpdateAgentPayloadInput): {
     name: input.name.trim(),
     ...(includeIntelligence ? { prompt: input.prompt.trim() } : { prompt: '' }),
     skillIds: includeIntelligence ? [...input.skillIds] : [],
+    ...(includeIntelligence && input.focusSkillId !== undefined ? { focusSkillId: input.focusSkillId } : {}),
     ...(input.connectionIds !== undefined ? { connectionIds: input.connectionIds } : {}),
     costPreset: input.costPreset || null,
     dailySpendBudgetUsd: input.dailySpendBudgetUsd ? parseFloat(input.dailySpendBudgetUsd) : null,

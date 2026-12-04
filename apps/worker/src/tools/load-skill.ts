@@ -1,21 +1,21 @@
-// `load_skill` — one call to add an external skill and load its instructions.
-// Composes `add_skills` (assign + install) and `read_skill` (load the body into
-// the session). The add is skipped when the skill is already assigned, so a
-// repeat call only reads the body.
+// `load_skill` — one call to add a skill and read its instructions.
+// Composes `add_skills` (assign + install) and `read_skill` (return the body for
+// this run). The add is skipped when the skill is already assigned, so a repeat
+// call only reads the body.
 
 import { z } from 'zod';
 import type { AgentTool, ToolResult, ToolContext } from '@herobids/domain';
-import { normalizeSourceRefToSlug } from '@herobids/db';
 import { convertZodToJsonSchema } from './registry.js';
 import { addSkillsTool } from './skills.js';
-import { readSkillTool, checkSkillRefForRead } from './read-skill.js';
+import { readSkillTool } from './read-skill.js';
+import { findAssignedSkill } from './skill-body.js';
 
 const LoadSkillParamsSchema = z.object({
-  ref: z.string().min(1).describe('The external skill ref, e.g. "traderton/skills/crypto-trading", as listed by search_skills.'),
+  ref: z.string().min(1).describe('The skill ref, e.g. "traderton/skills/crypto-trading" or "system/web-access", as listed by search_skills.'),
   refresh: z
     .boolean()
     .optional()
-    .describe('Set true to re-read SKILL.md from disk even if the skill is already loaded this session. Default false.'),
+    .describe('Set true to return the instructions again even if you already read this skill in this run. Default false.'),
 });
 
 async function executeLoadSkill(params: unknown, ctx: ToolContext): Promise<ToolResult> {
@@ -24,15 +24,10 @@ async function executeLoadSkill(params: unknown, ctx: ToolContext): Promise<Tool
     return { success: false, error: 'Invalid parameters', errorCode: 'validation.invalid_params' };
   }
   const rawRef = parsed.data.ref.trim();
-  const refError = checkSkillRefForRead(rawRef);
-  if (refError) return refError;
-  const ref = normalizeSourceRefToSlug(rawRef);
-
-  const session = ctx.externalSkillSession;
+  const session = ctx.skillSession;
   const alreadyAssigned = session
-    ? session.assignedRefs().map(normalizeSourceRefToSlug).includes(ref)
+    ? findAssignedSkill(session.assignedSkills(), rawRef) !== undefined
     : false;
-
   let addData: Record<string, unknown> | undefined;
   if (!alreadyAssigned) {
     const addResult = await addSkillsTool.execute({ skillIds: [rawRef] }, ctx);
@@ -48,7 +43,7 @@ async function executeLoadSkill(params: unknown, ctx: ToolContext): Promise<Tool
       return {
         success: false,
         retryable: true,
-        error: `Skill "${ref}" was added but is not active yet. Call load_skill again on the next tick.`,
+        error: `Skill "${rawRef}" was added but is not active yet. Call load_skill again on the next tick.`,
         errorCode: 'skill.activation_pending',
       };
     }
@@ -69,9 +64,9 @@ async function executeLoadSkill(params: unknown, ctx: ToolContext): Promise<Tool
 export const loadSkillTool: AgentTool = {
   name: 'load_skill',
   description:
-    'Add an external skill to this agent and load its full instructions in one call (same as add_skills then read_skill). ' +
-    'Use this when you need a skill now. The instructions stay available for the rest of the session. ' +
-    'If the skill is already loaded, the instructions are not returned again (alreadyLoaded: true); pass refresh: true to re-read SKILL.md.',
+    'Add a skill to this agent and read its full instructions in one call (same as add_skills then read_skill). ' +
+    'Use this when you need a skill now. The instructions are for this run only. ' +
+    'If you already read the skill in this run, the instructions are not returned again (alreadyRead: true); pass refresh: true to get them again.',
   parametersSchema: LoadSkillParamsSchema,
   parameters: convertZodToJsonSchema(LoadSkillParamsSchema),
   category: 'write-database',

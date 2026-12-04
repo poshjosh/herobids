@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { and, eq, inArray, notInArray, or, sql } from 'drizzle-orm';
 import type { Database } from './index.js';
 import type { DatabaseTransaction } from './trading-profile-reconciliation-outbox-repository.js';
+import type { StoredFocusSource } from '@herobids/domain';
 import { agentSkills, skillEntitlements, skillRevisions, skillUsageEvents, skills } from './schema/index.js';
 
 export type SkillAssignmentResolution = {
@@ -161,14 +162,23 @@ export async function syncAgentSkillAssignments(
   userId: string,
   assignments: SkillAssignmentResolution[],
   assignmentSource: SkillAssignmentSource = 'user_select',
-  options: { requirementsMarker?: { skillId: string; resolvedFor: string } } = {},
+  options: SyncAssignmentOptions & { requirementsMarker?: { skillId: string; resolvedFor: string } } = {},
 ): Promise<void> {
   await db.transaction(async (tx) => {
-    await syncAgentSkillAssignmentsInTx(tx, agentId, userId, assignments, assignmentSource);
+    await syncAgentSkillAssignmentsInTx(tx, agentId, userId, assignments, assignmentSource, options);
     if (options.requirementsMarker) {
       await setRequirementsResolvedForInTx(tx, agentId, options.requirementsMarker.skillId, options.requirementsMarker.resolvedFor);
     }
   });
+}
+
+export interface SyncAssignmentOptions {
+  /**
+   * The creator's choice of focus skill (ADR 020 §2). `undefined`: leave the stored focus as it is, which is what a
+   * full-replace PATCH without a focus does. `null`: clear it. An id: store it as the creator's focus, replacing any
+   * other. The id must be one of the assignments.
+   */
+  focusSkillId?: string | null;
 }
 
 /**
@@ -176,7 +186,8 @@ export async function syncAgentSkillAssignments(
  *
  * `assignmentSource` (and `assignedAt` / `assignedByUserId`) describe how an assignment was first created, so they
  * apply only to newly inserted assignments. Assignments that already exist keep their provenance; only
- * `skillRevisionId` and `orderIndex` are updated.
+ * `skillRevisionId` and `orderIndex` are updated. The stored focus is not touched by the upsert, so it survives a full
+ * replace; it goes only with its row.
  */
 export async function syncAgentSkillAssignmentsInTx(
   tx: DatabaseTransaction,
@@ -184,6 +195,7 @@ export async function syncAgentSkillAssignmentsInTx(
   userId: string,
   assignments: SkillAssignmentResolution[],
   assignmentSource: SkillAssignmentSource = 'user_select',
+  options: SyncAssignmentOptions = {},
 ): Promise<void> {
   const now = new Date();
   const existingRows = await tx.select({
@@ -236,6 +248,52 @@ export async function syncAgentSkillAssignmentsInTx(
       });
     }
   }
+
+  if (options.focusSkillId !== undefined) {
+    if (options.focusSkillId !== null && !nextSkillIds.includes(options.focusSkillId)) {
+      throw new Error(`Focus skill ${options.focusSkillId} is not one of the agent's assignments`);
+    }
+    await setStoredFocusInTx(tx, agentId, options.focusSkillId, 'creator');
+  }
+}
+
+/**
+ * Store, replace or clear the agent's focus skill (at most one per agent, enforced by a partial unique index), in the
+ * caller's transaction. Returns false, with nothing changed, when the skill is not assigned: the old focus is cleared
+ * only once the new one is known to exist, so a refused write never leaves the agent without its focus.
+ */
+export async function setStoredFocusInTx(
+  tx: DatabaseTransaction,
+  agentId: string,
+  skillId: string | null,
+  source: StoredFocusSource,
+): Promise<boolean> {
+  if (skillId !== null) {
+    const [assigned] = await tx.select({ skillId: agentSkills.skillId })
+      .from(agentSkills)
+      .where(and(eq(agentSkills.agentId, agentId), eq(agentSkills.skillId, skillId)))
+      .limit(1);
+    if (!assigned) return false;
+  }
+  await tx.update(agentSkills).set({ focusSource: null }).where(and(eq(agentSkills.agentId, agentId), sql`${agentSkills.focusSource} IS NOT NULL`));
+  if (skillId === null) return true;
+  const updated = await tx.update(agentSkills)
+    .set({ focusSource: source })
+    .where(and(eq(agentSkills.agentId, agentId), eq(agentSkills.skillId, skillId)))
+    .returning({ skillId: agentSkills.skillId });
+  return updated.length > 0;
+}
+/** The stored focus of an agent, or null when none is stored (the default focus is computed, not stored). */
+export async function getStoredFocus(
+  db: Database | DatabaseTransaction,
+  agentId: string,
+): Promise<{ skillId: string; source: StoredFocusSource } | null> {
+  const [row] = await db.select({ skillId: agentSkills.skillId, focusSource: agentSkills.focusSource })
+    .from(agentSkills)
+    .where(and(eq(agentSkills.agentId, agentId), sql`${agentSkills.focusSource} IS NOT NULL`))
+    .limit(1);
+  if (!row || (row.focusSource !== 'creator' && row.focusSource !== 'agent')) return null;
+  return { skillId: row.skillId, source: row.focusSource };
 }
 
 /**

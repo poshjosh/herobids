@@ -47,6 +47,8 @@ export interface BlueprintRevisionSummary {
 export interface BlueprintSkillRef {
   skillId: string;
   skillRevisionId: string;
+  /** True for the one skill whose full instructions are in the agent's prompt (the focus skill). */
+  focus?: boolean;
 }
 
 export interface BlueprintRevisionDetail extends BlueprintRevisionSummary {

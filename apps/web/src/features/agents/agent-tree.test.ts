@@ -7,6 +7,8 @@ function makeAgent(overrides: Partial<Agent> & Pick<Agent, 'id' | 'name'>): Agen
     userId: 'user-1',
     prompt: '',
     skillIds: [],
+    focusSkillId: null,
+    focusSource: null,
     status: 'stopped',
     pauseState: null,
     toolPolicy: null,

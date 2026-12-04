@@ -179,6 +179,18 @@ describe('create_child_agent input schema', () => {
     expect(result.success).toBe(true);
   });
 
+  it('create_child_agent input accepts a focusSkillId and refuses an empty one', () => {
+    expect(createAgentTool.parametersSchema.safeParse({ name: 'c', prompt: 'p', skillIds: ['a', 'b'], focusSkillId: 'b' }).success).toBe(true);
+    expect(createAgentTool.parametersSchema.safeParse({ name: 'c', prompt: 'p', focusSkillId: '' }).success).toBe(false);
+  });
+  it('passes the focus skill on to the platform with the granted skills', async () => {
+    const platform = fakePlatform();
+    await createAgentTool.execute(
+      { name: 'Child', prompt: 'Do work.', skillIds: ['a', 'b'], focusSkillId: 'b', start: true },
+      makeCtx(platform),
+    );
+    expect(platform.createChildAgent).toHaveBeenCalledWith(expect.objectContaining({ skillIds: ['a', 'b'], focusSkillId: 'b' }));
+  });
   it.each(['paper', 'shadow'])('executionDefaults accepts mode %s and slippageBps', (mode) => {
     const result = createAgentTool.parametersSchema.safeParse({
       name: 'c', prompt: 'p', executionDefaults: { mode, slippageBps: 25 },

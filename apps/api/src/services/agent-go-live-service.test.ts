@@ -267,8 +267,8 @@ function setupHappyPath(
   sourceAgent = makeSourceAgent(),
   connections = makeActiveConnections(),
   sourceChatAddresses: unknown[] = SOURCE_CHAT_ADDRESS_ROWS,
+  skillRows: Array<{ skillId: string; focusSource?: string | null }> = [{ skillId: 'skill-a' }, { skillId: 'skill-b' }],
 ) {
-  const skillRows = [{ skillId: 'skill-a' }, { skillId: 'skill-b' }];
   const tracker = makeInsertTracker();
 
   // selectResults: source reads, then staged-commit revalidation reads.
@@ -619,13 +619,25 @@ describe('cloneAgentAsLive', () => {
 
     // Verify the resolved assignments are passed to createAgentFromPayload
     const createCall = vi.mocked(createAgentFromPayload).mock.calls[0]!;
-    const skillRefs = createCall[2] as Array<{ skillId: string; skillRevisionId: string }>;
+    const skillRefs = createCall[2] as Array<{ skillId: string; skillRevisionId: string; focus?: boolean }>;
+    // No skill of the source agent was the creator's focus, so none is marked.
     expect(skillRefs).toEqual([
-      { skillId: 'skill-a', skillRevisionId: 'skill-a:v2' },
-      { skillId: 'skill-b', skillRevisionId: 'skill-b:v3' },
+      { skillId: 'skill-a', skillRevisionId: 'skill-a:v2', focus: false },
+      { skillId: 'skill-b', skillRevisionId: 'skill-b:v3', focus: false },
     ]);
   });
 
+  it('keeps the source agent\'s creator-set focus on the live copy, and not an agent-set one', async () => {
+    const creator = setupHappyPath(undefined, undefined, undefined, [{ skillId: 'skill-a', focusSource: null }, { skillId: 'skill-b', focusSource: 'creator' }]);
+    await cloneAgentAsLive(makeParams(creator.db));
+    const creatorRefs = vi.mocked(createAgentFromPayload).mock.calls.at(-1)![2] as Array<{ skillId: string; focus?: boolean }>;
+    expect(creatorRefs.map((ref) => [ref.skillId, ref.focus])).toEqual([['skill-a', false], ['skill-b', true]]);
+
+    const agentSet = setupHappyPath(undefined, undefined, undefined, [{ skillId: 'skill-a', focusSource: 'agent' }, { skillId: 'skill-b', focusSource: null }]);
+    await cloneAgentAsLive(makeParams(agentSet.db));
+    const agentSetRefs = vi.mocked(createAgentFromPayload).mock.calls.at(-1)![2] as Array<{ skillId: string; focus?: boolean }>;
+    expect(agentSetRefs.every((ref) => ref.focus === false)).toBe(true);
+  });
   it('rejects when skill re-resolution fails', async () => {
     const tracker = makeInsertTracker();
     const sourceAgent = makeSourceAgent();

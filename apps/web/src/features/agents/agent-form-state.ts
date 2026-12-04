@@ -23,6 +23,11 @@ export interface AgentFormState {
 
   // Skills
   skillIds: string[];
+  /**
+   * The focus skill choice. Edit: starts as the agent's effective focus. Create: null until the
+   * creator picks one. The value actually used is resolved against the selected skills (focus-skill.ts).
+   */
+  focusSkillId: string | null;
 
   // Connections
   connectionIds?: string[];
@@ -133,6 +138,7 @@ export function agentToFormState(agent: Agent): AgentFormState {
       ? technicalConfigToFormState(agent.technical)
       : defaultTechnicalConfigFormState(),
     skillIds: agent.skillIds ?? [],
+    focusSkillId: agent.focusSkillId ?? null,
     connectionIds: [],
     executionMode,
     capital: agent.capital ?? '',
@@ -194,6 +200,7 @@ export function intentToFormState(intent: {
   technicalPreFilterEnabled: boolean;
   technicalConfig: TechnicalConfigFormState;
   skillIds: string[];
+  focusSkillId: string | null;
   connectionIds?: string[];
   executionMode: 'test' | 'live' | '';
   capital: string;
@@ -225,6 +232,7 @@ export function intentToFormState(intent: {
     technicalPreFilterEnabled,
     technicalConfig,
     skillIds,
+    focusSkillId,
     connectionIds,
     executionMode,
     capital,
@@ -256,6 +264,7 @@ export function intentToFormState(intent: {
     technicalPreFilterEnabled,
     technicalConfig,
     skillIds,
+    focusSkillId,
     connectionIds,
     executionMode,
     capital,

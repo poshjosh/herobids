@@ -43,6 +43,7 @@ function detectLengthCutOff(result: LlmResult): LengthRecoveryCause | undefined 
 export const DURABLE_TOOL_NAMES = new Set<string>([
   'read_skill',
   'load_skill',
+  'set_focus_skill',
   'read_app_docs',
   'get_schema',
   'read_agent_document',

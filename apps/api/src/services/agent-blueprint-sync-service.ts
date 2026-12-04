@@ -19,6 +19,8 @@ export type AgentBlueprintSyncError =
 interface SkillRef {
   skillId: string;
   skillRevisionId: string;
+  /** The creator's focus skill (ADR 020 §2). */
+  focus?: boolean;
 }
 
 /**
@@ -65,7 +67,8 @@ function buildFingerprint(
   const hash = crypto.createHash('sha256');
   hash.update(JSON.stringify(payload, sortKeysReplacer));
   for (const ref of skillRefs) {
-    hash.update(`|${ref.skillId}:${ref.skillRevisionId}`);
+    // A focus changes the revision; a ref without one hashes as before, so existing blueprints do not churn.
+    hash.update(`|${ref.skillId}:${ref.skillRevisionId}${ref.focus ? ':focus' : ''}`);
   }
   return hash.digest('hex');
 }
@@ -144,14 +147,17 @@ export async function ensurePublishedBlueprintForAgent(
       .select({
         skillId: agentSkills.skillId,
         skillRevisionId: agentSkills.skillRevisionId,
+        focusSource: agentSkills.focusSource,
       })
       .from(agentSkills)
       .where(eq(agentSkills.agentId, agentId))
       .orderBy(agentSkills.orderIndex);
 
+    // Only the creator's own choice of focus travels with the blueprint.
     const skillRefs: SkillRef[] = skillRows.map((s) => ({
       skillId: s.skillId,
       skillRevisionId: s.skillRevisionId,
+      focus: s.focusSource === 'creator',
     }));
 
     // 3. Project current authored blueprint payload
@@ -273,6 +279,7 @@ async function createAndPublishBlueprint(
             skillId: s.skillId,
             skillRevisionId: s.skillRevisionId,
             orderIndex: i,
+            isFocus: s.focus === true,
           })),
         );
       }
@@ -393,6 +400,7 @@ async function syncExistingBlueprint(
     .select({
       skillId: blueprintRevisionSkills.skillId,
       skillRevisionId: blueprintRevisionSkills.skillRevisionId,
+      isFocus: blueprintRevisionSkills.isFocus,
     })
     .from(blueprintRevisionSkills)
     .where(eq(blueprintRevisionSkills.blueprintRevisionId, currentRevId))
@@ -401,6 +409,7 @@ async function syncExistingBlueprint(
   const existingSkillRefs: SkillRef[] = existingSkillRows.map((s) => ({
     skillId: s.skillId,
     skillRevisionId: s.skillRevisionId,
+    focus: s.isFocus,
   }));
 
   // Compute fingerprint of the existing revision
@@ -615,6 +624,7 @@ async function createNewRevisionAndPublish(
             skillId: s.skillId,
             skillRevisionId: s.skillRevisionId,
             orderIndex: i,
+            isFocus: s.focus === true,
           })),
         );
       }

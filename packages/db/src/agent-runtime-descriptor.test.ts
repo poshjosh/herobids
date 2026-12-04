@@ -260,8 +260,81 @@ describe('resolveRuntimeCapabilityDescriptor', () => {
     expect(classOf('base')).toBe('harness');
     expect(classOf('long-running-task')).toBe('harness');
     expect(classOf('programming')).toBe('capability');
+    // A system skill resolves to the code object itself, so its class is the constant's, not a default.
+    expect(descriptor.resolvedSkills.find((skill) => skill.id === 'programming')).toBe(PROGRAMMING_SKILL);
+    expect(descriptor.resolvedSkills.find((skill) => skill.id === 'long-running-task')).toBe(LONG_RUNNING_TASK_SKILL);
+    expect(PROGRAMMING_SKILL.skillClass).toBe('capability');
+    expect(LONG_RUNNING_TASK_SKILL.skillClass).toBe('harness');
     expect(classOf('ext_job_search')).toBe('capability');
     expect(descriptor.resolvedSkills.find((skill) => skill.id === 'ext_job_search')?.skillClass).toBeUndefined();
+  });
+
+  describe('focus skill (plan 003)', () => {
+    function descriptorFor(rows: unknown[]) {
+      let selectCount = 0;
+      const db = {
+        select: vi.fn().mockImplementation(() => {
+          selectCount++;
+          return makeChain(selectCount === 1 ? rows : []);
+        }),
+      } as unknown as Database;
+      return resolveRuntimeCapabilityDescriptor(db, 'agent-focus');
+    }
+    const row = (skillId: string, over: Record<string, unknown> = {}) => createSkillRow({
+      skillId,
+      name: skillId,
+      orderIndex: 0,
+      assignmentSource: 'user_select',
+      focusSource: null,
+      ...over,
+    });
+
+    it('reports the creator\'s stored focus', async () => {
+      const descriptor = await descriptorFor([
+        row('first', { orderIndex: 0 }),
+        row('second', { orderIndex: 1, focusSource: 'creator' }),
+      ]);
+      expect(descriptor.focus).toEqual({ skillId: 'second', source: 'creator' });
+    });
+
+    it('reports an agent-set focus', async () => {
+      const descriptor = await descriptorFor([row('first', { focusSource: 'agent' })]);
+      expect(descriptor.focus).toEqual({ skillId: 'first', source: 'agent' });
+    });
+
+    it('defaults to the first skill the creator assigned, skipping dependency and agent_self rows', async () => {
+      const descriptor = await descriptorFor([
+        row('dep', { orderIndex: 0, assignmentSource: 'dependency' }),
+        row('mine', { orderIndex: 1, assignmentSource: 'agent_self' }),
+        row('picked', { orderIndex: 2 }),
+      ]);
+      expect(descriptor.focus).toEqual({ skillId: 'picked', source: 'default' });
+    });
+
+    it('never defaults to a harness system skill', async () => {
+      const descriptor = await descriptorFor([
+        row(LONG_RUNNING_TASK_SKILL.id, { orderIndex: 0, requiredTools: LONG_RUNNING_TASK_SKILL.requiredTools }),
+        row(PROGRAMMING_SKILL.id, { orderIndex: 1, requiredTools: PROGRAMMING_SKILL.requiredTools }),
+      ]);
+      expect(descriptor.focus).toEqual({ skillId: 'programming', source: 'default' });
+    });
+
+    it('has no focus without a skill, and passes it into the built descriptor', async () => {
+      const capabilityDescriptor = await descriptorFor([]);
+      expect(capabilityDescriptor.focus).toBeNull();
+      const built = buildRuntimeDescriptor({
+        agentId: 'agent-focus',
+        goal: 'g',
+        budgets: {} as never,
+        capabilityDescriptor: { ...capabilityDescriptor, focus: { skillId: 'x', source: 'creator' } },
+      });
+      expect(built.focus).toEqual({ skillId: 'x', source: 'creator' });
+    });
+
+    it('carries the slug of a user skill, which the index shows as the ref', async () => {
+      const descriptor = await descriptorFor([row('user-skill', { slug: 'alice/weather' })]);
+      expect(descriptor.resolvedSkills.find((skill) => skill.id === 'user-skill')?.slug).toBe('alice/weather');
+    });
   });
 
   it('does not infer a trading family (nor throw) for a custom skill with unscoped account tools', async () => {

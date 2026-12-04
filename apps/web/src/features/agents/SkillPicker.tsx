@@ -16,12 +16,14 @@ interface SkillPickerProps {
    *  relevant when `initialSkills` is provided by the parent. */
   loading?: boolean;
   errorMessage?: string | null;
+  /** Reports the skills the picker currently shows (including search results), so the form can resolve names and classes of selected skills. */
+  onSkillsKnown?: (skills: Skill[]) => void;
 }
 
 const PAGE_SIZE = 50;
 const DEBOUNCE_MS = 300;
 
-export function SkillPicker({ selectedSkillIds, onChange, initialSkills, loading = false, errorMessage = null }: SkillPickerProps) {
+export function SkillPicker({ selectedSkillIds, onChange, initialSkills, loading = false, errorMessage = null, onSkillsKnown }: SkillPickerProps) {
   const intl = useIntl();
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -64,6 +66,10 @@ export function SkillPicker({ selectedSkillIds, onChange, initialSkills, loading
     }
     return listSelectableSkills(defaultQuery.data?.skills ?? []);
   }, [isSearching, searchQuery.data, initialSkills, defaultQuery.data]);
+
+  useEffect(() => {
+    if (displaySkills.length > 0) onSkillsKnown?.(displaySkills);
+  }, [displaySkills, onSkillsKnown]);
 
   // Only the initial (non-search) load replaces the whole picker. While searching,
   // the input must stay mounted (otherwise it flickers and loses focus); the list

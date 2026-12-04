@@ -195,11 +195,12 @@ function isTradingCapable(payload: Record<string, unknown>): boolean {
 export async function getRevisionSkillRefs(
   db: Database,
   revisionId: string,
-): Promise<Array<{ skillId: string; skillRevisionId: string }>> {
+): Promise<Array<{ skillId: string; skillRevisionId: string; focus: boolean }>> {
   const rows = await db
     .select({
       skillId: blueprintRevisionSkills.skillId,
       skillRevisionId: blueprintRevisionSkills.skillRevisionId,
+      focus: blueprintRevisionSkills.isFocus,
     })
     .from(blueprintRevisionSkills)
     .where(eq(blueprintRevisionSkills.blueprintRevisionId, revisionId))
@@ -822,6 +823,7 @@ export async function blueprintRoutes(
             skillId: s.skillId,
             skillRevisionId: s.skillRevisionId,
             orderIndex: i,
+            isFocus: s.focus === true,
           })),
         );
       }
@@ -981,6 +983,7 @@ export async function blueprintRoutes(
               skillId: s.skillId,
               skillRevisionId: s.skillRevisionId,
               orderIndex: i,
+              isFocus: s.focus,
             })),
           );
         }
@@ -1324,6 +1327,7 @@ export async function blueprintRoutes(
               skillId: s.skillId,
               skillRevisionId: s.skillRevisionId,
               orderIndex: i,
+              isFocus: s.focus,
             })),
           );
         }

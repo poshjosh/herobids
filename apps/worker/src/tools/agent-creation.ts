@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { DocumentIdsParam, isUserOnlySkill, type AgentAllowance, type AgentPlatformError, type AgentTool, type ChildAgentCreated, type ToolResult, type ToolContext } from '@herobids/domain';
+import { DocumentIdsParam, SKILL_REF_MAX_LENGTH, isUserOnlySkill, type AgentAllowance, type AgentPlatformError, type AgentTool, type ChildAgentCreated, type ToolResult, type ToolContext } from '@herobids/domain';
 import { convertZodToJsonSchema } from './registry.js';
 
 /**
@@ -51,6 +51,7 @@ const CreateChildAgentParamsSchema = z.object({
   name: z.string().trim().min(1).max(100).describe('Name for the child agent'),
   prompt: z.string().trim().min(1).max(8000).describe('Goal and instructions for the child agent'),
   skillIds: z.array(z.string().min(1)).optional().describe('Skills to grant the child, by skill id or slug. Which skills are allowed depends on your grant settings: skills you hold, or any skill the user may select when the user turned on that setting. A refusal lists the missing skills; the user can assign them to you or turn on the setting.'),
+  focusSkillId: z.string().min(1).max(SKILL_REF_MAX_LENGTH).optional().describe('The child\'s focus skill: the one skill whose full instructions are in its prompt. It must be one of skillIds and cannot be a harness skill (base, long-running-task, agent-communication). You choose it for the child, so the child can switch focus only for one run at a time. Omit it to let the platform pick the first skill in skillIds.'),
   connectionIds: z.array(z.string().min(1)).optional().describe('Connection ids to grant the child. Which connections are allowed depends on your grant settings: connections you hold, or any active connection of the user when the user turned on that setting (list_owner_connections then lists them). A refusal lists the missing connections; the user can assign them to you or turn on the setting.'),
   executionDefaults: z.object({
     mode: z.enum(['paper', 'shadow']).optional().describe('Execution mode for a trading child. Defaults to paper. shadow needs a connection granted to the child. live is not supported yet.'),

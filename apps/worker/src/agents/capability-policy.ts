@@ -201,6 +201,12 @@ export const DEFAULT_CAPABILITY_GRANTS: CapabilityGrant[] = [
     limits: { maxPerMinute: 5, maxConcurrent: 1, timeoutMs: 15_000 },
   },
   {
+    // No limits: a switch replaces one stored row, and a literal limit here would be a hidden one (plan 003, C6).
+    capability: 'set_focus_skill',
+    tier: 'brokered',
+    enabled: true,
+  },
+  {
     // The one peer limit is per user, in operator config (agentRuntime.peer.rateLimitPerMinute, DEC-42), so none here.
     capability: 'message_peer_agent',
     tier: 'brokered',

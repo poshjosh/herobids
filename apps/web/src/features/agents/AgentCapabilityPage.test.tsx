@@ -35,6 +35,8 @@ function makeAgent(): Agent {
     name: 'Trading agent',
     prompt: 'Trade carefully',
     skillIds: ['trading-skill'],
+    focusSkillId: null,
+    focusSource: null,
     status: 'stopped',
     pauseState: null,
     toolPolicy: null,

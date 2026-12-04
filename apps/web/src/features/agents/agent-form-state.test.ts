@@ -202,6 +202,7 @@ const BASE_INTENT = {
   technicalPreFilterEnabled: false,
   technicalConfig: defaultTechnicalConfigFormState(),
   skillIds: [],
+  focusSkillId: null,
   connectionIds: [],
   executionMode: 'test' as const,
   capital: '',

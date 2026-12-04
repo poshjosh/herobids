@@ -1429,3 +1429,28 @@ describe('buildUpdateAgentPayload — unreadable trading profile', () => {
     expect(buildUpdateAgentPayload({ ...TRADING_INPUT, capital: '3000' }).capital).toBe('3000');
   });
 });
+describe('buildCreateAgentPayload — focusSkillId', () => {
+  it('sends the focus skill when it is one of the selected skills', () => {
+    const payload = buildCreateAgentPayload({ ...BASE_CREATE_INPUT, skillIds: ['skill-a', 'skill-b'], focusSkillId: 'skill-b' });
+    expect(payload.focusSkillId).toBe('skill-b');
+  });
+  it('omits the focus skill when none is chosen', () => {
+    expect(buildCreateAgentPayload({ ...BASE_CREATE_INPUT, skillIds: ['skill-a'] })).not.toHaveProperty('focusSkillId');
+    expect(buildCreateAgentPayload({ ...BASE_CREATE_INPUT, skillIds: ['skill-a'], focusSkillId: null })).not.toHaveProperty('focusSkillId');
+  });
+  it('omits a focus skill that is not among the selected skills', () => {
+    const payload = buildCreateAgentPayload({ ...BASE_CREATE_INPUT, skillIds: ['skill-a'], focusSkillId: 'stale' });
+    expect(payload).not.toHaveProperty('focusSkillId');
+  });
+});
+describe('buildUpdateAgentPayload — focusSkillId', () => {
+  it('omits the focus skill when undefined so the stored focus is kept', () => {
+    expect(buildUpdateAgentPayload({ ...BASE_UPDATE_INPUT, skillIds: ['skill-a'] })).not.toHaveProperty('focusSkillId');
+  });
+  it('sends the focus skill when the creator changed it', () => {
+    expect(buildUpdateAgentPayload({ ...BASE_UPDATE_INPUT, skillIds: ['skill-a', 'skill-b'], focusSkillId: 'skill-b' }).focusSkillId).toBe('skill-b');
+  });
+  it('sends null to clear the focus skill', () => {
+    expect(buildUpdateAgentPayload({ ...BASE_UPDATE_INPUT, focusSkillId: null }).focusSkillId).toBeNull();
+  });
+});

@@ -1,6 +1,6 @@
-import type { CapabilityReadiness, RuntimeDescriptor, RuntimeDescriptorUpdatePayload, ReminderWakeContext, WatchThresholdWakeContext, DiscoveryDeltaWakeContext, RegimeChangeWakeContext, ScannerWakeContext, MarketDiscoveryDetectedPayload, MarketRegimeChangedPayload, SkillDefinition } from '@herobids/domain';
+import type { CapabilityReadiness, RuntimeDescriptor, RuntimeDescriptorUpdatePayload, ReminderWakeContext, WatchThresholdWakeContext, DiscoveryDeltaWakeContext, RegimeChangeWakeContext, ScannerWakeContext, MarketDiscoveryDetectedPayload, MarketRegimeChangedPayload, SkillIndexConfig } from '@herobids/domain';
 import type { RegimeResult } from '@poshjosh/contracts';
-import { formatAgentGoalLiteralBlock, EMPTY_JOB_DEFAULT_TEXT, JOB_CHANGE_GUIDANCE, isBlankAgentGoal, AgentWakePayloadSchema, INSTANCE_MESSAGE_TYPES, shortMessageId } from '@herobids/domain';
+import { CHILD_AGENT_MANAGEMENT_SKILL_ID, formatAgentGoalLiteralBlock, EMPTY_JOB_DEFAULT_TEXT, JOB_CHANGE_GUIDANCE, isBlankAgentGoal, AgentWakePayloadSchema, INSTANCE_MESSAGE_TYPES, shortMessageId } from '@herobids/domain';
 import crypto from 'node:crypto';
 import type { PromptTimingContext } from './prompt-timing-context.js';
 import { formatPromptTimingContextLines, formatInterval } from './prompt-timing-context.js';
@@ -10,6 +10,7 @@ import { isAwaitingEntry, truncateHeadTail, UNKNOWN_AGENT_NAME, type Conversatio
 import { parseDocumentNoticeText } from '@herobids/documents/agent-document-notice';
 import { isUserMessageType } from './tick-gate-state.js';
 import { fmtUsd } from './fmt.js';
+import { renderSkillPromptParts } from './skill-prompt.js';
 import { buildAccountLines } from './portfolio-lines.js';
 import type { ReminderRecord } from './reminders/reminder-record.js';
 
@@ -546,12 +547,16 @@ export interface RuntimeCompositionState {
 
 /**
  * Per-session external-skill state (Phase 4). Keyed by canonical `owner/repo/skill`.
- * `availability` is set once at agent start; `loadedBodies` grows as the agent
- * calls `read_skill` and is injected into later ticks of the SAME session.
+ * `availability` is set once at agent start. What `read_skill` returns is never kept here: it lives in the run's
+ * history only (ADR 020 §4).
  */
 export interface ExternalSkillSessionState {
   availability: Map<string, { available: boolean; name: string; description: string; unavailableReason?: string }>;
-  loadedBodies: Map<string, string>;
+  /**
+   * The installed instructions of the focus skill when it is an external skill, read at the start of each run. The
+   * system prompt inlines them every run, so they survive a restart (the focus is stored).
+   */
+  focusBody: { ref: string; body: string } | null;
   /** Latest backend tool visibility per approved ref, replaced on each discovery pass. */
   toolReport: Map<string, { outcome: string; toolNames: string[]; droppedTools: Array<{ name: string; reason: string }> }>;
   /**
@@ -563,6 +568,8 @@ export interface ExternalSkillSessionState {
 
 export interface RuntimeCompositionContext {
   workspaceRoot: string | null;
+  /** How many direct children the agent has, read every tick. Absent: unknown (a failed read), which shows nothing about children. */
+  childCount?: number;
   /** True for a child agent, whose creator is the one who instructs it. Its prompt names the creator as well as the user. */
   isChild?: boolean;
 }
@@ -1090,6 +1097,30 @@ export const RUNTIME_CONTEXT_PROVIDERS: RuntimeContextProvider[] = [
           : []),
       ].join('\n'),
     }),
+  },
+  {
+    // The "check your children every run" duty of `child-agent-management` (ADR 020 Consequences, plan 003 C1). The skill
+    // is a capability skill, so its text is in the prompt only when it is the focus; this block carries the duty to an
+    // agent that has children whichever skill is the focus.
+    id: 'children',
+    costTier: 'free',
+    section: 'static',
+    requiredFamilies: [],
+    trimOrder: 0,
+    preserveWhenTrimmed: true,
+    build: (state) => {
+      const childCount = state.context.childCount ?? 0;
+      if (childCount <= 0) return null;
+      const skill = state.runtimeDescriptor.resolvedSkills.find((candidate) => candidate.id === CHILD_AGENT_MANAGEMENT_SKILL_ID);
+      // Without the skill the child tools are not visible, and when the skill is the focus its text already says this.
+      if (!skill || state.runtimeDescriptor.focus?.skillId === skill.id) return null;
+      return {
+        id: 'children',
+        title: 'Child Agents',
+        provider: 'children',
+        content: `You have ${childCount} child agent${childCount === 1 ? '' : 's'}. Check on them at the start of each run with \`list_child_agents\`. Read \`${skill.slug ?? skill.id}\` with \`read_skill\` for how to manage them.`,
+      };
+    },
   },
   {
     id: 'trading-venue',
@@ -1862,10 +1893,11 @@ export function createRuntimeCompositionState(
     context: {
       workspaceRoot: context.workspaceRoot ?? null,
       isChild: context.isChild ?? false,
+      ...(context.childCount !== undefined ? { childCount: context.childCount } : {}),
     },
     externalSkills: {
       availability: new Map(),
-      loadedBodies: new Map(),
+      focusBody: null,
       toolReport: new Map(),
       requirementLines: new Map(),
     },
@@ -2634,49 +2666,6 @@ export function resolveAgentIdentityLine(skillPresetId: string | undefined, name
 }
 
 /**
- * Render one skill's prompt block (Phase 4 T7, progressive disclosure).
- *
- * - A `system/*` skill (no `sourceRef`) renders exactly as before:
- *   `## Skill: <name>\n\n<instructions>` — its body stays injected in full.
- * - An external skills.sh skill (has `sourceRef`) is listed by `name` and
- *   `description` plus a "use `read_skill` to load" hint. Once the agent has
- *   loaded it this session, its installed `SKILL.md` body is appended and stays
- *   for the rest of the session. An install that failed this session is listed
- *   as temporarily unavailable.
- *
- * The surrounding prompt structure is unchanged — this only varies the per-skill
- * block that the existing `## Skill:` map already produced.
- */
-export function renderSkillPromptBlock(
-  skill: SkillDefinition,
-  externalSkills: ExternalSkillSessionState,
-): string {
-  if (!skill.sourceRef) {
-    return `## Skill: ${skill.name}\n\n${skill.instructions}`;
-  }
-
-  const ref = skill.sourceRef;
-  const availability = externalSkills.availability.get(ref);
-  const name = availability?.name ?? skill.name;
-  const description = availability?.description ?? skill.description;
-  const loadedBody = externalSkills.loadedBodies.get(ref);
-  const requirementLines = externalSkills.requirementLines.get(ref) ?? [];
-  const requirements = requirementLines.length > 0
-    ? `\n\nWhat this skill needs from the platform:\n${requirementLines.join('\n')}`
-    : '';
-
-  if (loadedBody) {
-    return `## Skill: ${name}\n\n${description}${requirements}\n\n${loadedBody}`;
-  }
-
-  if (availability && !availability.available) {
-    return `## Skill: ${name}\n\n${description}\n\n_This skill is temporarily unavailable this session (install failed). Its tools, if any, still work; its guidance cannot be loaded right now._`;
-  }
-
-  return `## Skill: ${name}\n\n${description}${requirements}\n\nUse \`read_skill\` with ref "${ref}" to load this skill's full instructions.`;
-}
-
-/**
  * JSON-quotes a value for one prompt line. JSON.stringify leaves U+0085, U+2028 and U+2029 raw, and the prompt splitter
  * treats them as line breaks, so they are escaped here.
  */
@@ -2693,10 +2682,21 @@ function formatPeerLine(event: Extract<ActivityTimelineEvent, { kind: 'PEER' }>)
   return `${ts} [PEER ${jsonQuoteSingleLine(event.fromAgentName)} id=${event.fromAgentId}] ${jsonQuoteSingleLine(event.text)}`;
 }
 
-export function buildSystemPrompt(state: RuntimeCompositionState, timing: PromptTimingContext, _toolGuidanceByName?: Record<string, string>, policy?: PromptEnrichmentPolicy): string {
-  const skillInstructions = state.runtimeDescriptor.resolvedSkills
-    .map((skill) => renderSkillPromptBlock(skill, state.externalSkills))
-    .join('\n\n');
+export function buildSystemPrompt(
+  state: RuntimeCompositionState,
+  timing: PromptTimingContext,
+  _toolGuidanceByName?: Record<string, string>,
+  policy?: PromptEnrichmentPolicy,
+  skillIndex?: SkillIndexConfig,
+): string {
+  // Order (ADR 020 §5): harness skills, the skill index, the focus skill, then the job.
+  const skillParts = renderSkillPromptParts({
+    skills: state.runtimeDescriptor.resolvedSkills,
+    focus: state.runtimeDescriptor.focus,
+    externalSkills: state.externalSkills,
+    readinessByFamily: state.runtimeDescriptor.readinessByFamily,
+    descriptionMaxChars: skillIndex?.descriptionMaxChars,
+  });
   const allowedTools = formatVisibleTools(state.runtimeDescriptor);
   const staticContext = buildContextSection(state, 'static', policy);
   const tokenBudget = state.runtimeDescriptor.guardrails.dailyTokenBudget;
@@ -2717,7 +2717,9 @@ export function buildSystemPrompt(state: RuntimeCompositionState, timing: Prompt
 
   return [
     resolveAgentIdentityLine(state.runtimeDescriptor.skillPresetId, identityName),
-    skillInstructions,
+    ...skillParts.harness,
+    skillParts.index ?? '',
+    skillParts.focus ?? '',
     '## Your Job',
     jobBlock,
     '## Operating Context',
