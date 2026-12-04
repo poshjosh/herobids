@@ -1,7 +1,7 @@
 # ADR 020: Skill prompt tiers, one focus skill per agent
 
 **Date:** 2026-12-04
-**Status:** Accepted (owner, 2026-12-04). Revised the same day: no prompt size bound, no outline of oversized skills, no creator warning, no stable-prefix work, and tool-usage moves last with the owner's permission. Partially implemented (plans 001 to 004; plan 005 awaiting the owner; plan 006 not started).
+**Status:** Implemented (2026-12-04; plans 001 to 006 of the [skill harness roadmap](../../../../../features/2026/12/04/001-skill-harness/000-roadmap.md) are DONE). Accepted by the owner on 2026-12-04. Revised the same day: no prompt size bound, no outline of oversized skills, no creator warning, no stable-prefix work, and tool-usage moves last with the owner's permission.
 **Amends:** [ADR 017](../10/017-uniform-skills-sh-skills-and-mcp-tool-discovery.md) §2:
 - "Built-in `system/*` skills remain injected in full" no longer holds. Only harness skills and the focus skill are inlined.
 - "A loaded skill stays in the prompt for the rest of the session" no longer holds. Reading a skill puts it into the run's history, not into the system prompt.
@@ -100,15 +100,15 @@ The rest of the system prompt is unchanged.
 ### 6. Tool usage in tool descriptions: last, with the owner's permission
 
 Tool names, parameters, limits and call examples could move out of skill bodies into the tool definitions (`toolRegistry.getDefinitions`).
-- This is done last, in its own plan, only after everything else is implemented and tested, and only after the owner gives permission.
-- It must be reversible: one revertable change, with a record of every moved rule and its old and new location.
-- Until then, skill bodies keep their tool usage text. A capability skill that is not the focus is still readable in full with `read_skill`.
+- It is done last, in its own plan, after everything else was implemented and tested, and only with the owner's permission (given 2026-12-04).
+- It is reversible: one revertable change, with a record of every moved rule and its old and new location ([plan 006](../../../../../features/2026/12/04/001-skill-harness/006-tool-usage-in-tool-descriptions.md) and its checklist). It applies to the system skills; the external skills keep their own tool usage text.
+- A capability skill that is not the focus is still readable in full with `read_skill`.
 
 ### 7. Limits are operator config
 
 The `read_skill` page size is a runtime policy budget in operator config (`config/default.yaml` `defaultBudgets` and the runtime profiles in `packages/domain/src/config/schema.ts`), with a ceiling like the existing budgets. No literals in code.
 
-**Amendment (2026-12-04, plan 004 S3):** the `read_skill` page size reuses `agentRuntime.tools.files.readDefaultChars` (capped at `readMaxChars`), the page size of `read_file_lines`, instead of a new `defaultBudgets` entry. That is operator config with a ceiling and no literal in code, so it meets this section's requirement. The heading list of a read has its own bounded keys, `agentRuntime.skillRead` (`maxHeadings`, `headingMaxChars`). The status of this ADR stays Accepted.
+**Amendment (2026-12-04, plan 004 S3):** the `read_skill` page size reuses `agentRuntime.tools.files.readDefaultChars` (capped at `readMaxChars`), the page size of `read_file_lines`, instead of a new `defaultBudgets` entry. That is operator config with a ceiling and no literal in code, so it meets this section's requirement. The heading list of a read has its own bounded keys, `agentRuntime.skillRead` (`maxHeadings`, `headingMaxChars`). The decision is unchanged.
 
 ## Alternatives considered
 

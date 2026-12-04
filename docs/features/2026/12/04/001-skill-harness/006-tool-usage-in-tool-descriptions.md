@@ -143,7 +143,7 @@ Remove the "already there" and moved text from the skill bodies, in `packages/do
 
 ### Phase 3: documents
 
-The checklist, `skill-authoring.md` (writing style: describe what was done, pending the owner's approval of the result), `CHANGELOG.md`, roadmap row 006 (stays IN PROGRESS), 8.2 and section 10.
+The checklist, `skill-authoring.md` (writing style: describe what was done; the "pending the owner's approval" wording was removed once the owner accepted the result, 2026-12-04), `CHANGELOG.md`, roadmap row 006 (stays IN PROGRESS), 8.2 and section 10.
 
 ### Phase 4: verify
 
@@ -211,7 +211,7 @@ Run on 2026-12-04 on `HEAD` `1a6ba809`. **Nothing is committed, pushed, stashed 
 | `packages/domain/src/skills.ts` | Bodies of `base` (9,969 to 7,256 characters), `file-management` (1,659 to 297), `web-access` (778 to 192), `programming` (677 to 311), `platform-docs` (506 to 262), `email` (753 to 355), `browser` (3,590 to 1,540), `child-agent-management` (3,920 to 3,212), `long-running-task` (7,186 to 7,128). `agent-communication` unchanged. |
 | `apps/worker/src/tools/` | Descriptions only: `browser.ts` (`browse_interactive`), `messaging.ts` (`send_message`), `skills.ts` (`add_skills`), `update-prompt.ts`, `tasks.ts` (`list_tasks`), `http-client.ts`, `shell.ts` (`execute_shell`), `code.ts`, `email.ts`. No schema, parameter, limit or result changed. |
 | Tests | New `tool-usage-checklist.test.ts` (164 tests: 163 rows and one summary check); `skills.test.ts` and `browser-pool-feature.test.ts` (domain) assert what remains in the bodies. |
-| Documents | `006-tool-usage-checklist.md`, this plan, roadmap (row 006 unchanged `IN PROGRESS`, section 8.2 row, section 10), `skill-authoring.md` (status note and writing style, pending the owner's approval), `CHANGELOG.md`. |
+| Documents | `006-tool-usage-checklist.md`, this plan, roadmap (row 006 unchanged `IN PROGRESS`, section 8.2 row, section 10), `skill-authoring.md` (status note and writing style; the pending wording was removed after the owner's acceptance, 2026-12-04), `CHANGELOG.md`. |
 
 ### H6 checklist (X1)
 
@@ -241,7 +241,7 @@ Other cases (same script): with the `browser` skill as a non-focus index line th
 
 One evaluation, agent `1f5a807a` (`job-search-test-tooldesc`), 4 judge runs, the stack rebuilt from the working tree. Details: roadmap section 8.2 (plan 006 row) and `.ignore/eval/2026/12/04/1f5a807a-c121-45c2-9580-ae88c8f12e07/01/REPORT.md`.
 
-- **E4: 4 tool errors against 2. FAIL on the raw count, PASS on tool-usage errors.** Four `browse_url` calls returned the remote site's HTTP status (429, 403, 503, 410); no invalid-parameter, unknown-parameter or malformed call. Plan 005 evaluation 3 had one `edit_file` usage error and one `browse_url` content-type error. One evaluation of 4 runs is not a rate, and the sites the agent picks differ by run. **The owner decides whether X2 is met.**
+- **E4: 4 tool errors against 2. FAIL on the raw count, PASS on tool-usage errors.** Four `browse_url` calls returned the remote site's HTTP status (429, 403, 503, 410); no invalid-parameter, unknown-parameter or malformed call. Plan 005 evaluation 3 had one `edit_file` usage error and one `browse_url` content-type error. One evaluation of 4 runs is not a rate, and the sites the agent picks differ by run. **The owner decides whether X2 is met. Accepted by the owner on 2026-12-04 (roadmap OD-11): X2 is met by that decision (4 tool errors, all the remote site's HTTP status, against 2); the X2 text in section 2 is unchanged.**
 - Eval P5 PASS; D1, D7 and CO1 FAIL (D7 and CO1 partial); not exit checks of this unit, the cause is not established (roadmap section 10).
 - T5 figures (reported): 285,834 mean total prompt tokens per run, 50,168 fresh, 34.6k to 39.4k per call; plan 005 evaluation 3: 463,386, 97,813, 37.9k to 43.7k. The runs differ in behaviour (run 4 was one call), so the difference is not attributable to this change.
 - Cost control: after the stop (19:59:57 UTC) `docker ps` showed no `herobids-agent-1f5a807a-...` container, the session was `stopped`, the last `llm.input_tokens` event was 19:59:54 and none followed (checked at 20:02, 20:03 and 20:04). The exited container was then removed. The agent row stays (stopped) with its usage records. The stopped-agent-keeps-ticking incident (roadmap OD-8) did not recur.
@@ -264,7 +264,7 @@ Recorded in section 9: D3 (browser facts in the description, not parameter descr
 - **F2:** `tool-usage-checklist.test.ts` fails on a malformed row line, needs unique ids and at least 163 rows (`MIN_ROWS`), and fails with a clear message when the checklist file is not found (it walks up from the test file).
 - **F6:** the lead-in lines "Use memory ..." and "Use tasks ..." of `base` are merged into the line that follows them (rows B05 and B11), no rule lost.
 - **F5, F7, F3:** `skill-authoring.md` labels its signature example as for external skills only and drops the stale push status; the `CHANGELOG.md` entry is shortened; the per-call cost sentence is in sections 8 and 11.
-- **F1** (second evaluation or accept) is the owner's decision; the wording of X2 above is unchanged.
+- **F1** (second evaluation or accept): the owner accepted the E4 result on 2026-12-04 (roadmap OD-11, no second evaluation); the wording of X2 above is unchanged. This F1 is review finding F1; the dropped parameter descriptions are finding F1 of section 4, filed as `docs/bug-reports/2026/12/04/001-parameter-description-after-optional-never-reaches-model.md`.
 
 ### Unverified
 
@@ -275,4 +275,4 @@ Recorded in section 9: D3 (browser facts in the description, not parameter descr
 
 ### Follow-ups, each with a home
 
-Roadmap section 10, "Unit 006": the dropped parameter descriptions (F1) and the unsent `promptGuidance` (F2) as separate units; the revert hazard (pins); the D1, D7 and CO1 difference; the copy of the email skill text in `platform-docs-data.ts`.
+Roadmap section 10, "Unit 006": the dropped parameter descriptions (F1, bug report `docs/bug-reports/2026/12/04/001-parameter-description-after-optional-never-reaches-model.md`) and the unsent `promptGuidance` (F2) as separate units; the revert hazard (pins); the D1, D7 and CO1 difference; the copy of the email skill text in `platform-docs-data.ts`.
