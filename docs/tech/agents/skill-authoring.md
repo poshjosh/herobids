@@ -118,7 +118,9 @@ Every system skill is classed in code as **harness** or **capability** (ADR 020 
 - **Capability** skills are everything else.
   - They are the default for a new system skill.
   - They appear in the index, or in full as the focus.
-  - In their definition, list the requirement words they provide, so the index can match them to external skills' needs.
+  - The index shows the requirement words a capability skill provides, so it can be matched to external skills' needs. You do not list them on the skill: they come from the registry (`satisfiedBy` in `packages/domain/src/skill-requirements.ts`), through `getProvidedRequirementWords(skillId)`. To make a new skill provide a word, add it to that word's `satisfiedBy`, as [skill-requirements.md](./skill-requirements.md) describes.
+
+The class is the optional `skillClass` field of `SkillDefinition`, set in code and never stored. Set it explicitly on every system skill (a unit test fails if you do not). A skill without it reads as capability, so read it with `getSkillClass(skill)` or `isHarnessSkill(skill)`, never as `skill.skillClass` directly.
 
 ### System Skill Sync
 

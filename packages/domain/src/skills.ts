@@ -29,8 +29,20 @@ export type SourceKind = 'system' | 'user' | 'external';
  * All other skills are stored as rows in the `skills` table.
  */
 
+/**
+ * How a skill reaches the prompt (ADR 020 §1). `harness`: how the agent operates, needed in every run while
+ * assigned. `capability`: expertise or an area of tools, indexed unless it is the focus skill.
+ */
+export type SkillClass = 'harness' | 'capability';
+
 export interface SkillDefinition {
   id: string;
+  /**
+   * Set in code on system skills, never stored (ADR 020 §1). Absent means capability: user and external skills are
+   * built from database rows and carry none, and a runtime-shaped skill may omit fields. Read it with
+   * {@link getSkillClass}, not directly.
+   */
+  skillClass?: SkillClass;
   /** Unique human-readable slug: `author/name` (e.g. `system/programming`). */
   slug?: string;
   /**
@@ -66,6 +78,15 @@ export interface SkillDefinition {
   visibility: 'public' | 'private';
 }
 
+/** The class of a skill. A skill without one is a capability skill. */
+export function getSkillClass(skill: { skillClass?: SkillClass }): SkillClass {
+  return skill.skillClass ?? 'capability';
+}
+
+export function isHarnessSkill(skill: { skillClass?: SkillClass }): boolean {
+  return getSkillClass(skill) === 'harness';
+}
+
 /**
  * `base` skill — auto-injected at runtime for every agent.
  * Provides memory, messaging, cost-awareness, and introspection tools.
@@ -74,6 +95,7 @@ export interface SkillDefinition {
 export const BASE_SKILL: SkillDefinition = {
   id: 'base',
   slug: 'system/base',
+  skillClass: 'harness',
   name: 'Base',
   description: 'Core tools: memory, tasks, reminders, messaging, cost tracking, and schema fetching. Auto-injected into every agent.',
   instructions: `You have access to core tools.
@@ -174,6 +196,7 @@ export const CHILD_AGENT_MANAGEMENT_SKILL_ID = 'child-agent-management';
 export const CHILD_AGENT_MANAGEMENT_SKILL: SkillDefinition = {
   id: CHILD_AGENT_MANAGEMENT_SKILL_ID,
   slug: 'system/child-agent-management',
+  skillClass: 'capability',
   name: 'Agent children management',
   description: 'Create, list, inspect, pause, stop, message and delete the child agents you created.',
   instructions: `You can create child agents and manage the ones you created.
@@ -230,6 +253,7 @@ Each tick/session check the child agents you have and manage them. For example, 
 export const AGENT_COMMUNICATION_SKILL: SkillDefinition = {
   id: 'agent-communication',
   slug: 'system/agent-communication',
+  skillClass: 'harness',
   name: 'Agent communication',
   description: 'Hold a two-way conversation with another agent of your user and follow up when it does not reply.',
   instructions: `You can hold a two-way conversation with another agent of your user: a peer, one of your children, or your creator/parent.
@@ -271,6 +295,7 @@ When you receive a message, you should:
 export const PROGRAMMING_SKILL: SkillDefinition = {
   id: 'programming',
   slug: 'system/programming',
+  skillClass: 'capability',
   name: 'Programming',
   description: 'Code execution tools',
   instructions: `You have access to programming tools for code-driven automation, external API calls etc.
@@ -299,6 +324,7 @@ export const PROGRAMMING_SKILL: SkillDefinition = {
 export const FILE_MANAGEMENT_SKILL: SkillDefinition = {
   id: 'file-management',
   slug: 'system/file-management',
+  skillClass: 'capability',
   name: 'File Management',
   description: 'Manage a per-agent workspace for intermediate files and outputs.',
   instructions: `You have access to workspace file-management tools.
@@ -337,6 +363,7 @@ Workspace rules:
 export const WEB_ACCESS_SKILL: SkillDefinition = {
   id: 'web-access',
   slug: 'system/web-access',
+  skillClass: 'capability',
   name: 'Web Access',
   description: 'Search the internet, read web pages, fetch documents, and make structured HTTP requests for research and information gathering.',
   instructions: `You have access to internet research tools.
@@ -375,6 +402,7 @@ export const WEB_ACCESS_SKILL: SkillDefinition = {
 export const EMAIL_SKILL: SkillDefinition = {
   id: 'email',
   slug: 'system/email',
+  skillClass: 'capability',
   revision: 1,
   name: 'Email',
   description: 'Send emails on behalf of the user.',
@@ -412,6 +440,7 @@ Rule: Use send_email for any external email recipient. Use send_message for comm
 export const PLATFORM_DOCS_SKILL: SkillDefinition = {
   id: 'platform-docs',
   slug: 'system/platform-docs',
+  skillClass: 'capability',
   name: 'Platform Docs',
   description: 'Search and read platform documentation, form schemas, and configuration references.',
   instructions: `You have access to platform documentation tools.
@@ -441,6 +470,7 @@ Use these tools to answer user questions about platform capabilities, guide them
 export const BROWSER_SKILL: SkillDefinition = {
   id: 'browser',
   slug: 'system/browser',
+  skillClass: 'capability',
   name: 'Browser',
   description: 'Interactive browser automation: open pages, click, fill forms, take screenshots, and read page content.',
   instructions: `You have two browser automation options.
@@ -521,6 +551,7 @@ When following a skill's instructions, prefer whichever browser automation optio
 export const LONG_RUNNING_TASK_SKILL: SkillDefinition = {
   id: 'long-running-task',
   slug: 'system/long-running-task',
+  skillClass: 'harness',
   name: 'Long-Running Task',
   description: 'Make steady progress on goals that span many ticks/sessions: split the work into recorded units, keep progress in durable tasks and memory, and resume after a restart.',
   instructions: `You can work on goals that cannot be finished in one run. Your conversation memory may be incomplete or lost between runs (a runtime restart clears it completely), so the saved state below is the only thing you can trust to carry your progress from one run to the next. Re-read it in every run instead of relying on what you think you remember.

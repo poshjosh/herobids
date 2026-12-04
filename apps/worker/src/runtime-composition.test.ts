@@ -39,7 +39,9 @@ import {
   EMAIL_SKILL,
   EMPTY_JOB_DEFAULT_TEXT,
   JOB_CHANGE_GUIDANCE,
+  SYSTEM_SKILLS,
   WEB_ACCESS_SKILL,
+  type SkillDefinition,
 } from '@herobids/domain';
 
 afterEach(() => {
@@ -4282,6 +4284,58 @@ describe('## Your Job rendering', () => {
 
     expect(prompt).toContain(JOB_CHANGE_GUIDANCE);
     expect(prompt.indexOf('Monitor ETH')).toBeLessThan(prompt.indexOf(JOB_CHANGE_GUIDANCE));
+  });
+});
+
+describe('skill class and the system prompt (plan 002)', () => {
+  const timing = createPromptTimingContext({
+    currentTimeMs: Date.parse('2026-12-04T10:00:00.000Z'),
+    nominalTickIntervalMs: 900_000,
+    expectedNextTickAtMs: Date.parse('2026-12-04T10:15:00.000Z'),
+  });
+  const externalSkill: SkillDefinition = {
+    id: 'ext_job_search',
+    name: 'job-search',
+    description: 'Find jobs.',
+    instructions: '',
+    sourceRef: 'openaidom/skills/job-search',
+    requiredTools: [],
+    capabilityFamilies: [],
+    bindingRequirements: {},
+    contextRequirements: [],
+    requiredContextBlocks: ['corePlatformContext'],
+    promptRendererHints: ['core-system'],
+    requiredGuardrails: [],
+    suggestedTickIntervalMs: 900_000,
+    visibility: 'private',
+  };
+
+  function withoutClass(skill: SkillDefinition): SkillDefinition {
+    const copy = { ...skill };
+    delete copy.skillClass;
+    return copy;
+  }
+
+  function promptFor(skills: SkillDefinition[]): string {
+    const state = createRuntimeCompositionState({ ...baseDescriptor, goal: 'Find me a job', resolvedSkills: skills });
+    return buildSystemPrompt(state, timing);
+  }
+
+  it('renders the same system prompt whether or not the skills carry a class', () => {
+    const classed = [BASE_SKILL, ...SYSTEM_SKILLS, externalSkill];
+    const unclassed = classed.map(withoutClass);
+
+    expect(classed.some((skill) => skill.skillClass === 'harness')).toBe(true);
+    expect(unclassed.every((skill) => skill.skillClass === undefined)).toBe(true);
+    expect(promptFor(classed)).toBe(promptFor(unclassed));
+  });
+
+  it('still inlines every system skill in full, harness or capability', () => {
+    const prompt = promptFor([BASE_SKILL, ...SYSTEM_SKILLS]);
+
+    for (const skill of [BASE_SKILL, ...SYSTEM_SKILLS]) {
+      expect(prompt, `${skill.id} is no longer inlined`).toContain(`## Skill: ${skill.name}\n\n${skill.instructions}`);
+    }
   });
 });
 

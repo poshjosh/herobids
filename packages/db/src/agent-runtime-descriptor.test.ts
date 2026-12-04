@@ -4,8 +4,10 @@ import { buildRuntimeDescriptor, resolveRuntimeCapabilityDescriptor } from './ag
 import {
   EMAIL_SKILL,
   FILE_MANAGEMENT_SKILL,
+  LONG_RUNNING_TASK_SKILL,
   PROGRAMMING_SKILL,
   WEB_ACCESS_SKILL,
+  getSkillClass,
 } from '@herobids/domain';
 
 function makeChain(value: unknown[]) {
@@ -231,6 +233,35 @@ describe('resolveRuntimeCapabilityDescriptor', () => {
 
     expect(external.capabilityFamilies).toContain('trading');
     expect(external.sourceRef).toBe('traderton/skills/crypto-bot-management');
+  });
+
+  it('keeps the code-defined class of base and system skills, and reads a database-built skill as capability (plan 002)', async () => {
+    // The class is code, not data (ADR 020 §1): a system skill row resolves to the code definition, and a user or
+    // external row is built field by field and carries no class.
+    let selectCount = 0;
+    const db = {
+      select: vi.fn().mockImplementation(() => {
+        selectCount++;
+        return makeChain(selectCount === 1 ? [
+          createSkillRow({
+            skillId: LONG_RUNNING_TASK_SKILL.id,
+            name: LONG_RUNNING_TASK_SKILL.name,
+            requiredTools: LONG_RUNNING_TASK_SKILL.requiredTools,
+          }),
+          createSkillRow({ skillId: PROGRAMMING_SKILL.id, name: PROGRAMMING_SKILL.name, requiredTools: PROGRAMMING_SKILL.requiredTools }),
+          createSkillRow({ skillId: 'ext_job_search', name: 'job-search', sourceRef: 'openaidom/skills/job-search' }),
+        ] : []);
+      }),
+    } as unknown as Database;
+
+    const descriptor = await resolveRuntimeCapabilityDescriptor(db, 'agent-with-classes');
+    const classOf = (id: string) => getSkillClass(descriptor.resolvedSkills.find((skill) => skill.id === id)!);
+
+    expect(classOf('base')).toBe('harness');
+    expect(classOf('long-running-task')).toBe('harness');
+    expect(classOf('programming')).toBe('capability');
+    expect(classOf('ext_job_search')).toBe('capability');
+    expect(descriptor.resolvedSkills.find((skill) => skill.id === 'ext_job_search')?.skillClass).toBeUndefined();
   });
 
   it('does not infer a trading family (nor throw) for a custom skill with unscoped account tools', async () => {

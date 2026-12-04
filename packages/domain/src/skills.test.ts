@@ -11,7 +11,9 @@ import {
   SYSTEM_SKILLS,
   TOOL_OWNER_OVERRIDES,
   buildToolOwnershipMap,
+  getSkillClass,
   inferDependsOn,
+  isHarnessSkill,
 } from './skills.js';
 
 // ── BASE_SKILL — skill management tools ─────────────────────────────────────
@@ -148,6 +150,36 @@ describe('SYSTEM_SKILLS', () => {
 });
 
 // WP7 (D8): task and reminder tools now ship with the auto-injected base skill.
+describe('skill classes (ADR 020 §1)', () => {
+  const builtIns = [BASE_SKILL, ...SYSTEM_SKILLS];
+
+  it.each(builtIns.map((skill) => [skill.id, skill] as const))('%s sets its class explicitly', (_id, skill) => {
+    expect(['harness', 'capability']).toContain(skill.skillClass);
+  });
+
+  it('classes exactly base, long-running-task and agent-communication as harness', () => {
+    const harnessIds = builtIns.filter((skill) => isHarnessSkill(skill)).map((skill) => skill.id).sort();
+    expect(harnessIds).toEqual(['agent-communication', 'base', 'long-running-task']);
+  });
+
+  it('classes every other system skill as capability', () => {
+    const capabilityIds = SYSTEM_SKILLS.filter((skill) => getSkillClass(skill) === 'capability').map((skill) => skill.id).sort();
+    expect(capabilityIds).toEqual(['browser', 'child-agent-management', 'email', 'file-management', 'platform-docs', 'programming', 'web-access']);
+  });
+
+  it('keeps a user-only skill a capability skill, because a harness skill is always inlined', () => {
+    for (const skill of builtIns.filter((candidate) => isUserOnlySkill(candidate.id))) {
+      expect(getSkillClass(skill), `${skill.id} is user-only`).toBe('capability');
+    }
+  });
+
+  it('reads a skill with no class (a user or external skill, or a narrower runtime shape) as capability', () => {
+    expect(getSkillClass({})).toBe('capability');
+    expect(isHarnessSkill({})).toBe(false);
+    expect(isHarnessSkill({ skillClass: 'harness' })).toBe(true);
+  });
+});
+
 describe('BASE_SKILL — task and reminder tools (WP7 D8)', () => {
   const APPENDED_TOOLS = [
     'create_task',

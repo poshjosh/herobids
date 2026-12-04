@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   SKILL_REQUIREMENT_TOKEN_PATTERN,
   SKILL_REQUIREMENTS,
+  getProvidedRequirementWords,
   normaliseRequirementWords,
   parseSkillRequirementWords,
   resolveSkillRequirements,
@@ -130,6 +131,51 @@ describe('SKILL_REQUIREMENTS registry consistency', () => {
 
   it('task-continuity brings file-management through the inferred dependency (D1)', () => {
     expect(inferDependsOn(LONG_RUNNING_TASK_SKILL.requiredTools, LONG_RUNNING_TASK_SKILL.id)).toContain('file-management');
+  });
+});
+
+describe('getProvidedRequirementWords (plan 002)', () => {
+  const knownSkillIds = new Set(ALL_SKILLS.map((skill) => skill.id));
+
+  it('names only real platform skills in every provider list of the vocabulary', () => {
+    for (const definition of SKILL_REQUIREMENTS) {
+      for (const id of [...definition.satisfiedBy, ...definition.assign]) {
+        expect(knownSkillIds.has(id), `${definition.id} names unknown skill ${id}`).toBe(true);
+      }
+    }
+  });
+
+  it.each([
+    ['programming', ['code-execution']],
+    ['file-management', ['filesystem']],
+    ['web-access', ['web-research']],
+    ['email', ['messaging', 'email']],
+    ['browser', ['web-automation']],
+    ['platform-docs', []],
+    ['child-agent-management', []],
+    ['long-running-task', ['task-continuity']],
+    ['agent-communication', []],
+    ['base', ['durable-storage', 'messaging']],
+  ])('%s provides %j', (id, words) => {
+    expect(getProvidedRequirementWords(id)).toEqual(words);
+  });
+
+  it('gives every word that has a provider at least one platform skill, and never an unknown skill id', () => {
+    const providedByAnySkill = new Set(ALL_SKILLS.flatMap((skill) => getProvidedRequirementWords(skill.id)));
+    for (const definition of SKILL_REQUIREMENTS) {
+      expect(providedByAnySkill.has(definition.id), `${definition.id} has providers but no platform skill provides it`)
+        .toBe(definition.satisfiedBy.length > 0);
+    }
+  });
+
+  it('reads the registry it is given, so there is no second list', () => {
+    const registry: SkillRequirementDefinition[] = [
+      { id: 'a-word', description: '', satisfiedBy: ['x', 'y'], assign: [], promisedTools: [] },
+      { id: 'b-word', description: '', satisfiedBy: ['y'], assign: [], promisedTools: [] },
+    ];
+    expect(getProvidedRequirementWords('y', registry)).toEqual(['a-word', 'b-word']);
+    expect(getProvidedRequirementWords('x', registry)).toEqual(['a-word']);
+    expect(getProvidedRequirementWords('z', registry)).toEqual([]);
   });
 });
 

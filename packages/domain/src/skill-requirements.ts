@@ -100,6 +100,17 @@ export const SKILL_REQUIREMENTS: readonly SkillRequirementDefinition[] = [
   },
 ];
 
+/**
+ * The words a platform skill provides, read from the registry's `satisfiedBy` so there is one copy of the fact.
+ * In registry order. Not filtered by skill class: the skill index (ADR 020 §3) shows them for capability skills only.
+ */
+export function getProvidedRequirementWords(
+  skillId: string,
+  registry: readonly SkillRequirementDefinition[] = SKILL_REQUIREMENTS,
+): string[] {
+  return registry.filter((definition) => definition.satisfiedBy.includes(skillId)).map((definition) => definition.id);
+}
+
 // ── Token parsing (untrusted input) ─────────────────────────────────────────
 
 const RequirementTokenSchema = z.string().regex(SKILL_REQUIREMENT_TOKEN_PATTERN);
