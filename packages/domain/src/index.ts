@@ -10,6 +10,7 @@ export * from './agent-protocol.js';
 export * from './agent-goal.js';
 export * from './image-ref.js';
 export * from './skills.js';
+export * from './skill-requirements.js';
 export * from './skill-resolution.js';
 export * from './platform.js';
 export * from './provider-catalog.js';

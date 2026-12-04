@@ -204,7 +204,7 @@ Numbers give the default order. "Depends on" shows what can run in parallel: pla
 | # | Unit of work | Depends on | Exit check | Blocked by (section 7) | Status |
 |---|--------------|-----------|------------|------------------------|--------|
 | 0 | Step 0: job-search test agent and baseline (section 8.1) | none | Section 8.2 baseline row filled from evaluator reports | none | DONE (2026-12-04) |
-| 001 | [Skill requirements](./001-skill-requirements.md): external skills declare needs (`metadata.requires`), the platform assigns providers | 0 | Its §2 D1 to D12 | none | TODO (full plan, written 2026-11-19) |
+| 001 | [Skill requirements](./001-skill-requirements.md): external skills declare needs (`metadata.requires`), the platform assigns providers | 0 | Its §2 D1 to D12 | none | IN PROGRESS (2026-12-04) |
 | 002 | [System skill classes](./002-system-skill-classes.md): harness or capability, and the requirement words each capability skill provides | 0, and 001 Phase 1 | Its stub's exit check; no prompt change | none | TODO (stub) |
 | 003 | [Focus skill and skill index](./003-focus-skill-and-index.md) | 001, 002 | H3, and H4 for whole skills | none | TODO (stub) |
 | 004 | [Read skills by lines and files](./004-read-skill-by-lines-and-files.md) | 003 | H4 | none | TODO (stub) |
@@ -301,3 +301,16 @@ Issues from code reviews that are not critical or high. Grouped by unit of work.
 - **Low:** section 2.4 lacks two setup findings: `.env.ops.dev` sets `PRELOAD_OLLAMA_MODELS`, which overrides the command line; a local user over the soft billing limit logs `billing_warning` but the judge still runs.
 - **Low:** baseline row wording: "evaluation 1 of 1" (the limit is at most 3); the prompt breakdown omits `## Agent Memory` (2.2k); the cell is very long.
 - **Low:** the 1-minute rationale mixes layers: the 60000 floor is the operator default's (`nonTradingDefaults`), not a per-agent floor.
+
+### Unit 001 (skill requirements), Phases 1 and 2
+
+- **Medium, owner decision:** D9 is not sticky for a skill with any unrecognised or never-satisfiable word. The marker is stored only on a clean resolution (plan 6.5), so such a skill re-adds providers the user removed for its other words at every start. Options: keep; per-word markers; treat unrecognised words as clean. Recorded in plan 001 §10 "Open for the owner".
+- **Medium:** a broker timeout can leave the runtime out of step with the database (the broker commits after the worker gave up). It heals at the next start. Possible fix: re-read the state once after `broker.timeout`.
+- **Medium:** `manage_agent_skills` is limited to 10 requests per minute, shared with the agent. Start sends one request per requiring skill without a marker, so an agent with more than 10 requiring external skills has the rest denied at that start (retried next start).
+- **Low:** no immediate heartbeat at the top of `applySkillRequirementsAtStart` (the install step before it has none either).
+- **Low:** a marker never expires when a release changes which skills a word maps to.
+- **Low:** `metadata.requires` parsing: an inline `# comment` makes the last token malformed; the YAML list form is skipped silently (only the inline `{}` form warns); a BOM before `---` is not handled.
+- **Low:** requirement lines go stale after a later `remove_skills` (accepted for v1).
+- **Low:** one broker request per requiring skill means one refused provider blocks that skill's other providers (matters once plan gating exists).
+- **Low:** missing tests: marker-only request when `readMarkers` returns null for an assigned skill; a late broker reply after a timeout; rate-limit denial.
+- **Not yet done (Phase 4 and live check):** D1 to D3, D9, D10, D11 are not yet shown on a running agent.

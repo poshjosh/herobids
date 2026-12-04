@@ -587,6 +587,19 @@ describe('AgentRuntimePolicySchema', () => {
     expect(negative.success).toBe(false);
   });
 
+  it('defaults the skill requirement limits when the key is missing', () => {
+    const result = AgentRuntimePolicySchema.safeParse({ defaultBudgets: REQUIRED_RUNTIME_BUDGETS, llm: {} });
+    expect(result.success && result.data.skillRequirements).toEqual({ maxAutoAssigned: 5, maxWordsPerSkill: 10, brokerTimeoutSeconds: 15 });
+  });
+  it('accepts skill requirement limits up to their ceilings and rejects a value above one', () => {
+    const parse = (skillRequirements: unknown) => AgentRuntimePolicySchema.safeParse({ defaultBudgets: REQUIRED_RUNTIME_BUDGETS, llm: {}, skillRequirements });
+    expect(parse({ maxAutoAssigned: 0 }).success).toBe(true);
+    expect(parse({ maxAutoAssigned: 8, maxWordsPerSkill: 20, brokerTimeoutSeconds: 60 }).success).toBe(true);
+    expect(parse({ maxAutoAssigned: 9 }).success).toBe(false);
+    expect(parse({ maxWordsPerSkill: 21 }).success).toBe(false);
+    expect(parse({ brokerTimeoutSeconds: 61 }).success).toBe(false);
+    expect(parse({ brokerTimeoutSeconds: 0 }).success).toBe(false);
+  });
   it('rejects reminders when minRepeatIntervalMs exceeds maxRepeatIntervalMs', () => {
     const result = AgentRuntimePolicySchema.safeParse({
       defaultBudgets: REQUIRED_RUNTIME_BUDGETS,

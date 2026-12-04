@@ -88,8 +88,8 @@ export {
 export { EVALUATION_QUEUE_NAME } from './agent-evaluation-job.js';
 export type { EvaluationJobData, ResolvedNarrativeLlmConfig } from './agent-evaluation-job.js';
 export { FsEvaluationArtifactStore } from './agent-evaluation-storage-fs.js';
-export { isSkillSelectableForUser, resolveSkillIdsBySlugOrId, resolveSkillAssignmentsForUser, syncAgentSkillAssignments, syncAgentSkillAssignmentsInTx } from './skill-assignment.js';
-export type { SkillAssignmentResolution } from './skill-assignment.js';
+export { isSkillSelectableForUser, resolveSkillIdsBySlugOrId, resolveSkillAssignmentsForUser, syncAgentSkillAssignments, syncAgentSkillAssignmentsInTx, getRequirementsResolvedFor, setRequirementsResolvedForInTx } from './skill-assignment.js';
+export type { SkillAssignmentResolution, SkillAssignmentSource } from './skill-assignment.js';
 export { upsertExternalSkill, normalizeSourceRefToSlug, deriveSourceKind, ensureExternalSkillIds, externalSkillIdForRef, setExternalSkillCapabilityFamilies, findExternalSourceRefs } from './external-skill-catalog.js';
 export type { ExternalSkillUpsert, ExternalSkillRow } from './external-skill-catalog.js';
 export * from './plan-guards.js';

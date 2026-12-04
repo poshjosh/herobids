@@ -554,6 +554,11 @@ export interface ExternalSkillSessionState {
   loadedBodies: Map<string, string>;
   /** Latest backend tool visibility per approved ref, replaced on each discovery pass. */
   toolReport: Map<string, { outcome: string; toolNames: string[]; droppedTools: Array<{ name: string; reason: string }> }>;
+  /**
+   * One line per `metadata.requires` word of an external skill and its state (skill requirements plan 001), set when
+   * the requirements are resolved at start or by add_skills. Only validated words, platform skill slugs and fixed text.
+   */
+  requirementLines: Map<string, string[]>;
 }
 
 export interface RuntimeCompositionContext {
@@ -1862,6 +1867,7 @@ export function createRuntimeCompositionState(
       availability: new Map(),
       loadedBodies: new Map(),
       toolReport: new Map(),
+      requirementLines: new Map(),
     },
     metrics: {
       decisionsSubmitted: 0,
@@ -2654,16 +2660,20 @@ export function renderSkillPromptBlock(
   const name = availability?.name ?? skill.name;
   const description = availability?.description ?? skill.description;
   const loadedBody = externalSkills.loadedBodies.get(ref);
+  const requirementLines = externalSkills.requirementLines.get(ref) ?? [];
+  const requirements = requirementLines.length > 0
+    ? `\n\nWhat this skill needs from the platform:\n${requirementLines.join('\n')}`
+    : '';
 
   if (loadedBody) {
-    return `## Skill: ${name}\n\n${description}\n\n${loadedBody}`;
+    return `## Skill: ${name}\n\n${description}${requirements}\n\n${loadedBody}`;
   }
 
   if (availability && !availability.available) {
     return `## Skill: ${name}\n\n${description}\n\n_This skill is temporarily unavailable this session (install failed). Its tools, if any, still work; its guidance cannot be loaded right now._`;
   }
 
-  return `## Skill: ${name}\n\n${description}\n\nUse \`read_skill\` with ref "${ref}" to load this skill's full instructions.`;
+  return `## Skill: ${name}\n\n${description}${requirements}\n\nUse \`read_skill\` with ref "${ref}" to load this skill's full instructions.`;
 }
 
 /**

@@ -216,10 +216,44 @@ export const BotQueryPayloadSchema = z.object({
 
 export type BotQueryPayload = z.infer<typeof BotQueryPayloadSchema>;
 
+/** Most skill ids one brokered skill request may carry. */
+export const BROKER_MAX_SKILL_IDS = 10;
+
 /** Brokered skill management — agent requests adding or removing skills. */
 export const ManageAgentSkillsPayloadSchema = z.object({
   action: z.enum(['add', 'remove']),
-  skillIds: z.array(z.string().min(1)).min(1).max(10),
+  skillIds: z.array(z.string().min(1)).max(BROKER_MAX_SKILL_IDS),
+  /**
+   * Set by the runtime when it adds skills for an external skill's `metadata.requires` (plan 001): the new
+   * assignments are recorded with `assignment_source = 'dependency'`.
+   */
+  source: z.literal('dependency').optional(),
+  /** Which skill asked for the addition and which requirement word it used. For the log and audit. */
+  requiredBy: z.array(z.object({
+    skillId: z.string().min(1),
+    requirement: z.string().min(1).max(64),
+  })).max(20).optional(),
+  /**
+   * The hash of the requirements set that was resolved cleanly for the one skill named in `requiredBy`.
+   * The broker stores it on that skill's row in the same transaction as the assignments. With an empty
+   * `skillIds` the call only records the marker.
+   */
+  resolvedFor: z.string().min(1).max(128).optional(),
+}).superRefine((payload, ctx) => {
+  const markerOnly = payload.action === 'add' && payload.resolvedFor !== undefined && payload.skillIds.length === 0;
+  if (payload.skillIds.length === 0 && !markerOnly) {
+    ctx.addIssue({ code: z.ZodIssueCode.too_small, minimum: 1, type: 'array', inclusive: true, path: ['skillIds'], message: 'skillIds must not be empty' });
+  }
+  const runtimeOnly = payload.source !== undefined || payload.requiredBy !== undefined || payload.resolvedFor !== undefined;
+  if (runtimeOnly && payload.action !== 'add') {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['action'], message: 'source, requiredBy and resolvedFor apply to add only' });
+  }
+  if (payload.source !== undefined && !payload.requiredBy?.length) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['requiredBy'], message: 'a dependency addition must say what required it' });
+  }
+  if (payload.resolvedFor !== undefined && new Set(payload.requiredBy?.map((r) => r.skillId)).size !== 1) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['requiredBy'], message: 'resolvedFor needs requiredBy to name exactly one skill' });
+  }
 });
 export type ManageAgentSkillsPayload = z.infer<typeof ManageAgentSkillsPayloadSchema>;
 

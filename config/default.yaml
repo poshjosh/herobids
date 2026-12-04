@@ -762,6 +762,11 @@ agentRuntime:
   # Continuation guard for the judge loop.
   continuationGuard:
     maxNudges: 2                       # max nudges to continue after a turn with no tool calls (0 = no nudging)
+  # Skill requirements: an external skill's metadata.requires is resolved against the platform vocabulary.
+  skillRequirements:
+    maxAutoAssigned: 5                 # most platform skills one resolution may add (0 = report only; ceiling 8)
+    maxWordsPerSkill: 10               # most words read from one skill's requires; the rest are ignored (ceiling 20)
+    brokerTimeoutSeconds: 15           # how long start-up or add_skills waits for the broker to confirm one assignment (ceiling 60)
 # Market intelligence — always-on discovery coordinator and monitor.
 # Controls the background market intelligence subsystem that wakes agents
 # when market conditions match their registered watches.

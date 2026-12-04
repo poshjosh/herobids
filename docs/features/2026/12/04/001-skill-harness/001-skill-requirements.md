@@ -89,6 +89,22 @@ So:
 | `programming` | `execute_code`, `execute_shell` | `general` / `core` |
 | `platform-docs` | docs tools | `core` |
 
+### 5.1 Re-verified against the source on 2026-12-04 (before Phases 1 and 2)
+
+Every fact in the table above still holds, with these differences and additions. Line numbers have moved; use the symbol names.
+
+| Finding | Effect on the plan |
+|---------|--------------------|
+| `ManageAgentSkillsPayloadSchema` is at `packages/domain/src/agent-protocol.ts` L220 (the plan says L206). The broker (`handleSkillAdd`) syncs the whole combined set (existing plus new) with one source; rows that already exist keep their source. | None. A `dependency` source labels only the newly inserted rows. |
+| `isSkillSelectableForUser` returns true for any skill with `authorId === null`, so today **no plan can refuse a system skill**. D6's "the plan does not allow a provider" can only reach the agent as a broker refusal (a missing revision, or a future plan gate). | The resolver has a `canAssign` hook for a pre-check, the worker passes none, and the broker stays the authority. The broker-refusal path is tested (D6). |
+| §13 item "a PATCH does not re-resolve or restart a running agent": confirmed for all three PATCH sites (`apps/api/src/routes/agents.ts` x2, `agent-interactivity.ts`); none signals the runtime. | "Lands exactly when the skill does" in 6.4 holds. |
+| §13 item "broker round trip at start": the runtime's first heartbeat (`starting`) marks the session `running`, the broker consumes the inbound stream sequentially, and the capability gate allows `manage_agent_skills` (limit 10 per minute). A request sent after that heartbeat passes the active-session gate. Read from source; not run on a live stack (see section 14). | Start sends at most one request per external skill that needs one, so the limit is not reached by ordinary agents. |
+| §13 item "can `onSkillsChanged` run before the first tick": it is only built with the tool context, per tick. Start uses `agentRepo.getRuntimeCapabilityDescriptor` directly and swaps in a **new descriptor object** before the discovery and baseline step. | Required by `docs/bug-reports/2026/10/05/004-backend-skill-tools-wiped-by-stale-visibility-baseline.md`: a mutated-in-place descriptor would hide the added tools from tick 1. |
+| §13 item "`readinessByFamily` after a refetch": an agent with no mailbox gets `readinessByFamily.email = { state: 'unconfigured', effectiveReady: false }` once the `email` skill is assigned (the family comes from the skill's `capabilityFamilies`). | The `email` note is computed after the refetch. |
+| §13 item "other users of `postInstallBrokerResult`, `PROGRAMMING_SKILL_*`, `echo-shell`": only `skills.ts`, `skills-bash-detection.test.ts`, `skills-local-source.test.ts` and the fixture itself. `skills.test.ts` has no Bash expectation. | Removed (6.11). The 14 `parseSkillFrontmatter` tests in the deleted test file moved to `skills-frontmatter.test.ts`. |
+| `agent_skills` is written by `syncAgentSkillAssignmentsInTx` (user PATCH, broker) and by `agent-instantiation-service.ts` (blueprint and go-live, fresh rows only). | No other writer can drop the marker. |
+| The git history of the touched files (`skills.ts`, `external-skill-startup.ts`, `agent-message-broker.ts`, `skill-assignment.ts`) holds no fix that interacts with this change. Bug reports read: 2026/10/05/004 (baseline), 2026/11/14/003 (`ext:` refs), 2026/11/22/002. | The `ext:` normalisation is kept: requirement lines are keyed by the canonical `owner/repo/skill` ref. |
+
 ## 6. Design
 
 ### 6.1 Declaration and parsing
@@ -158,7 +174,7 @@ for each (skill, word) sorted by (skill.id, word):
   candidates = def.assign filtered by policy (not user-only, plan allows, selectable)
   every candidate allowed?                 add all : unmet(reason)      (bundle: all or nothing)
   assigned += added ids                    (so a later word sees it)
-stop adding at MAX_AUTO_ASSIGNED (a code constant, 5); the rest are unmet(reason: cap)
+stop adding at maxAutoAssigned (operator config, default 5, decision I1); the rest are unmet(reason: cap)
 ```
 
 Tested properties: deterministic order, idempotent (running on its own output adds nothing), bundle atomicity, cap, readiness note, unknown word, user-only candidate, empty `assign`.
@@ -203,7 +219,7 @@ An earlier draft proposed a `skill_requirements` table to remember dismissals an
 
 ### 6.8 Configuration
 
-None. The mapping and the safety cap (`MAX_AUTO_ASSIGNED = 5`) are **code constants** in `packages/domain`, tested for consistency (every id exists in `SYSTEM_SKILLS`, none is user-only, no word names an internal skill). There is no on/off flag and no new operator config, environment variable or `.example` change. A bad mapping is fixed with a code change and a redeploy (decided: pre-launch, environments can be torn down).
+The mapping is a **code constant** in `packages/domain` (`SKILL_REQUIREMENTS`), tested for consistency (every id exists in `SYSTEM_SKILLS`, none is user-only, no word names an internal skill). The limits are operator config under `agentRuntime.skillRequirements` (decision I1, 2026-12-04, replacing the earlier "code constant `MAX_AUTO_ASSIGNED = 5`"). There is no on/off flag, environment variable or `.example` change. A bad mapping is fixed with a code change and a redeploy (decided: pre-launch, environments can be torn down).
 
 ### 6.9 Security and trust
 
@@ -362,7 +378,41 @@ No UI work and no API change for now. The data a badge would need (`assignment_s
 
 **Decided 2026-11-19 (also):** no `mode` field; `assign` is always a bundle (6.2). A "first allowed of several" option is added only when a real word needs it.
 
-**Nothing is open** (2026-12-04, after roadmap OD-2 and OD-6).
+**Nothing was open** (2026-12-04, after roadmap OD-2 and OD-6); one question came up in code review, see "Open for the owner" below.
+
+**Decisions made during implementation of Phases 1 and 2 (2026-12-04; roadmap 5.2).** Each is reversible by a code change unless noted.
+
+| # | Decision | Options and reason |
+|---|----------|--------------------|
+| I1 | The limits are **operator config**: `agentRuntime.skillRequirements.{maxAutoAssigned (5, ceiling 8), maxWordsPerSkill (10, ceiling 20), brokerTimeoutSeconds (15, ceiling 60)}`, schema defaults plus `config/default.yaml`. The vocabulary and its provider mapping stay a code constant. | 6.8 said "None, code constants" (2026-11-19). Roadmap invariant 4 ("any limit a plan adds is operator config, with a ceiling") and the instruction for this unit are later and win. No env var, no `.example` change. The ceilings keep one resolution within the broker's 10-id request. |
+| I2 | A **clean resolution with nothing to add also stores the marker**, with a marker-only broker request (`skillIds: []` plus `resolvedFor`, allowed only together). Clean means no word is unmet or unrecognised; a recognised-but-never-assigned word (`trading`) counts as clean. | Without it a provider the user chose, then removed, would come back at the next start (invariant 1), and skills that name `trading` (traderton-skills) would never become sticky. Cost: one extra broker call on the first start per skill. |
+| I3 | With the marker matching, the resolver **still runs, report only**: nothing is added, but the agent's prompt keeps the state, including "its provider was removed ... not added again" and the `email` note. | 6.5 says "skip resolution entirely". Skipping the additions is what makes removal sticky; skipping the report would hide an unmet capability from the agent (roadmap invariant 3, D11). |
+| I4 | One broker request **per requiring skill** (the marker lives on that skill's row). Providers are followed by what they depend on (`inferDependsOn`, so `long-running-task` brings `file-management`); the cap counts providers, not their dependencies; more than 10 ids is reported as unmet (cap). | The broker does not expand dependencies; `add_skills` does it in the tool, so the helper does the same. |
+| I5 | Markers that cannot be read, or a state that cannot be loaded, mean **report only / nothing**, never "add anyway". | D7 and D9 fail closed: a retry at the next start costs nothing, a re-added skill the user removed is a violation. |
+| I6 | **Where the lines go:** under the external skill's own block in the system prompt (after the description, for the index form and the loaded form; not for an unavailable skill), headed "What this skill needs from the platform:". Plan 003 moves them onto the index line (ADR 020). | 6.6 left the insertion point to Phase 2. Only validated words, platform slugs and fixed text are in a line; no skill text. |
+| I7 | `sendBrokerSkillMutation` moved to `tools/skill-broker.ts` (`sendSkillMutation`) so the tools and start-up share one wire. `ToolContext.externalSkillSession` gained optional `familyReadiness` and `setRequirementLines`; `ExternalSkillSessionState` gained `requirementLines`. | One copy of the round trip (lessons rule 6). |
+| I8 | `add_skills` resolves requirements only when `includeDependencies` is true (as the removed Bash code did) and the context has a database and a skill list. The response gains `requirement` on its `autoResolved` entries, and a warning line per unmet or unrecognised word. | Without a database there is no row id to hold a marker; without the skill list the assigned set is unknown. |
+| I9 | Reading a skill's words stops at the first word past `maxWordsPerSkill` and after `maxWordsPerSkill` malformed tokens. | A hostile list must not become an equally long log. |
+| I10 | The registry carries `promisedTools` and `readiness` per word, so the consistency test checks tool ownership and the `email` note comes from data, not from a word name in code. | Plan 6.2 asked for the tool-ownership check. |
+| I11 | `skill_usage_events.metadata.source` stays `agent_update` for dependency additions; provenance is `agent_skills.assignment_source = 'dependency'` plus the `skill_requirement_resolved` log. | Existing tests pin the metadata; the label is stored where the plan put it. |
+
+**Review fixes (2026-12-04, after the first code review of Phases 1 and 2).**
+
+| # | Decision | Reason |
+|---|----------|--------|
+| I12 | Skills resolve **one at a time against the really assigned set** (start state plus what the broker confirmed), not in one joint pass against planned additions. A skill whose request failed or was skipped is recomputed at the end against what is truly assigned: it is `unmet (not_added)`, gets no marker, and the report-only lines of skills resolved earlier follow the same real set. A later skill that shares the provider asks for it itself. The operator cap counts only confirmed providers. | Before, skill B was "met" by a provider only planned for skill A. If A's request failed, B could store a marker saying "resolved" with the provider absent, and the sticky marker then stopped the retry (D7). |
+| I13 | After the first broker timeout or broken channel in a run, **no further request is sent** (remaining skills are `not_added`). At start the runtime sends a `starting` heartbeat every `HEARTBEAT_INTERVAL_MS` while it resolves. | Session staleness is 30 s (`heartbeatTimeoutMs`); the runtime's own heartbeat timer starts only after start-up, and each wait is up to `brokerTimeoutSeconds` (15 s default, ceiling 60). Several requiring skills could pass the threshold. The first timeout bounds the total wait to one timeout. The install step before it has no heartbeat either; not changed here. |
+| I14 | Words not in the vocabulary are **never echoed** into the prompt or the `add_skills` warning: they appear as `N word(s) not recognised by this platform and ignored`. The words stay in the log (`skill_requirement_unrecognised`). | They are untrusted text from a third-party repository. |
+| I15 | `add_skills` resolves requirements only for external skills that are **assigned** (the broker confirmed the add, or the skill was already assigned). `BROKER_MAX_SKILL_IDS` is one exported constant in `agent-protocol.ts`, used by the schema and the helper. | A skill that is not on the agent has no row to hold a marker and its providers would be added for nothing. |
+
+**Known and accepted for v1**
+
+- Requirement lines are not refreshed after a later `remove_skills`: the prompt keeps "met by X" until the next start, when the sticky marker makes it read "removed after the requirement was first resolved".
+- One broker request per requiring skill means one refused provider blocks that skill's other providers in the same request. It matters once plan gating lands (today no plan can refuse a system skill, section 5.1); splitting a skill's request per provider would then be the change.
+
+**Open for the owner**
+
+- **A skill that lists one unknown or never-satisfiable word never gets a marker** (plan 6.5 stores it only when nothing is unmet or unrecognised; roadmap decision D9 says removal is sticky). Effect: for such a skill every start resolves again, so providers the user removed for its *other* words are re-added at each start. This follows 6.5 as written and was not changed. Options: (a) keep, a skill with a typo or a future word is retried until fixed; (b) store the marker per word, so only the unresolved words are retried; (c) treat unrecognised words as clean (they can never be satisfied by retrying until the platform adds the word, which needs a release anyway). Needs a decision.
 
 ## 11. Effort (estimates, not commitments; about 2 days in total)
 
@@ -394,3 +444,11 @@ Re-verify before Phase 2:
 - The pending program's docs are drafts; ids there may change.
 - Every other user of `postInstallBrokerResult`, `PROGRAMMING_SKILL_ID`, `PROGRAMMING_SKILL_SLUG` and the `echo-shell` fixture. A grep on 2026-11-19 found them only in `skills.ts`, `skills-bash-detection.test.ts`, `skills.test.ts` and `skills-local-source.test.ts`; confirm at removal time.
 - Line numbers are from 2026-11-19 and will move.
+
+### 13.1 Resolved on 2026-12-04
+
+Resolved by reading the source (section 5.1): PATCH does not signal the runtime; the start-up broker round trip passes the session and capability gates; start must swap a new descriptor object; `readinessByFamily` after a refetch; the users of the removed Bash code. Still open: the ids in the pending capability program drafts (F4), and the live check below.
+
+## 14. Status of Phases 1 and 2 (2026-12-04)
+
+Implemented and covered by unit and integration tests (listed in section 8). **Not yet verified:** the live exit check of Phase 2 (D1 to D3, D9, D11 and D10 on local docker compose with the real `job-search`). It needs `metadata.requires` published in `openaidom-skills` (Phase 4 step 1), the agent image rebuilt (`apps/worker/src/agent.ts` changed) and the worker and API restarted so migration `0096` and the new broker run. Until then the behaviours D1 to D12 are checked against the real tool, the real parser, the protocol schema and an in-memory broker, not against a running agent.

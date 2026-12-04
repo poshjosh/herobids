@@ -235,4 +235,48 @@ describe.skipIf(!BASE_URL)('external skill spellings through POST and PATCH /age
     });
     expect((after!['assigned_at'] as Date).toISOString()).toBe((before!['assigned_at'] as Date).toISOString());
   });
+
+  // Skill requirements (plan 001): the marker that makes removal sticky must outlive the user's own edits.
+  describe('requirements marker and dependency source', () => {
+    // The outer beforeEach truncates users with CASCADE, which also empties the system skills.
+    beforeEach(async () => {
+      await syncSystemSkills(db);
+    });
+
+    async function dependencyProvider(agentId: string): Promise<void> {
+      await scratch.sql`INSERT INTO agent_skills (agent_id, skill_id, skill_revision_id, order_index, assignment_source)
+        SELECT ${agentId}, id, current_revision_id, 5, 'dependency' FROM skills WHERE id = 'long-running-task'`;
+      const [row] = await scratch.sql`SELECT count(*)::int AS n FROM agent_skills WHERE agent_id = ${agentId} AND skill_id = 'long-running-task'`;
+      expect(row?.['n']).toBe(1);
+    }
+
+    async function requirementsRows(agentId: string) {
+      const rows = await scratch.sql`SELECT skill_id, assignment_source, requirements_resolved_for FROM agent_skills WHERE agent_id = ${agentId}`;
+      return new Map(rows.map((row) => [row['skill_id'] as string, row] as const));
+    }
+
+    it('keeps the marker and the dependency label through a PATCH that re-sends the skill list', async () => {
+      const agentId = await createAgent(['ext:o/r/s']);
+      await scratch.sql`UPDATE agent_skills SET requirements_resolved_for = 'hash-1' WHERE agent_id = ${agentId} AND skill_id = ${EXTERNAL_SKILL_ID}`;
+      await dependencyProvider(agentId);
+
+      await updateAgentSkills(agentId, ['o/r@s', 'long-running-task']);
+
+      const rows = await requirementsRows(agentId);
+      expect(rows.get(EXTERNAL_SKILL_ID)?.['requirements_resolved_for']).toBe('hash-1');
+      expect(rows.get('long-running-task')?.['assignment_source']).toBe('dependency');
+    });
+
+    it('lets the user remove a dependency skill, and the removed skill is not added back by the save', async () => {
+      const agentId = await createAgent(['ext:o/r/s']);
+      await scratch.sql`UPDATE agent_skills SET requirements_resolved_for = 'hash-1' WHERE agent_id = ${agentId} AND skill_id = ${EXTERNAL_SKILL_ID}`;
+      await dependencyProvider(agentId);
+
+      await updateAgentSkills(agentId, ['o/r@s']);
+
+      const rows = await requirementsRows(agentId);
+      expect(rows.has('long-running-task')).toBe(false);
+      expect(rows.get(EXTERNAL_SKILL_ID)?.['requirements_resolved_for']).toBe('hash-1');
+    });
+  });
 });

@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { z } from 'zod';
 import type { ToolContext } from '@herobids/domain';
-import { AGENT_MESSAGE_TYPES } from '@herobids/domain';
 import { spawn } from 'node:child_process';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -130,7 +129,7 @@ describe('add_skills with a local fixture skill source', () => {
     expect(data.external?.[0]?.error).toContain('was not written');
   });
 
-  it('feeds the installed SKILL.md to the post-install Bash detection', async () => {
+  it('installs a skill that declares allowed-tools: Bash without assigning programming (D12)', async () => {
     const publishToInbound = vi.fn(async () => undefined);
     const ctx = makeCtx({
       publishToInbound,
@@ -143,13 +142,8 @@ describe('add_skills with a local fixture skill source', () => {
     expect(result.success).toBe(true);
     const data = AddSkillsDataSchema.parse(result.data);
     expect(data.external).toEqual([expect.objectContaining({ ref: 'example/skills/echo-shell', ok: true })]);
-    expect(data.autoResolved).toEqual(expect.arrayContaining([
-      { skill: 'system/programming', requiredBy: 'example/skills/echo-shell' },
-    ]));
-    expect(publishToInbound).toHaveBeenCalledWith(
-      AGENT_MESSAGE_TYPES.MANAGE_AGENT_SKILLS,
-      expect.objectContaining({ action: 'add', skillIds: ['programming'] }),
-    );
+    expect(data.autoResolved).toBeUndefined();
+    expect(publishToInbound).not.toHaveBeenCalled();
     expect(mockedSpawn).not.toHaveBeenCalled();
   });
 

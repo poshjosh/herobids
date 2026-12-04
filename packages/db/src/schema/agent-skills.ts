@@ -16,6 +16,12 @@ export const agentSkills = pgTable('agent_skills', {
   assignedAt: timestamp('assigned_at', { withTimezone: true }).notNull().defaultNow(),
   assignedByUserId: text('assigned_by_user_id').references(() => users.id, { onDelete: 'set null' }),
   assignmentSource: text('assignment_source').notNull().default('user_select'),
+  /**
+   * Set on an external skill's own row: a hash of the normalised `metadata.requires` set that was last resolved
+   * cleanly for it (skill requirements plan 001). While it equals the current hash the requirements are not
+   * re-resolved, which is what keeps a provider the user removed from coming back.
+   */
+  requirementsResolvedFor: text('requirements_resolved_for'),
 }, (t) => [
   uniqueIndex('uq_agent_skills_agent_skill').on(t.agentId, t.skillId),
   index('idx_agent_skills_skill_revision_id').on(t.skillRevisionId),

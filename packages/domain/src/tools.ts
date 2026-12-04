@@ -96,6 +96,10 @@ export interface ToolContext extends TradingToolContext {
     isLoaded(sourceRef: string): boolean;
     /** Backend tools visible for a ref after the latest discovery, if known. */
     toolReportFor?(sourceRef: string): { outcome: string; toolNames: string[]; droppedTools: Array<{ name: string; reason: string }> } | undefined;
+    /** Connection readiness by family in the live runtime descriptor (for the "no linked mailbox yet" note). */
+    familyReadiness?(): Record<string, { state: string; effectiveReady: boolean } | undefined>;
+    /** Replace the requirement lines the prompt shows under an external skill (skill requirements plan 001). */
+    setRequirementLines?(sourceRef: string, lines: string[]): void;
   };
 }
 

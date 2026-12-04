@@ -1,7 +1,13 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from 'vitest';
 import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
-import { resolveSkillIdsBySlugOrId, syncAgentSkillAssignmentsInTx } from './skill-assignment.js';
+import {
+  getRequirementsResolvedFor,
+  resolveSkillIdsBySlugOrId,
+  setRequirementsResolvedForInTx,
+  syncAgentSkillAssignments,
+  syncAgentSkillAssignmentsInTx,
+} from './skill-assignment.js';
 import { upsertExternalSkill } from './external-skill-catalog.js';
 import * as schema from './schema/index.js';
 import { createScratchDatabase, localDatabaseUrl, type ScratchDatabase } from './test-helpers/scratch-database.js';
@@ -242,6 +248,117 @@ describe.skipIf(!BASE_URL)('syncAgentSkillAssignmentsInTx provenance (integratio
     const old = (await readAssignments()).get(existingSkill.skillId)!;
     expect(old['order_index']).toBe(1);
     expect(old['skill_revision_id']).toBe(existingSkillV2);
+  });
+});
+
+// ── Skill requirements (plan 001): the dependency source and the requirements marker ──
+
+describe.skipIf(!BASE_URL)('skill requirements marker and dependency source (integration)', () => {
+  let scratch: ScratchDatabase;
+  let pool: postgres.Sql;
+  let db: Database;
+  let requirer: { skillId: string; skillRevisionId: string };
+  let provider: { skillId: string; skillRevisionId: string };
+  let other: { skillId: string; skillRevisionId: string };
+
+  beforeAll(async () => {
+    scratch = await createScratchDatabase(BASE_URL!, '9999_all.sql');
+    const { host, port, user, pass, database } = scratch.sql.options;
+    pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
+    db = drizzle(pool, { schema }) as unknown as Database;
+  }, 120_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await scratch?.drop();
+  });
+
+  beforeEach(async () => {
+    await truncate(scratch.sql, 'agent_skills', 'skill_usage_events', 'skills', 'agents', 'users');
+    await scratch.sql`INSERT INTO users (id, username, display_name, email) VALUES
+      ('user-U', 'owner', 'Owner', 'owner@example.test')`;
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status) VALUES
+      ('agent-1', 'user-U', 'Momo', 'p', 'active')`;
+    requirer = await upsertExternalSkill(db, { sourceRef: 'o/r/requirer', name: 'requirer', description: '' });
+    provider = await upsertExternalSkill(db, { sourceRef: 'o/r/provider', name: 'provider', description: '' });
+    other = await upsertExternalSkill(db, { sourceRef: 'o/r/other', name: 'other', description: '' });
+    await scratch.sql`INSERT INTO agent_skills (agent_id, skill_id, skill_revision_id, order_index, assignment_source)
+      VALUES ('agent-1', ${requirer.skillId}, ${requirer.skillRevisionId}, 0, 'user_select')`;
+  });
+
+  const rows = async () => {
+    const result = await scratch.sql`SELECT skill_id, assignment_source, requirements_resolved_for FROM agent_skills WHERE agent_id = 'agent-1'`;
+    return new Map(result.map((row) => [row['skill_id'] as string, row] as const));
+  };
+
+  it('stores the dependency source on a newly added provider and keeps a provider the user chose as the user chose it', async () => {
+    await scratch.sql`INSERT INTO agent_skills (agent_id, skill_id, skill_revision_id, order_index, assignment_source)
+      VALUES ('agent-1', ${other.skillId}, ${other.skillRevisionId}, 1, 'user_select')`;
+
+    await syncAgentSkillAssignments(db, 'agent-1', 'user-U', [requirer, other, provider], 'dependency');
+
+    const stored = await rows();
+    expect(stored.get(provider.skillId)?.['assignment_source']).toBe('dependency');
+    expect(stored.get(other.skillId)?.['assignment_source']).toBe('user_select');
+    expect(stored.get(requirer.skillId)?.['assignment_source']).toBe('user_select');
+  });
+
+  it('keeps the dependency label when a later sync (a PATCH-style full replace) lists the skill', async () => {
+    await syncAgentSkillAssignments(db, 'agent-1', 'user-U', [requirer, provider], 'dependency');
+    await syncAgentSkillAssignments(db, 'agent-1', 'user-U', [requirer, provider], 'user_select');
+
+    expect((await rows()).get(provider.skillId)?.['assignment_source']).toBe('dependency');
+  });
+
+  it('writes the marker on the named row only, and getRequirementsResolvedFor reads it back', async () => {
+    await syncAgentSkillAssignments(db, 'agent-1', 'user-U', [requirer, provider], 'dependency', {
+      requirementsMarker: { skillId: requirer.skillId, resolvedFor: 'hash-1' },
+    });
+
+    const stored = await rows();
+    expect(stored.get(requirer.skillId)?.['requirements_resolved_for']).toBe('hash-1');
+    expect(stored.get(provider.skillId)?.['requirements_resolved_for']).toBeNull();
+    expect(await getRequirementsResolvedFor(db, 'agent-1', [requirer.skillId, provider.skillId, 'unknown'])).toEqual(
+      new Map([[requirer.skillId, 'hash-1'], [provider.skillId, null]]),
+    );
+    expect(await getRequirementsResolvedFor(db, 'agent-1', [])).toEqual(new Map());
+  });
+
+  it('keeps the marker when a later sync re-lists the skill, reorders it or changes its revision', async () => {
+    await db.transaction((tx) => setRequirementsResolvedForInTx(tx, 'agent-1', requirer.skillId, 'hash-1'));
+    const v2 = `${requirer.skillId}:external:2`;
+    await scratch.sql`INSERT INTO skill_revisions (id, skill_id, version, name, description, instructions)
+      VALUES (${v2}, ${requirer.skillId}, 2, 'requirer', '', '')`;
+
+    await syncAgentSkillAssignments(db, 'agent-1', 'user-U', [provider, { skillId: requirer.skillId, skillRevisionId: v2 }]);
+
+    expect((await rows()).get(requirer.skillId)?.['requirements_resolved_for']).toBe('hash-1');
+  });
+
+  it('drops the marker with the row, so a skill added again starts unresolved', async () => {
+    await db.transaction((tx) => setRequirementsResolvedForInTx(tx, 'agent-1', requirer.skillId, 'hash-1'));
+    await syncAgentSkillAssignments(db, 'agent-1', 'user-U', [provider]);
+    await syncAgentSkillAssignments(db, 'agent-1', 'user-U', [provider, requirer]);
+
+    expect((await rows()).get(requirer.skillId)?.['requirements_resolved_for']).toBeNull();
+  });
+
+  it('commits the marker and the assignments together: a failing sync leaves no marker', async () => {
+    const bogus = { skillId: provider.skillId, skillRevisionId: 'no-such-revision' };
+
+    await expect(syncAgentSkillAssignments(db, 'agent-1', 'user-U', [requirer, bogus], 'dependency', {
+      requirementsMarker: { skillId: requirer.skillId, resolvedFor: 'hash-1' },
+    })).rejects.toThrow();
+
+    const stored = await rows();
+    expect(stored.get(requirer.skillId)?.['requirements_resolved_for']).toBeNull();
+    expect(stored.has(provider.skillId)).toBe(false);
+  });
+
+  it('sets nothing when the named skill is not assigned', async () => {
+    await db.transaction((tx) => setRequirementsResolvedForInTx(tx, 'agent-1', other.skillId, 'hash-1'));
+
+    expect([...(await rows()).keys()]).toEqual([requirer.skillId]);
   });
 });
 

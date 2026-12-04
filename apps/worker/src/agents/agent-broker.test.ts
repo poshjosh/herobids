@@ -53,11 +53,12 @@ vi.mock('@herobids/db', async (importOriginal) => {
     ...actual,
     resolveSkillAssignmentsForUser: vi.fn().mockResolvedValue({ assignments: [] }),
     syncAgentSkillAssignments: vi.fn().mockResolvedValue(undefined),
+    setRequirementsResolvedForInTx: vi.fn().mockResolvedValue(undefined),
   };
 });
 
 // Import the mocked functions so we can configure per-test behavior
-import { resolveSkillAssignmentsForUser, syncAgentSkillAssignments } from '@herobids/db';
+import { resolveSkillAssignmentsForUser, syncAgentSkillAssignments, setRequirementsResolvedForInTx } from '@herobids/db';
 
 function makeEnvelope(overrides: Record<string, unknown> = {}) {
   return {
@@ -2648,6 +2649,120 @@ describe('handleManageAgentSkills — handler logic', () => {
           error: expect.stringContaining('base skill'),
         }),
       );
+    });
+
+    describe('dependency additions (skill requirements)', () => {
+      const requiredBy = [{ skillId: 'ext-skill', requirement: 'task-continuity' }];
+
+      function makeBroker(db: unknown, eventPublisher: InstanceEventPublisher) {
+        const agentRepo = mockAgentRepo();
+        agentRepo.getAgent.mockResolvedValue({ id: 'agent-123', userId: 'user-1', status: 'active' });
+        return new AgentMessageBroker(
+          {} as any,
+          agentRepo as any,
+          mockDecisionHandler(),
+          mockSessionManager(),
+          eventPublisher,
+          undefined, undefined, undefined, undefined, undefined, undefined,
+          db as any,
+        );
+      }
+
+      it('records the new assignments with source dependency and the marker, in the same sync', async () => {
+        const eventPublisher = makeSkillsEventPublisher();
+        const db = makeAddDbMock();
+        const broker = makeBroker(db, eventPublisher);
+
+        const result = await broker.processInbound(makeSkillsEnvelope({
+          payload: {
+            action: 'add',
+            skillIds: ['traderton/skills/crypto-trading'],
+            source: 'dependency',
+            requiredBy,
+            resolvedFor: 'hash-1',
+            requestMessageId: 'req-dep',
+          },
+        }));
+
+        expect(result.accepted).toBe(true);
+        expect(syncAgentSkillAssignmentsMock).toHaveBeenCalledWith(
+          db,
+          'agent-123',
+          'user-1',
+          expect.any(Array),
+          'dependency',
+          { requirementsMarker: { skillId: 'ext-skill', resolvedFor: 'hash-1' } },
+        );
+        expect((eventPublisher as any).publishSkillsReply).toHaveBeenCalledWith(
+          'req-dep',
+          expect.objectContaining({ status: 'ok', action: 'add', skillIds: ['traderton/skills/crypto-trading'] }),
+        );
+      });
+
+      it('leaves the marker out when the caller sends none (an unclean resolution)', async () => {
+        const broker = makeBroker(makeAddDbMock(), makeSkillsEventPublisher());
+
+        await broker.processInbound(makeSkillsEnvelope({
+          payload: { action: 'add', skillIds: ['traderton/skills/crypto-trading'], source: 'dependency', requiredBy, requestMessageId: 'req-dep' },
+        }));
+
+        const call = syncAgentSkillAssignmentsMock.mock.calls[0]!;
+        expect(call[4]).toBe('dependency');
+        expect(call).toHaveLength(5);
+      });
+
+      it('writes no marker when the entitlement check refuses the add', async () => {
+        resolveSkillAssignmentsMock.mockResolvedValue({ error: { code: 'validation_error', message: 'Some selected skills are not selectable for this user' } });
+        const eventPublisher = makeSkillsEventPublisher();
+        const broker = makeBroker(makeAddDbMock(), eventPublisher);
+
+        await broker.processInbound(makeSkillsEnvelope({
+          payload: { action: 'add', skillIds: ['browser'], source: 'dependency', requiredBy, resolvedFor: 'hash-1', requestMessageId: 'req-dep' },
+        }));
+
+        expect(syncAgentSkillAssignmentsMock).not.toHaveBeenCalled();
+        expect(vi.mocked(setRequirementsResolvedForInTx)).not.toHaveBeenCalled();
+        expect((eventPublisher as any).publishSkillsReply).toHaveBeenCalledWith('req-dep', expect.objectContaining({ status: 'error' }));
+      });
+
+      it('still refuses a user-only skill sent as a dependency', async () => {
+        const eventPublisher = makeSkillsEventPublisher();
+        const broker = makeBroker(makeAddDbMock(), eventPublisher);
+
+        await broker.processInbound(makeSkillsEnvelope({
+          payload: { action: 'add', skillIds: ['child-agent-management'], source: 'dependency', requiredBy, requestMessageId: 'req-dep' },
+        }));
+
+        expect(syncAgentSkillAssignmentsMock).not.toHaveBeenCalled();
+        expect((eventPublisher as any).publishSkillsReply).toHaveBeenCalledWith('req-dep', expect.objectContaining({ errorCode: 'skill.user_only' }));
+      });
+
+      it('records only the marker when no skills are to be added, without touching the assignments', async () => {
+        const eventPublisher = makeSkillsEventPublisher();
+        const tx = {};
+        const db = { select: vi.fn(), transaction: vi.fn(async (callback: (t: unknown) => Promise<unknown>) => callback(tx)) };
+        const broker = makeBroker(db, eventPublisher);
+
+        const result = await broker.processInbound(makeSkillsEnvelope({
+          payload: { action: 'add', skillIds: [], requiredBy, resolvedFor: 'hash-1', requestMessageId: 'req-marker' },
+        }));
+
+        expect(result.accepted).toBe(true);
+        expect(vi.mocked(setRequirementsResolvedForInTx)).toHaveBeenCalledWith(tx, 'agent-123', 'ext-skill', 'hash-1');
+        expect(syncAgentSkillAssignmentsMock).not.toHaveBeenCalled();
+        expect((eventPublisher as any).publishSkillsReply).toHaveBeenCalledWith('req-marker', { status: 'ok', action: 'add', skillIds: [], warnings: [] });
+      });
+
+      it('rejects an empty add that has no marker as an invalid payload', async () => {
+        const broker = makeBroker(makeAddDbMock(), makeSkillsEventPublisher());
+
+        const result = await broker.processInbound(makeSkillsEnvelope({
+          payload: { action: 'add', skillIds: [], requestMessageId: 'req-empty' },
+        }));
+
+        expect(result.accepted).toBe(false);
+        expect(syncAgentSkillAssignmentsMock).not.toHaveBeenCalled();
+      });
     });
 
     it('refuses an agent add of the user-only children skill with skill.user_only, and writes nothing', async () => {

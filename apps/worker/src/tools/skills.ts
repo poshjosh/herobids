@@ -1,24 +1,20 @@
 import { z } from 'zod';
 import type { AgentTool, ToolResult, ToolContext, ExternalSkillInstaller, ExternalSkillInstallResult } from '@herobids/domain';
-import { AGENT_MESSAGE_TYPES, ManageAgentSkillsResultSchema, SYSTEM_SKILL_SLUGS, isUserOnlySkill } from '@herobids/domain';
-import { resolveSkillIdsBySlugOrId, upsertExternalSkill, normalizeSourceRefToSlug, findExternalSourceRefs, type Database } from '@herobids/db';
+import { SYSTEM_SKILL_SLUGS, isUserOnlySkill } from '@herobids/domain';
+import { resolveSkillIdsBySlugOrId, upsertExternalSkill, normalizeSourceRefToSlug, findExternalSourceRefs, getRequirementsResolvedFor, type Database } from '@herobids/db';
 import { convertZodToJsonSchema } from './registry.js';
-import { parseBrokerDenialReply } from './tool-errors.js';
+import { sendSkillMutation, type SkillBrokerChannel, type SkillMutationOutcome } from './skill-broker.js';
+import { formatRequirementLines, getSkillRequirementsConfig, resolveAndApplySkillRequirements, type SkillRequirementsReport } from '../skill-requirements.js';
 import { createLogger } from '../logger.js';
-import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const logger = createLogger('tools:skills');
 
-const SKILLS_REPLY_TIMEOUT_S = 15;
 const EXTERNAL_INSTALL_TIMEOUT_MS = 30_000;
 const EXTERNAL_LIST_TIMEOUT_MS = 15_000;
 const EXTERNAL_REMOVE_TIMEOUT_MS = 15_000;
-
-const PROGRAMMING_SKILL_ID = 'programming';
-const PROGRAMMING_SKILL_SLUG = 'system/programming';
 
 // ── External skill subprocess helpers ───────────────────────────────────────
 
@@ -237,35 +233,6 @@ export function deriveSkillDirName(ref: string): string {
   return ref.split('/').pop()!;
 }
 
-/**
- * Check if any successfully installed external skills declare Bash in their
- * `allowed-tools` frontmatter. Returns the first matching ref, or `null` if
- * none declare a Bash dependency.
- */
-export async function detectExternalSkillBashDependency(
-  workspaceRoot: string,
-  installedRefs: string[],
-): Promise<string | null> {
-  for (const ref of installedRefs) {
-    const name = deriveSkillDirName(ref);
-    const skillMdPath = join(workspaceRoot, '.agents', 'skills', name, 'SKILL.md');
-    try {
-      const content = await readFile(skillMdPath, 'utf-8');
-      const frontmatter = parseSkillFrontmatter(content);
-      const allowedTools = frontmatter['allowed-tools'] ?? '';
-      // Match the `Bash` tool whether declared as a bare token (`allowed-tools:
-      // Bash`) or command-scoped (`Bash(git:*)`). A word boundary avoids false
-      // positives like `Bashful`.
-      if (/\bBash\b/.test(allowedTools)) {
-        return ref;
-      }
-    } catch (err) {
-      logger.debug({ err, ref, skillMdPath }, 'Could not read SKILL.md frontmatter for bash dependency detection');
-    }
-  }
-  return null;
-}
-
 // ── Slug resolution helpers ─────────────────────────────────────────────────
 
 /** Build a reverse map from skill ID → slug, using skillOps assigned list. */
@@ -373,61 +340,25 @@ const AddSkillsParamsSchema = z.object({
   includeDependencies: z.boolean().optional().default(true),
 });
 
+/** The broker channel of a tool context. Call it only after checking `publishToInbound` and `redis.blpop` exist. */
+function brokerChannelOf(ctx: ToolContext): SkillBrokerChannel {
+  return {
+    publishToInbound: (type, payload) => ctx.publishToInbound!(type, payload),
+    blpop: (key, timeoutSeconds) => ctx.redis.blpop(key, timeoutSeconds),
+  };
+}
+
 /** Send a skill mutation (add/remove) to the broker and await the reply. */
 async function sendBrokerSkillMutation(
   action: 'add' | 'remove',
   skillIds: string[],
   ctx: ToolContext,
-): Promise<ToolResult & { _brokerResult?: { skillIds: string[]; warnings: string[] } }> {
-  const requestMessageId = randomUUID();
-
-  await ctx.publishToInbound!(
-    AGENT_MESSAGE_TYPES.MANAGE_AGENT_SKILLS,
-    { action, skillIds, requestMessageId } as Record<string, unknown>,
+): Promise<SkillMutationOutcome> {
+  return sendSkillMutation(
+    brokerChannelOf(ctx),
+    { action, skillIds },
+    ctx.agentId,
   );
-
-  const reply = await ctx.redis.blpop(
-    `agent:skills:reply:${requestMessageId}`,
-    SKILLS_REPLY_TIMEOUT_S,
-  );
-
-  if (!reply) {
-    return {
-      success: false,
-      retryable: true,
-      error: 'Timed out waiting for broker reply',
-      errorCode: 'broker.timeout',
-    };
-  }
-
-  const replyData = JSON.parse(reply[1]) as Record<string, unknown>;
-  const denialResult = parseBrokerDenialReply(replyData);
-  if (denialResult) return denialResult;
-
-  const parsed = ManageAgentSkillsResultSchema.safeParse(replyData);
-  if (!parsed.success) {
-    logger.error({ agentId: ctx.agentId, action, parseErrors: parsed.error.issues }, 'Malformed broker reply for skill mutation');
-    return {
-      success: false,
-      error: 'Received malformed reply from broker',
-      errorCode: 'broker.malformed_reply',
-    };
-  }
-
-  const result = parsed.data;
-
-  if (result.status === 'error') {
-    return {
-      success: false,
-      error: result.error ?? 'Skill mutation failed',
-      errorCode: result.errorCode ?? 'skill.mutation_failed',
-    };
-  }
-
-  return {
-    success: true,
-    _brokerResult: { skillIds: result.skillIds, warnings: result.warnings },
-  };
 }
 
 // ── add_skills ──────────────────────────────────────────────────────────────
@@ -553,7 +484,7 @@ export const addSkillsTool: AgentTool = {
       const idToSlug = await buildIdToSlugMap(ctx, cachedAssigned, cachedAvailable);
 
       // 2. Dependency auto-resolution for platform skills
-      const autoResolved: Array<{ skill: string; requiredBy: string }> = [];
+      const autoResolved: Array<{ skill: string; requiredBy: string; requirement?: string }> = [];
       const missingDependencies: Array<{ skill: string; requiredBy: string }> = [];
       let allPlatformIds = [...new Set(platformIds)];
 
@@ -610,7 +541,7 @@ export const addSkillsTool: AgentTool = {
       // agents that explicitly want to browse bundled references/.
 
       // Name and description from each successful external install, for the metadata upsert.
-      const activatedMeta = new Map<string, { name: string; description: string }>();
+      const activatedMeta = new Map<string, { name: string; description: string; content: string }>();
 
       // 4. Execute platform add + external installs in parallel
       const brokerPromise = allPlatformIds.length > 0
@@ -629,7 +560,7 @@ export const addSkillsTool: AgentTool = {
           for (const ref of externalRefs) {
             const activation = await activateExternalSkill({ ref, workspaceRoot: cwd, installer });
             if (activation.status === 'ready') {
-              activatedMeta.set(ref, { name: activation.name, description: activation.description });
+              activatedMeta.set(ref, { name: activation.name, description: activation.description, content: activation.content });
               results.push({ ref, ok: true as const, output: activation.output });
             } else {
               results.push({ ref, ok: false as const, error: activation.reason });
@@ -669,44 +600,14 @@ export const addSkillsTool: AgentTool = {
           ref, ok: false, error: `External install failed: ${externalSettled.reason instanceof Error ? externalSettled.reason.message : 'unknown error'}`,
         }));
 
-      // 5b. Auto-resolve system/programming for external skills that declare Bash
-      let postInstallBrokerResult: { added: string[]; warnings: string[] } | undefined;
-      if (includeDependencies && externalResults.length > 0) {
-        const successfulExternalRefs = externalResults.filter(r => r.ok).map(r => r.ref);
-        if (successfulExternalRefs.length > 0) {
-          const assignedSet = new Set(cachedAssigned.map(s => s.id));
-          const alreadyAdded = new Set(platformResult?.added ?? []);
-          if (
-            !assignedSet.has(PROGRAMMING_SKILL_ID)
-            && !alreadyAdded.has(PROGRAMMING_SKILL_ID)
-            && !allPlatformIds.includes(PROGRAMMING_SKILL_ID)
-          ) {
-            try {
-              const { getWorkspacePaths } = await import('./workspace.js');
-              const cwd = getWorkspacePaths(ctx.agentId).root;
-              const needsBash = await detectExternalSkillBashDependency(cwd, successfulExternalRefs);
-              if (needsBash) {
-                const bashBrokerResult = await sendBrokerSkillMutation('add', [PROGRAMMING_SKILL_ID], ctx);
-                if (bashBrokerResult.success && bashBrokerResult._brokerResult) {
-                  postInstallBrokerResult = {
-                    added: bashBrokerResult._brokerResult.skillIds,
-                    warnings: bashBrokerResult._brokerResult.warnings,
-                  };
-                  autoResolved.push({ skill: PROGRAMMING_SKILL_SLUG, requiredBy: needsBash });
-                }
-              }
-            } catch (err) {
-              logger.warn({ err, agentId: ctx.agentId }, 'Failed to detect bash dependency for external skills');
-            }
-          }
-        }
-      }
-
       // 5c. (Phase 4 T6) Record each successfully-installed external skill as a
       // metadata-only DB row and ASSIGN it via the broker, so it appears in
       // resolvedSkills (prompt listing + read_skill + hot-reload). Metadata comes
       // from the just-installed SKILL.md frontmatter.
       let externalAssignResult: { added: string[]; warnings: string[] } | undefined;
+      // Install succeeded and assignment is confirmed (just added, or already assigned): only these resolve requirements.
+      const assignedExternalSkills: Array<{ skillId: string; ref: string }> = [];
+      const installedExternalSkills: Array<{ skillId: string; ref: string }> = [];
       const successfulExternal = externalResults.filter(r => r.ok).map(r => r.ref);
       if (successfulExternal.length > 0 && ctx.db) {
         const externalSkillIds: string[] = [];
@@ -717,6 +618,7 @@ export const addSkillsTool: AgentTool = {
             const description = meta?.description ?? '';
             const row = await upsertExternalSkill(ctx.db as Database, { sourceRef: ref, name, description, lastInstalledAt: new Date() });
             externalSkillIds.push(row.skillId);
+            installedExternalSkills.push({ skillId: row.skillId, ref: normalizeSourceRefToSlug(ref) });
           }
         } catch (err) {
           logger.warn({ err, agentId: ctx.agentId }, 'Failed to upsert external skill metadata rows');
@@ -726,6 +628,11 @@ export const addSkillsTool: AgentTool = {
             const assignResult = await sendBrokerSkillMutation('add', externalSkillIds, ctx);
             if (assignResult.success && assignResult._brokerResult) {
               externalAssignResult = { added: assignResult._brokerResult.skillIds, warnings: assignResult._brokerResult.warnings };
+              // A successful add means every id in it is assigned now.
+              assignedExternalSkills.push(...installedExternalSkills);
+            } else {
+              const alreadyAssigned = new Set(cachedAssigned.map((skill) => skill.id));
+              assignedExternalSkills.push(...installedExternalSkills.filter((skill) => alreadyAssigned.has(skill.skillId)));
             }
           } catch (err) {
             logger.warn({ err, agentId: ctx.agentId }, 'Failed to assign external skills via broker');
@@ -733,12 +640,39 @@ export const addSkillsTool: AgentTool = {
         }
       }
 
-      // 6. Hot-reload after platform changes
-      const hadPlatformAdds = (platformResult && platformResult.added.length > 0)
-        || (postInstallBrokerResult && postInstallBrokerResult.added.length > 0)
-        || (externalAssignResult && externalAssignResult.added.length > 0);
+      // 5d. (Skill requirements, plan 001) Add the platform skills the new external skills ask for in
+      // `metadata.requires`, and record what the agent is told about them. Never fails the add.
       let activeSkills: string[] | undefined;
-      if (hadPlatformAdds && ctx.onSkillsChanged) {
+      let requirementsReport: SkillRequirementsReport | undefined;
+      if (includeDependencies && ctx.db && ctx.skillOps && assignedExternalSkills.length > 0) {
+        const skillOps = ctx.skillOps;
+        const contentByRef = new Map(
+          successfulExternal.map((ref) => [normalizeSourceRefToSlug(ref), activatedMeta.get(ref)?.content ?? null] as const),
+        );
+        requirementsReport = await resolveAndApplySkillRequirements({
+          agentId: ctx.agentId,
+          config: getSkillRequirementsConfig(),
+          readSkillContent: async (ref) => contentByRef.get(ref) ?? null,
+          readMarkers: (skillIds) => getRequirementsResolvedFor(ctx.db as Database, ctx.agentId, skillIds),
+          loadState: async () => ({
+            assignedSkillIds: (await skillOps.listAssigned()).map((skill) => skill.id),
+            readiness: ctx.externalSkillSession?.familyReadiness?.() ?? {},
+          }),
+          requestAdd: (request, timeoutSeconds) => sendSkillMutation(brokerChannelOf(ctx), request, ctx.agentId, timeoutSeconds),
+          reload: async () => {
+            if (!ctx.onSkillsChanged) throw new Error('no runtime reload hook in this context');
+            activeSkills = await ctx.onSkillsChanged();
+          },
+        }, assignedExternalSkills);
+        for (const [ref, lines] of requirementsReport.linesByRef) ctx.externalSkillSession?.setRequirementLines?.(ref, lines);
+        autoResolved.push(...requirementsReport.autoResolved);
+      }
+
+      // 6. Hot-reload after platform changes (once: the requirements step above reloads when it adds skills)
+      const hadPlatformAdds = (platformResult && platformResult.added.length > 0)
+        || (requirementsReport && requirementsReport.addedSkillIds.length > 0)
+        || (externalAssignResult && externalAssignResult.added.length > 0);
+      if (hadPlatformAdds && ctx.onSkillsChanged && !requirementsReport?.reloaded) {
         try {
           activeSkills = await ctx.onSkillsChanged();
           logger.debug({ agentId: ctx.agentId, activeSkills }, 'Skill hot-reload succeeded after add_skills');
@@ -750,11 +684,16 @@ export const addSkillsTool: AgentTool = {
       // 7. Build response using slugs
       const addedSlugs = [
         ...(platformResult?.added ?? []).map(id => idToSlug.get(id) ?? id),
-        ...(postInstallBrokerResult?.added ?? []).map(id => idToSlug.get(id) ?? id),
+        ...(requirementsReport?.addedSkillIds ?? []).map(id => idToSlug.get(id) ?? id),
       ];
+      const refOfExternalSkill = new Map(installedExternalSkills.map(skill => [skill.skillId, skill.ref] as const));
+      const unmetRequirementLines = [...refOfExternalSkill].flatMap(([skillId, ref]) =>
+        formatRequirementLines(
+          (requirementsReport?.outcomes ?? []).filter(outcome => outcome.skillId === skillId && (outcome.status === 'unmet' || outcome.status === 'unrecognised')),
+        ).map(line => `Requirement of ${ref}: ${line.replace(/^- /, '')}`));
       const allWarnings = [
         ...(platformResult?.warnings ?? []),
-        ...(postInstallBrokerResult?.warnings ?? []),
+        ...unmetRequirementLines,
         ...(legacyTaskManagementNote ? [legacyTaskManagementNote] : []),
         ...rejectedRefs.map(r => r.reason),
         ...externalResults.filter(r => !r.ok).map(r => {

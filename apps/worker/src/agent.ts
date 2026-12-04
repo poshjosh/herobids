@@ -99,7 +99,7 @@ import { createBoundaryPriceService } from './traderton/hybrid-price-adapter.js'
 import { initEmailTools } from './tools/email.js';
 import { cleanupBrowserSessions } from './tools/browser.js';
 import { getWorkspacePaths } from './tools/workspace.js';
-import { installExternalSkillsAtStart, type InstallableExternalSkill } from './external-skill-startup.js';
+import { applySkillRequirementsAtStart, installExternalSkillsAtStart, type InstallableExternalSkill } from './external-skill-startup.js';
 import { npxSkillsCliInstaller } from './tools/skills.js';
 import { runStructuredToolLoop, type LengthRecoveryOptions } from './structured-tool-loop.js';
 import { UnresolvedToolFailureTracker, buildContinuationCompletionFields, decideContinuationNudge, decideFinalTextPersistence, recordFinishRun, type FinishRunRecord } from './continuation-guard.js';
@@ -2402,6 +2402,10 @@ async function executeTool(call: ToolCall, phase: 'scout' | 'judge' = 'judge'): 
       },
       isLoaded: (sourceRef: string) => runtimeState.externalSkills.loadedBodies.has(sourceRef),
       toolReportFor: (sourceRef: string) => runtimeState.externalSkills.toolReport.get(sourceRef),
+      familyReadiness: () => runtimeState.runtimeDescriptor.readinessByFamily,
+      setRequirementLines: (sourceRef: string, lines: string[]) => {
+        runtimeState.externalSkills.requirementLines.set(sourceRef, lines);
+      },
     },
   };
 
@@ -4927,6 +4931,37 @@ async function main(): Promise<void> {
         { installed: [...availability.values()].filter((s) => s.available).length, total: availability.size },
         'External skills installed at agent start',
       );
+
+      // Skill requirements (plan 001): add the platform skills the installed skills ask for in `metadata.requires`.
+      // This runs before tool visibility is baselined below, so the added skills' tools are visible from tick 1.
+      if (db && agentRepo) {
+        await applySkillRequirementsAtStart({
+          agentId: checkedAgentId,
+          config: agentRuntimePolicy.skillRequirements,
+          workspaceRoot: workspacePaths.root,
+          skills: externalSkillsToInstall
+            .filter((skill) => availability.get(skill.sourceRef)?.available === true)
+            .map((skill) => ({ skillId: skill.id, ref: skill.sourceRef })),
+          db,
+          channel: {
+            publishToInbound,
+            blpop: (key, timeoutSeconds) => redis.blpop(key, timeoutSeconds) as Promise<[string, string] | null>,
+          },
+          getCapabilityDescriptor: () => agentRepo.getRuntimeCapabilityDescriptor(checkedAgentId),
+          // A new descriptor object: the tool visibility controller re-baselines on a changed reference (bug 2026-10-05/004).
+          applyCapabilityDescriptor: (capability) => {
+            runtimeState.runtimeDescriptor = {
+              ...runtimeState.runtimeDescriptor,
+              resolvedSkills: capability.resolvedSkills,
+              grantedConnectionsByFamily: capability.grantedConnectionsByFamily,
+              readinessByFamily: capability.readinessByFamily,
+              defaultConnectionByFamily: capability.defaultConnectionByFamily,
+            };
+          },
+          setRequirementLines: (ref, lines) => runtimeState.externalSkills.requirementLines.set(ref, lines),
+          heartbeat: { beat: () => sendHeartbeat('starting'), intervalMs: HEARTBEAT_INTERVAL_MS },
+        });
+      }
     }
   } catch (err) {
     logger.warn({ err }, 'External skill install loop failed — continuing without external skill bodies');

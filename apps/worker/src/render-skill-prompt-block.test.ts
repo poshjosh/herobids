@@ -23,7 +23,7 @@ function skill(partial: Partial<SkillDefinition>): SkillDefinition {
 }
 
 function emptySession(): ExternalSkillSessionState {
-  return { availability: new Map(), loadedBodies: new Map(), toolReport: new Map() };
+  return { availability: new Map(), loadedBodies: new Map(), toolReport: new Map(), requirementLines: new Map() };
 }
 
 describe('renderSkillPromptBlock', () => {
@@ -66,5 +66,42 @@ describe('renderSkillPromptBlock', () => {
       session,
     );
     expect(block).toContain('temporarily unavailable');
+  });
+  describe('requirement lines (plan 001)', () => {
+    const ref = 'openaidom/skills/job-search';
+    const externalSkill = () => skill({ name: 'Job Search', description: 'finds jobs', instructions: '', sourceRef: ref });
+    const lines = ['- task-continuity: met by system/long-running-task (added by the platform for this skill)', '- 1 word(s) not recognised by this platform and ignored'];
+    const heading = 'What this skill needs from the platform:';
+
+    it('puts the lines after the description and before the read_skill hint in the index form', () => {
+      const session = emptySession();
+      session.requirementLines.set(ref, lines);
+      expect(renderSkillPromptBlock(externalSkill(), session)).toBe(
+        `## Skill: Job Search\n\nfinds jobs\n\n${heading}\n${lines.join('\n')}\n\nUse \`read_skill\` with ref "${ref}" to load this skill's full instructions.`,
+      );
+    });
+
+    it('puts the lines between the description and the body in the loaded form', () => {
+      const session = emptySession();
+      session.requirementLines.set(ref, lines);
+      session.loadedBodies.set(ref, 'LOADED BODY TEXT');
+      expect(renderSkillPromptBlock(externalSkill(), session)).toBe(
+        `## Skill: Job Search\n\nfinds jobs\n\n${heading}\n${lines.join('\n')}\n\nLOADED BODY TEXT`,
+      );
+    });
+
+    it('omits the heading when the skill has no requirement lines', () => {
+      expect(renderSkillPromptBlock(externalSkill(), emptySession())).not.toContain(heading);
+    });
+
+    it('omits the lines for an unavailable skill', () => {
+      const session = emptySession();
+      session.requirementLines.set(ref, lines);
+      session.availability.set(ref, { available: false, name: 'Job Search', description: 'finds jobs', unavailableReason: 'github down' });
+      const block = renderSkillPromptBlock(externalSkill(), session);
+      expect(block).toContain('temporarily unavailable');
+      expect(block).not.toContain(heading);
+      expect(block).not.toContain('task-continuity');
+    });
   });
 });

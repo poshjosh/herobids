@@ -1587,6 +1587,21 @@ export const AgentRuntimeNonTradingDefaultsSchema = z.object({
 /** Resolved operator non-trading defaults. */
 export type AgentRuntimeNonTradingDefaults = z.infer<typeof AgentRuntimeNonTradingDefaultsSchema>;
 
+/**
+ * Skill requirements (plan 001): bounds on resolving an external skill's `metadata.requires` against the
+ * platform vocabulary. The words and their providers are code (`SKILL_REQUIREMENTS`); only limits live here.
+ * The schema default applies when the key is missing, so workers and agent images of different ages agree.
+ */
+export const SkillRequirementsConfigSchema = z.object({
+  /** Most platform skills one resolution may add. 0 turns auto-assignment off (requirements are only reported). */
+  maxAutoAssigned: z.number().int().min(0).max(8).default(5),
+  /** Most words read from one skill's `requires`; the rest are ignored and logged. */
+  maxWordsPerSkill: z.number().int().min(1).max(20).default(10),
+  /** How long start-up or `add_skills` waits for the broker to confirm one assignment. */
+  brokerTimeoutSeconds: z.number().int().min(1).max(60).default(15),
+});
+export type SkillRequirementsConfig = z.infer<typeof SkillRequirementsConfigSchema>;
+
 export const AgentRuntimeConfigSchema = z.object({
   failureBackoff: z.object({
     backoffThreshold: z.number().int().min(1).default(3),
@@ -1848,6 +1863,7 @@ export const AgentRuntimeConfigSchema = z.object({
   continuationGuard: z.object({
     maxNudges: z.number().int().min(0).default(2),
   }).default({}),
+  skillRequirements: SkillRequirementsConfigSchema.default({}),
 });
 
 export const AgentRuntimePolicySchema = AgentRuntimeConfigSchema.extend({

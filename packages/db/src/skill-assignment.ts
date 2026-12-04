@@ -9,6 +9,9 @@ export type SkillAssignmentResolution = {
   skillRevisionId: string;
 };
 
+/** How an assignment was first created. `dependency`: added by the platform for a skill's `metadata.requires`. */
+export type SkillAssignmentSource = 'user_select' | 'guided_setup' | 'blueprint_instantiate' | 'agent_self' | 'dependency';
+
 export function isSkillSelectableForUser(input: {
   skill: typeof skills.$inferSelect;
   userId: string;
@@ -157,9 +160,15 @@ export async function syncAgentSkillAssignments(
   agentId: string,
   userId: string,
   assignments: SkillAssignmentResolution[],
-  assignmentSource: 'user_select' | 'guided_setup' | 'blueprint_instantiate' | 'agent_self' = 'user_select',
+  assignmentSource: SkillAssignmentSource = 'user_select',
+  options: { requirementsMarker?: { skillId: string; resolvedFor: string } } = {},
 ): Promise<void> {
-  await db.transaction((tx) => syncAgentSkillAssignmentsInTx(tx, agentId, userId, assignments, assignmentSource));
+  await db.transaction(async (tx) => {
+    await syncAgentSkillAssignmentsInTx(tx, agentId, userId, assignments, assignmentSource);
+    if (options.requirementsMarker) {
+      await setRequirementsResolvedForInTx(tx, agentId, options.requirementsMarker.skillId, options.requirementsMarker.resolvedFor);
+    }
+  });
 }
 
 /**
@@ -174,7 +183,7 @@ export async function syncAgentSkillAssignmentsInTx(
   agentId: string,
   userId: string,
   assignments: SkillAssignmentResolution[],
-  assignmentSource: 'user_select' | 'guided_setup' | 'blueprint_instantiate' | 'agent_self' = 'user_select',
+  assignmentSource: SkillAssignmentSource = 'user_select',
 ): Promise<void> {
   const now = new Date();
   const existingRows = await tx.select({
@@ -227,4 +236,36 @@ export async function syncAgentSkillAssignmentsInTx(
       });
     }
   }
+}
+
+/**
+ * The `requirements_resolved_for` marker of each assignment of an agent, keyed by skill id (null: never resolved).
+ * Read by the runtime to decide whether a skill's `metadata.requires` still needs resolving.
+ */
+export async function getRequirementsResolvedFor(
+  db: Database | DatabaseTransaction,
+  agentId: string,
+  skillIds: string[],
+): Promise<Map<string, string | null>> {
+  if (skillIds.length === 0) return new Map();
+  const rows = await db.select({
+    skillId: agentSkills.skillId,
+    resolvedFor: agentSkills.requirementsResolvedFor,
+  }).from(agentSkills).where(and(eq(agentSkills.agentId, agentId), inArray(agentSkills.skillId, skillIds)));
+  return new Map(rows.map((row) => [row.skillId, row.resolvedFor] as const));
+}
+
+/**
+ * Record, on one assignment's own row, the requirements hash that was resolved cleanly for it. Runs in the caller's
+ * transaction so the marker commits with the assignments it describes. Updates nothing when the skill is not assigned.
+ */
+export async function setRequirementsResolvedForInTx(
+  tx: DatabaseTransaction,
+  agentId: string,
+  skillId: string,
+  resolvedFor: string,
+): Promise<void> {
+  await tx.update(agentSkills)
+    .set({ requirementsResolvedFor: resolvedFor })
+    .where(and(eq(agentSkills.agentId, agentId), eq(agentSkills.skillId, skillId)));
 }

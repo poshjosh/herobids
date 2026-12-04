@@ -6,8 +6,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 ### Added
+- Skill requirements (skill harness plan 001, phases 1 and 2): an external skill can declare `metadata.requires` in its `SKILL.md` frontmatter (comma-separated platform-neutral words such as `task-continuity`, `filesystem`, `web-research`, `code-execution`). When the skill is installed, at agent start and in `add_skills`, the platform adds the system skills that provide each missing word as `assignment_source = 'dependency'` (so `job-search` brings `long-running-task` and `file-management`), tells the agent the state of each requirement in the skill's prompt block, and reports `autoResolved` from `add_skills`. A skill the user removes is not added back until the requiring skill's `requires` changes (new column `agent_skills.requirements_resolved_for`, migration `0096`). A word the platform does not know is ignored and logged; an unreachable broker never stops an agent from starting. New operator limits under `agentRuntime.skillRequirements` in `config/default.yaml`: `maxAutoAssigned`, `maxWordsPerSkill`, `brokerTimeoutSeconds`.
 - `scripts/shell/run/create-job-search-test-agent.sh` and `docs/agents/prompts/job-search-test-agent-prompt.md`: the job-search test agent of the skill harness roadmap (only `openaidom/skills/job-search` selected, full configuration and a fictional candidate in the job text, `anthropic/claude-haiku-5.5`, 1 minute tick and search interval). The roadmap's section 8.2 has the baseline measured with it.
 
+### Changed
+- `add_skills` no longer assigns `system/programming` for an external skill whose `allowed-tools` mentions `Bash`. The platform no longer reads `allowed-tools` to decide skills; a skill that needs code execution declares `metadata.requires: code-execution`. The agent can still add `system/programming` itself.
+- The `agent.manage_skills` broker payload accepts optional `source: 'dependency'`, `requiredBy` and `resolvedFor` (runtime only), and an empty `skillIds` when only a `resolvedFor` marker is recorded.
 ## v0.12.3 - 2026-12-03
 
 ## v0.12.2 - 2026-12-03

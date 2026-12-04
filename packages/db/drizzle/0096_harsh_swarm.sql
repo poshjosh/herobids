@@ -1,0 +1,1 @@
+ALTER TABLE "agent_skills" ADD COLUMN "requirements_resolved_for" text;

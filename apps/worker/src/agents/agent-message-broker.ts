@@ -40,7 +40,7 @@ import type { AgentRepository, ConnectionOwnershipRepository, Database } from '@
 import type { NotificationDispatchEvent, NotificationDispatchOutcome } from '../notifications/notification-dispatcher.js';
 import type { UpdatePromptPayload, UpdatePromptResult, Result, DomainError } from '@herobids/domain';
 import { eq, inArray } from 'drizzle-orm';
-import { agentSkills, skills, users, resolveSkillAssignmentsForUser, syncAgentSkillAssignments } from '@herobids/db';
+import { agentSkills, skills, users, resolveSkillAssignmentsForUser, syncAgentSkillAssignments, setRequirementsResolvedForInTx } from '@herobids/db';
 import { randomUUID, randomBytes } from 'node:crypto';
 import type { ChatDelivery, ChatDeliveryResult } from '../alerting/chat-delivery.js';
 import type { EmailClient } from '../alerting/email-client.js';
@@ -1276,6 +1276,20 @@ export class AgentMessageBroker {
       return;
     }
 
+    // The requirements marker belongs to the one skill named in requiredBy (the schema guarantees exactly one).
+    const requirementsMarker = payload.resolvedFor !== undefined && payload.requiredBy?.[0]
+      ? { skillId: payload.requiredBy[0].skillId, resolvedFor: payload.resolvedFor }
+      : undefined;
+
+    // Nothing to assign: the requirements resolved cleanly with every provider already present, so only record that.
+    if (payload.skillIds.length === 0) {
+      if (requirementsMarker) {
+        await db.transaction((tx) => setRequirementsResolvedForInTx(tx, agentId, requirementsMarker.skillId, requirementsMarker.resolvedFor));
+      }
+      await publishReply({ status: 'ok', action: 'add', skillIds: [], warnings: [] });
+      return;
+    }
+
     // 2. Load user to get planId and isAdmin
     const [userRow] = await db
       .select({ planId: users.planId, isAdmin: users.isAdmin })
@@ -1338,11 +1352,21 @@ export class AgentMessageBroker {
       return;
     }
 
-    // 7. Sync assignments to DB
-    await syncAgentSkillAssignments(db, agentId, agent.userId, resolution.assignments!, 'agent_self');
+    // 7. Sync assignments to DB. A requirements marker commits in the same transaction as the assignments it describes.
+    await syncAgentSkillAssignments(
+      db,
+      agentId,
+      agent.userId,
+      resolution.assignments!,
+      payload.source ?? 'agent_self',
+      ...(requirementsMarker ? [{ requirementsMarker }] : []),
+    );
 
     // 8. Publish success reply with the added skillIds
     const addedSkillIds = payload.skillIds.filter((id) => !existingSkillIds.includes(id));
+    if (payload.source === 'dependency') {
+      logger.info({ agentId, skillIds: addedSkillIds, requiredBy: payload.requiredBy }, 'skill_requirement_resolved: added skills for requirements');
+    }
     await publishReply({
       status: 'ok',
       action: 'add',

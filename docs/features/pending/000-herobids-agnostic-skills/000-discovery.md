@@ -83,7 +83,7 @@ The skill text is already close to portable. The blocker is everything around it
 **4. Restructure the skills repo.**
 - Keep `crypto-trading` as tool-level instructions.
 - Put connection material in a separate skill (e.g. `traderton-connect`) holding `scripts/` and a `references/setup.md`. A `scripts/` folder inside `crypto-trading` would also work.
-- Don't add `allowed-tools: Bash` to `crypto-trading`. Herobids automatically grants `system/programming` when that field mentions Bash (`skills.ts`), which would quietly widen agent permissions.
+- Don't add `allowed-tools: Bash` to `crypto-trading`. Herobids no longer reads `allowed-tools` to decide skills (it used to grant `system/programming` when the field mentioned Bash; skill requirements plan 001 removed that). A skill that needs a shell declares `metadata.requires: code-execution` instead.
 - Drop the preset tools or mark them as host-dependent, and add short "First run" and "No push, poll watches" sections.
 
 **5. Decide where the herobids-only safety features live.** A standalone agent gets no approval gate, circuit breaker, entitlement check or live-trading gate. You can move the ones that matter into Traderton (at least a server-side live gate and a paper ceiling per key), or state plainly that the host is responsible for them.

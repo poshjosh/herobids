@@ -17,6 +17,7 @@ import {
   MarketWatchTriggeredPayloadSchema,
   SendMessagePayloadSchema,
   ManageAgentSkillsPayloadSchema,
+  BROKER_MAX_SKILL_IDS,
   ManageAgentSkillsResultSchema,
   ConnectionRequestPayloadSchema,
   ConnectionRequestResultSchema,
@@ -682,8 +683,9 @@ describe('ManageAgentSkillsPayloadSchema', () => {
     }
   });
 
-  it('accepts skillIds with exactly 10 entries (upper boundary)', () => {
-    const ids = Array.from({ length: 10 }, (_, i) => `skill-${i}`);
+  it('accepts skillIds with exactly BROKER_MAX_SKILL_IDS entries (upper boundary)', () => {
+    expect(BROKER_MAX_SKILL_IDS).toBe(10);
+    const ids = Array.from({ length: BROKER_MAX_SKILL_IDS }, (_, i) => `skill-${i}`);
     const result = ManageAgentSkillsPayloadSchema.safeParse({ action: 'add', skillIds: ids });
     expect(result.success).toBe(true);
     if (result.success) {
@@ -748,6 +750,45 @@ describe('ManageAgentSkillsPayloadSchema', () => {
       skillIds: [123],
     });
     expect(result.success).toBe(false);
+  });
+
+  describe('dependency additions (skill requirements)', () => {
+    const requiredBy = [{ skillId: 'ext-skill', requirement: 'task-continuity' }];
+
+    it('accepts a dependency add with its requirer and marker', () => {
+      const result = ManageAgentSkillsPayloadSchema.safeParse({
+        action: 'add',
+        skillIds: ['long-running-task', 'file-management'],
+        source: 'dependency',
+        requiredBy,
+        resolvedFor: 'abc123',
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it('accepts a marker-only add: no skills, a marker and exactly one requirer', () => {
+      const result = ManageAgentSkillsPayloadSchema.safeParse({ action: 'add', skillIds: [], requiredBy, resolvedFor: 'abc123' });
+      expect(result.success).toBe(true);
+    });
+
+    it('still rejects an empty skillIds without a marker', () => {
+      expect(ManageAgentSkillsPayloadSchema.safeParse({ action: 'add', skillIds: [], requiredBy }).success).toBe(false);
+    });
+
+    it('rejects a dependency source with no requirer', () => {
+      expect(ManageAgentSkillsPayloadSchema.safeParse({ action: 'add', skillIds: ['programming'], source: 'dependency' }).success).toBe(false);
+    });
+
+    it('rejects a marker that does not name exactly one skill', () => {
+      const two = [...requiredBy, { skillId: 'other-skill', requirement: 'filesystem' }];
+      expect(ManageAgentSkillsPayloadSchema.safeParse({ action: 'add', skillIds: ['programming'], source: 'dependency', requiredBy: two, resolvedFor: 'abc' }).success).toBe(false);
+      expect(ManageAgentSkillsPayloadSchema.safeParse({ action: 'add', skillIds: ['programming'], resolvedFor: 'abc' }).success).toBe(false);
+    });
+
+    it('rejects an unknown source and any of the dependency fields on a remove', () => {
+      expect(ManageAgentSkillsPayloadSchema.safeParse({ action: 'add', skillIds: ['programming'], source: 'user_select', requiredBy }).success).toBe(false);
+      expect(ManageAgentSkillsPayloadSchema.safeParse({ action: 'remove', skillIds: ['programming'], source: 'dependency', requiredBy }).success).toBe(false);
+    });
   });
 
   it('rejects completely empty object', () => {
