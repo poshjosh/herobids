@@ -36,7 +36,7 @@ Per `docs/lessons/definition-of-done-and-goalpost-drift.md`: done is a behaviour
 | D7 | If the broker is unreachable at start, the agent still starts; the next start retries. |
 | D8 | A skill with no `metadata.requires` is left alone: nothing is assigned on its behalf. (One deliberate change from today: `allowed-tools: Bash` no longer assigns `programming`, see D12.) |
 | D9 | **Removal is sticky:** a user (or the agent) who removes an auto-added skill does not get it back at the next start, until the requiring skill's `requires` changes. |
-| D10 | `evaluate-job-search-agent` check P5 passes on a fresh agent with no manual skill assignment. |
+| D10 | `evaluate-job-search-agent` check eval P5 passes on a fresh agent with no manual skill assignment. |
 | D11 | `email` reports "skill assigned, no linked mailbox yet" when the owner has no email connection; it does not claim `send_email` works. |
 | D12 | The `Bash` special case is gone: an external skill whose `allowed-tools` mentions `Bash` does **not** cause `programming` to be assigned. No code reads `allowed-tools` to decide skills. |
 
@@ -328,7 +328,7 @@ No UI work and no API change for now. The data a badge would need (`assignment_s
 
 2. `docs/tech/agents/skill-requirements.md`: the registry, how to add a word.
 3. Cross-link `docs/tech/agents/skill-authoring.md`; herobids CHANGELOG at release.
-4. `.github/skills/evaluate-job-search-agent`: P5 reads "present, assigned by dependency or by the user"; add a check for the resolution log line.
+4. `.github/skills/evaluate-job-search-agent`: eval P5 reads "present, assigned by dependency or by the user"; add a check for the resolution log line.
 
 - **Exit:** every skill in both repos either declares its requirements or has a recorded reason it declares none; a fresh agent created with only `job-search` selected passes P5 with no manual step.
 
@@ -405,6 +405,18 @@ No UI work and no API change for now. The data a badge would need (`assignment_s
 | I14 | Words not in the vocabulary are **never echoed** into the prompt or the `add_skills` warning: they appear as `N word(s) not recognised by this platform and ignored`. The words stay in the log (`skill_requirement_unrecognised`). | They are untrusted text from a third-party repository. |
 | I15 | `add_skills` resolves requirements only for external skills that are **assigned** (the broker confirmed the add, or the skill was already assigned). `BROKER_MAX_SKILL_IDS` is one exported constant in `agent-protocol.ts`, used by the schema and the helper. | A skill that is not on the agent has no row to hold a marker and its providers would be added for nothing. |
 
+**Decisions made during Phase 4 (2026-12-04; roadmap 5.2).** IDs in this plan: `D1` to `D12` are the section 2 behaviours, `P1` to `P7` below are Phase 4 decisions, and `P1` to `P6` of the evaluator (`evaluate-job-search-agent`) are written "eval P1" etc. wherever both could be meant.
+
+| # | Decision | Options and reason |
+|---|----------|--------------------|
+| P1 | Every skill in both repos is in the Phase 4 table, so none needed an owner question. Four skills (`flight-deal-monitoring`, `lost-or-stolen-item-finder`, `raw-text-to-bitwarden-csv-converter`, `ai4trade-trading-signals`) declare no `code-execution` although their prose mentions "write a custom script (e.g. shell/`curl`)": that sentence is a fallback among options ("find a skill, use a tool you already have, or write a script"), not a need. | Declaring it would hand a shell to every agent that installs them (6.2). Reversible: add the word. |
+| P2 | In `traderton-skills`, `requires:` is the first key inside the existing `metadata:` block, above the `tags:` list. The `openaidom-skills` skills get a new `metadata:` block as the last frontmatter key. | The parser reads either order (checked with the real parser on all ten files: no dropped token, no unrecognised word). |
+| P3 | The vocabulary table lives once, in the `openaidom-skills` README (O4). `traderton-skills` links to it by URL. The herobids page `docs/tech/agents/skill-requirements.md` repeats the registry because it documents the code, with a pointer to the README as the author-facing list. | Lessons rule 6: the registry is the source; both tables are checked by the Phase 1 consistency test only for the code side. A word added later needs three edits (code, README, the page); step 4 of "Adding a word" says so. |
+| P4 | Commits in the skills repos are local and **not pushed**. | Pushing is shared-infrastructure and needs the owner's approval (roadmap 5.3). |
+| P5 | The live check uses a **local-only install route**: a derived agent image (`herobids-agent:local-skills`, built `FROM herobids-agent:latest`; recipe: `scripts/shell/run/build-local-skills-agent-image.sh`, the image itself is not part of the repo) holds bare clones of the skills repos and a system git config with `url.<clone>.insteadOf https://github.com/<owner>/<repo>.git`; the worker runs with `AGENT_IMAGE=herobids-agent:local-skills` through a temporary compose overlay (the script's `apply` and `restore`). The real `npx skills add` runs unchanged. A throwaway repo `localtest/skills` (never published) carries three skills for words no real skill declares (`email`, an unknown word, `allowed-tools: Bash`). | Options: push to a test branch (needs approval, rejected); an env switch in the runtime (a product change, out of scope); `LocalDirectorySkillInstaller` (test-only, bypasses the CLI). The chosen route touches no remote and no product code. After the check the worker was recreated with the default image. |
+| P6 | The evaluator gains eval P6 (resolution log line, `dependency` rows, marker) and a note on eval P1 for a local-source stack. | Plan Phase 4 step 4. |
+| P7 | The measurement agent is `job-search-test-req`, a fresh agent: the script reuses `job-search-test` by name, and that agent's rows predate the feature. | Same script, prompt, model, interval and run count as the baseline. |
+
 **Known and accepted for v1**
 
 - Requirement lines are not refreshed after a later `remove_skills`: the prompt keeps "met by X" until the next start, when the sticky marker makes it read "removed after the requirement was first resolved".
@@ -449,6 +461,31 @@ Re-verify before Phase 2:
 
 Resolved by reading the source (section 5.1): PATCH does not signal the runtime; the start-up broker round trip passes the session and capability gates; start must swap a new descriptor object; `readinessByFamily` after a refetch; the users of the removed Bash code. Still open: the ids in the pending capability program drafts (F4), and the live check below.
 
-## 14. Status of Phases 1 and 2 (2026-12-04)
+## 14. Status of Phases 1, 2 and 4 (2026-12-04)
 
-Implemented and covered by unit and integration tests (listed in section 8). **Not yet verified:** the live exit check of Phase 2 (D1 to D3, D9, D11 and D10 on local docker compose with the real `job-search`). It needs `metadata.requires` published in `openaidom-skills` (Phase 4 step 1), the agent image rebuilt (`apps/worker/src/agent.ts` changed) and the worker and API restarted so migration `0096` and the new broker run. Until then the behaviours D1 to D12 are checked against the real tool, the real parser, the protocol schema and an in-memory broker, not against a running agent.
+Phases 1 and 2 are implemented and covered by unit and integration tests (section 8). Phase 4 (publish and document) is done locally. The live exit check ran on local docker compose on 2026-12-04.
+
+**How the live check ran.** A platform agent installs external skills from GitHub, which does not have the new commits. The check therefore used the local-only route in decision P5: the agent image resolves `openaidom/skills`, `traderton/skills` and a throwaway `localtest/skills` to local clones. `skills-lock.json` of the test agent shows `job-search` at the local commit `9eb75aed`. Stack: migration `0096` applied (97 migrations in `drizzle.__drizzle_migrations`; column `agent_skills.requirements_resolved_for` present), `herobids-agent:latest` rebuilt from HEAD `8241d765`, worker recreated with `AGENT_IMAGE=herobids-agent:local-skills`.
+
+IDs: the Check column uses the plan's own D1 to D12 (section 2). "eval P5" and "eval P6" below are checks of the evaluator `evaluate-job-search-agent`, a separate set (not the plan's P1 to P7 decisions of section 10).
+
+| Check | Result | Evidence (agents `req-check-a` fb33bb8a, `req-check-b` aa5478d5, `req-check-c` ed0faad4, test agent 37108485) |
+|-------|--------|-----------|
+| D1 | PASS | `req-check-a`, created with only `openaidom/skills/job-search`: after the first start `agent_skills` held `system/file-management`, `system/long-running-task` and `system/web-access`, all `assignment_source = 'dependency'`; the tick 1 system prompt listed `finish_run`, `write_file`, `read_file`, `search_web`, `browse_url`, `read_document`, `make_http_request` and showed "task-continuity: met by system/long-running-task (added by the platform for this skill)". `web-access` comes from the `web-research` word, so D1's text ("long-running-task and file-management") is a subset. |
+| D2 | PASS | `req-check-a` stopped and started: no new `agent_skills` row, `agent_assigned` events stayed at 4, one `agent.manage_skills` message in total, no "Skills added at start" line; the second session logged 4 `session_started` events (one per skill, as for any start). |
+| D3 | PASS | `req-check-b`, created with `job-search`, `long-running-task`, `file-management`, `web-access` by the user: after start no row has source `dependency`; only a marker was stored on the `job-search` row; prompt: "task-continuity: met by system/long-running-task". |
+| D4 | PASS | `req-check-c`, `localtest/skills/odd-words` (`messaging, not-a-real-word`): log `skill_requirement_unrecognised`, the agent started, the prompt says "1 word(s) not recognised by this platform and ignored" without echoing the word. |
+| D5 | PASS (unit only) | No real or local skill can name a user-only skill: no word maps to one. Covered by `skill-requirements.test.ts` and `skill-requirements-start.test.ts`. Not exercised live. |
+| D6 | UNVERIFIED live | No plan can refuse a system skill today (section 5.1), so the unmet-by-plan path cannot be reached on a running stack. Covered by the broker-refusal unit test. |
+| D7 | PASS (unit only) | The broker-timeout path is covered by unit tests with an in-memory broker. Not exercised live (it needs the broker down while an agent starts). |
+| D8 | PASS | `req-check-c`, `localtest/skills/bash-tool` (no `requires`): nothing assigned on its behalf (see D12). |
+| D9 | PASS | `req-check-a`: stopped, `PATCH /agents/:id` with `long-running-task` removed, started: no `dependency` row for it, `finish_run` absent from the tools, marker unchanged (`b0cd46b4`), log `skill_requirement_unmet`, prompt: "task-continuity: unmet, its provider was removed after the requirement was first resolved, so it is not added again". |
+| D10 | PASS | Test agent `job-search-test-req` (37108485), created by `create-job-search-test-agent.sh` with only `job-search`: `file-management`, `long-running-task`, `web-access` by dependency, 5 `skill_requirement_resolved` lines, eval P5 PASS and eval P6 PASS in `.ignore/eval/2026/12/04/37108485-5e2f-4608-b45a-8baaa3317df0/01/REPORT.md`. |
+| D11 | PASS | `req-check-c`, `localtest/skills/email-need` (`requires: email`): `system/email` assigned by dependency; prompt: "email: met by system/email (added by the platform for this skill); no linked mailbox yet". `send_email` is in the visible tools (as for any agent with the skill); the prompt does not claim it works. |
+| D12 | PASS | `req-check-c`, `bash-tool` (`allowed-tools: Bash`): no `system/programming`, no `execute_shell` or `execute_code` in the tools. `grep` for `allowed-tools` and `detectExternalSkillBash` in `apps/` and `packages/` finds only tests and the frontmatter parser's own tests, no runtime reader; no skill in either repo has `allowed-tools`. |
+
+Final verification in the herobids repo (2026-12-04): `pnpm build` passed, `pnpm lint` passed, `NODE_ENV=test pnpm test` passed (510 files, 10,771 tests, 911 skipped), `pnpm test:integration` passed (18 files, 247 tests) against a throwaway Postgres and Redis (not the dev database).
+
+**Not done, needs the owner:** a push of the two skills commits. Until then only a stack with the local-source image sees `metadata.requires`. Staging and production need the push before the feature does anything for external skills.
+
+**Left over from the live check:** the agents `req-check-a`, `req-check-b`, `req-check-c` and `job-search-test-req` are stopped and remain in the local dev database; the local image `herobids-agent:local-skills` and the files in `/tmp/hb-live` are throwaway.

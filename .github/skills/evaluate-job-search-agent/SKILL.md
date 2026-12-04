@@ -88,11 +88,12 @@ Without it a test of old code looks like a failed change.
 
 | Check | Evidence |
 |-------|----------|
-| P1 Skill commit | `workspace/skills-lock.json` lists `job-search` at the pushed `openaidom-skills` commit you expect (`git -C <openaidom-skills> log origin/main -1`); the installed `SKILL.md` equals `git show <commit>:skills/job-search/SKILL.md` |
+| P1 Skill commit | `workspace/skills-lock.json` lists `job-search` at the pushed `openaidom-skills` commit you expect (`git -C <openaidom-skills> log origin/main -1`); the installed `SKILL.md` equals `git show <commit>:skills/job-search/SKILL.md`. On a local stack whose agent image installs from a local checkout instead of GitHub (see roadmap section 2.4 and plan 001 section 14: `scripts/shell/run/build-local-skills-agent-image.sh`), the expected commit is the local checkout's `HEAD`, not `origin/main`; say so in the report |
 | P2 Skill markers | Installed `SKILL.md` contains "Before searching, read", "The search is complete when every frontier entry", "### Ledger" and `openaidom/job-search/`; `references/finding-and-validating-listings.md`, and `references/discovering-sources.md` exist in the workspace |
 | P3 long-running-task text | Resolved `long-running-task` instructions contain "Do as many units as you can until a stop condition is met" and "when a run must stop" |
 | P4 Image age | `docker image inspect herobids-agent:latest --format '{{.Created}}'` is later than the commits you are testing (the tool changes live in the agent image) |
-| P5 Skills present | Resolved skills include `long-running-task` (the agent adds it at run time with `add_skills`; note any `broker.timeout` on that call) and `job-search` |
+| P5 Skills present | Resolved skills include `long-running-task` and `job-search`. PASS if `long-running-task` is assigned, by any route (selected by the user, added at run time with `add_skills`, or assigned by the platform for the skill's `metadata.requires` with `agent_skills.assignment_source = 'dependency'`). Record a finding if the source is not `dependency` on an agent created with only `job-search` (the requirement was not resolved), and note any `broker.timeout` on an `add_skills` call |
+| P6 Requirement resolution | Check the pieces: the installed `SKILL.md` declares `metadata.requires`; `logs/worker.log` and `logs/agent.log` contain `skill_requirement_resolved` for the agent (grep the per-word `requirement` field of the lines, each with its `providers`, rather than counting lines) and no `skill_requirement_unmet` or `skill_requirement_unrecognised` for it; `agent_skills` has at least `long-running-task`, `file-management` and `web-access` (the last from the `web-research` word) with `assignment_source = 'dependency'` and a `requirements_resolved_for` value on the `job-search` row. A restart adds no duplicate rows. If the skill declares no `requires` (an old skill commit), report P6 as not applicable and say P5 passed without it |
 
 If P1 to P4 fail, report "not testing the intended build" first, and mark every later check that depends on it UNVERIFIED.
 
@@ -249,7 +250,7 @@ Compute and compare with the baseline (Step 9 table). Compute per run and overal
 
 Write `<output-folder>/REPORT.md`:
 
-1. **Summary:** agent id, period, deployment target, build under test (P1 to P5), headline result.
+1. **Summary:** agent id, period, deployment target, build under test (P1 to P6), headline result.
 2. **Verdict per change** (PASS, FAIL, PARTIAL, N/A, UNVERIFIED, each with the check ids and a one-line reason):
 
    | Change | Checks |

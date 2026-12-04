@@ -48,7 +48,7 @@ The agent reads everything else on demand with `read_skill({ ref, file?, startLi
 - **Put the procedure first.** Start with a short, numbered procedure. Each step names the reference file or section it needs. Put detailed rules in `references/` or in later sections, not in the opening section.
 - **Use clear headings.** `read_skill` lists headings with their line numbers. They are how the agent finds the section it needs.
 - **A long skill costs reads.** The focus skill is inlined whatever its size, and other skills are read in pages. A long skill means more reading the agent may skip.
-- **Name needs, not platform skills (external skills).** An external skill must run on any platform, so it cannot name `system/*` skills. Describe the capability in prose. Once the [skill requirements plan](../../features/2026/12/04/001-skill-harness/001-skill-requirements.md) ships, also declare it in `metadata.requires`.
+- **Name needs, not platform skills (external skills).** An external skill must run on any platform, so it cannot name `system/*` skills. Describe the capability in prose, and also declare it in `metadata.requires` with the words in [skill-requirements.md](./skill-requirements.md). The platform assigns the skills that provide them.
 
 ## Markdown skills
 
@@ -131,6 +131,7 @@ Every system skill is classed in code as **harness** or **capability** (ADR 020 
 - Content lives in the skill's repository. Herobids stores only the assignment, name and description (ADR 017 §1).
 - The full folder is installed at every agent start. `references/`, `scripts/` and `assets/` are readable with `read_skill({ ref, file })` or the file tools.
 - For skills we publish (`openaidom-skills`, `traderton-skills`), follow [What this means for authors](#what-this-means-for-authors).
+- A skill declares what it needs from the platform in `metadata.requires`. The vocabulary, how a requirement is resolved and the `agentRuntime.skillRequirements` keys are in [skill-requirements.md](./skill-requirements.md).
 
 ## Writing style
 
