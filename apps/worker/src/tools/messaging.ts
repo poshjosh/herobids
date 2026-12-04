@@ -16,7 +16,7 @@ export const SendMessageParamsSchema = z.object({
 
 const sendMessageTool: AgentTool = {
   name: 'send_message',
-  description: 'Send a message to the user via the platform messaging system. Use for communicating with the user — important updates, alerts, reminders, or status reports. Body is limited to 2000 characters. For a child agent, this goes to your creator while it is running; if your creator is unreachable, it goes to your user. For sending email to external recipients, use send_email instead. Set documentIds (up to 3, from list_agent_documents or a document notice you received) to attach documents you hold: a person receives them as attachments, and an agent receives an independent copy.',
+  description: 'Send a message to the user via the platform messaging system. Use for communicating with the user — important updates, alerts, reminders, or status reports. Body is limited to 2000 characters. For a child agent, this goes to your creator while it is running; if your creator is unreachable, it goes to your user. For sending email to external recipients, use send_email instead. Set messageClass to "alert" or "reminder" to indicate urgency ("routine" is the default), and contextRef to link the message to a specific context. Set documentIds (up to 3, from list_agent_documents or a document notice you received) to attach documents you hold: a person receives them as attachments, and an agent receives an independent copy.',
   parametersSchema: SendMessageParamsSchema,
   parameters: convertZodToJsonSchema(SendMessageParamsSchema),
   category: 'write-messaging',

@@ -38,7 +38,7 @@ const CodeExecuteParamsSchema = z.object({
 
 const codeExecuteTool: AgentTool = {
   name: 'execute_code',
-  description: 'Execute JavaScript (Node.js) or Python code in a workspace-backed environment. Supports optional package installation and returns stdout, stderr, exit code, and duration.',
+  description: 'Execute JavaScript (Node.js) or Python code in a workspace-backed environment. Supports optional package installation and returns stdout, stderr, exit code, and duration. Code can access the public internet.',
   parametersSchema: CodeExecuteParamsSchema,
   parameters: convertZodToJsonSchema(CodeExecuteParamsSchema),
   category: 'execute-filesystem',

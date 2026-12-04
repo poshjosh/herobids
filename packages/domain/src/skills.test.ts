@@ -47,35 +47,17 @@ describe('BASE_SKILL', () => {
     expect(BASE_SKILL.instructions).toContain('system/programming');
   });
 
-  it('instructions describe automatic dependency inclusion with opt-out', () => {
-    expect(BASE_SKILL.instructions).toContain('Dependencies are added automatically');
-    expect(BASE_SKILL.instructions).toContain('includeDependencies');
-  });
-
-  it('instructions describe external skill support via read_skill (Phase 4 progressive disclosure)', () => {
-    expect(BASE_SKILL.instructions).toContain('external skills');
-    expect(BASE_SKILL.instructions).toContain('traderton/skills/crypto-trading');
-    expect(BASE_SKILL.instructions).toContain('read_skill');
-    // file-management is no longer auto-added for external skills (T6).
+  // Plan 006: how to call the skill tools (dependencies, paging, headings, files, add and drop by slug) is in the tool
+  // descriptions, not here. `apps/worker/src/tools/tool-usage-checklist.test.ts` finds each moved rule at its new place.
+  it('keeps the rule to read a skill that is only an index line, and not one already in the prompt', () => {
+    expect(BASE_SKILL.instructions).toContain('Read a skill that is only a line in the index with `read_skill` before you rely on it');
+    expect(BASE_SKILL.instructions).toContain('Do not read a skill that is already shown in full in your prompt');
     expect(BASE_SKILL.requiredTools).toContain('read_skill');
   });
 
-  it('instructions say how read_skill pages, finds a section by its heading and reads a file (plan 004)', () => {
-    const text = BASE_SKILL.instructions;
-    expect(text).toContain('nextLine');
-    expect(text).toContain('endLine');
-    expect(text).toContain('startLine');
-    expect(text).toContain('limit');
-    expect(text).toContain('references/<name>.md');
-  });
-  it('instructions mention add by slug and drop by slug', () => {
-    expect(BASE_SKILL.instructions).toContain('add skills by slug');
-    expect(BASE_SKILL.instructions).toContain('drop skills by slug');
-  });
-
-  it('instructions reference search_skills and external skills', () => {
+  it('keeps the rule to find and add a skill before acting when none fits the request', () => {
     expect(BASE_SKILL.instructions).toContain('search_skills');
-    expect(BASE_SKILL.instructions).toContain('external skills');
+    expect(BASE_SKILL.instructions).toContain('add_skills');
   });
 
   it('instructions no longer contain old skill management phrases', () => {

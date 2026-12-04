@@ -80,7 +80,7 @@ const ListTasksParamsSchema = z.object({
 
 const listTasksTool: AgentTool = {
   name: 'list_tasks',
-  description: 'List tasks. Use status "pending" (default) for active tasks, "completed" for finished, or "all" for everything.',
+  description: 'List tasks. Use status "pending" (default) for active tasks, "completed" for finished, or "all" for everything. Tasks come back in the order they were created.',
   parametersSchema: ListTasksParamsSchema,
   parameters: convertZodToJsonSchema(ListTasksParamsSchema),
   category: 'read-memory',

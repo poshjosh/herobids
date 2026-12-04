@@ -20,7 +20,7 @@ The kind is derived from the `skills` row: `source_ref` set means external; othe
 
 [ADR 020](../architecture/adrs/2026/12/020-skill-prompt-tiers-and-single-focus-skill.md) sets the rules below.
 
-> **Status:** the prompt tiers, the focus skill, the skill index and `read_skill` for every skill, by lines, files and headings, are implemented ([plan 003](../../features/2026/12/04/001-skill-harness/003-focus-skill-and-index.md), [plan 004](../../features/2026/12/04/001-skill-harness/004-read-skill-by-lines-and-files.md)), and the skills we publish (`openaidom-skills`, `traderton-skills`) follow the authoring rules below ([plan 005](../../features/2026/12/04/001-skill-harness/005-skill-content-restructure.md)). The restructured skills were pushed by the owner on 2026-12-04 (`openaidom-skills` `0fc06d5`, `traderton-skills` `2cdb637`), so an agent that installs from GitHub gets them (plan 005 is DONE, roadmap section 6). **The `job-search` wording fixes (`openaidom-skills` `760505d`) are local until the owner pushes them again, and are not re-evaluated.** Moving tool usage into tool descriptions is not ([plan 006](../../features/2026/12/04/001-skill-harness/000-roadmap.md)): system skill bodies still carry tool usage text. ADR 020 stays "Accepted" until the roadmap's last step.
+> **Status:** the prompt tiers, the focus skill, the skill index and `read_skill` for every skill, by lines, files and headings, are implemented ([plan 003](../../features/2026/12/04/001-skill-harness/003-focus-skill-and-index.md), [plan 004](../../features/2026/12/04/001-skill-harness/004-read-skill-by-lines-and-files.md)), and the skills we publish (`openaidom-skills`, `traderton-skills`) follow the authoring rules below ([plan 005](../../features/2026/12/04/001-skill-harness/005-skill-content-restructure.md)). The restructured skills were pushed by the owner on 2026-12-04 (`openaidom-skills` `0fc06d5`, `traderton-skills` `2cdb637`), so an agent that installs from GitHub gets them (plan 005 is DONE, roadmap section 6). **The `job-search` wording fixes (`openaidom-skills` `760505d`) are pushed too (`origin/main`), and are not re-evaluated.** Moving tool usage into tool descriptions is done for the system skills in one revertable change ([plan 006](../../features/2026/12/04/001-skill-harness/006-tool-usage-in-tool-descriptions.md), checklist in [006-tool-usage-checklist.md](../../features/2026/12/04/001-skill-harness/006-tool-usage-checklist.md)); **it is pending the owner's approval of the result** and is not in a commit yet. ADR 020 stays "Accepted" until the roadmap's last step.
 
 | Tier | Which skills | What the agent sees in its system prompt |
 |------|--------------|------------------------------------------|
@@ -154,9 +154,22 @@ When defining a skill (system, markdown or external):
 
 - **BAD**: "Trade using the following tools: search_tokens, submit_decision". Reason: it is better to say: "You can trade using the following..."
 
-- **GOOD**: "You have access to trading related/enabling tools. - Use `search_tokens(query) -> Token[]` to search for tokens. - Use `price_history(symbol, from, to) -> PriceSeries` to get price history. - Use ..."
+- **GOOD (external skills only; a system skill leaves signatures to the tool descriptions, see "Tool usage" below)**: "You have access to trading related/enabling tools. - Use `search_tokens(query) -> Token[]` to search for tokens. - Use `price_history(symbol, from, to) -> PriceSeries` to get price history. - Use ..."
 
-> Whether tool usage (signatures, parameters, limits) moves out of skill bodies into tool descriptions is decided last, with the owner's permission (ADR 020 §6). Until then, the GOOD example above stands.
+### Tool usage: in the tool description, not the skill body (system skills; plan 006, pending the owner's approval of the result)
+
+ADR 020 §6, done for the system skills in `packages/domain/src/skills.ts` (the external skills we publish are not changed). What was done, and the rule it leaves:
+
+- **A tool's name, parameters, limits, results and call examples live in its description** (`apps/worker/src/tools/*`), which the model receives with every call that can use the tool. A system skill body does not repeat them. Most of what the bodies listed was already in a description; the few facts that were not (for example how `fromConnectionId` is chosen, what each `browse_interactive` action takes, `messageClass` and `contextRef` of `send_message`) were added to the description of the tool.
+- **A skill body keeps when and why to use a tool, and its rules:** a policy ("never submit a form unless the user has confirmed the answers"), a safety rule ("upload only files the user approved"), a workflow step or key convention, a limit that changes what the agent decides ("workspace files do not survive a restart"), and a choice between tools. A sentence that mixes a rule and its usage is split.
+- **So the GOOD example above (a list of signatures in the skill) is for external skills only.** An external skill must run on any platform and cannot rely on this platform's tool descriptions; a system skill says when to use a tool and leaves the signature to the tool.
+- **The record:** every moved, kept or dropped rule has a row in [006-tool-usage-checklist.md](../../features/2026/12/04/001-skill-harness/006-tool-usage-checklist.md), and `apps/worker/src/tools/tool-usage-checklist.test.ts` finds each one where the model receives it. Add a row when you move another rule.
+- **Prompt size.** Tool definitions are sent on every call for every visible tool; a skill body only when it is a harness skill or the focus. Deleting text from a skill that a description already carries costs nothing. Adding to a description makes every call larger for every agent that holds the tool, so add only what the model needs to call the tool correctly, and write it once.
+
+Facts about the tool definitions that an author needs (found in plan 006, section 4):
+- A parameter `.describe()` written **after** `.optional()` never reaches the model (`zod-to-json-schema` drops it for an optional field); written before `.optional()` it does, but it is then sent twice. Put a fact the model needs in the tool `description`.
+- `promptGuidance` on a tool is **not sent** to the model. Do not rely on it.
+- There is no length cap on a description in the code; the longest is `browse_interactive` at about 2,200 characters (the next is 910).
 
 ## Template
 

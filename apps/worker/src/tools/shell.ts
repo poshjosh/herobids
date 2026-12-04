@@ -32,7 +32,8 @@ const executeShellTool: AgentTool = {
   description:
     'Execute arbitrary shell commands in the agent workspace. ' +
     'Available at standard and full permission levels. ' +
-    'Use for git operations, build tools, package management, and system tasks.',
+    'Use for git operations, build tools, package management, and system tasks. ' +
+    'Commands can access the public internet.',
   parametersSchema: ShellExecuteParamsSchema,
   parameters: convertZodToJsonSchema(ShellExecuteParamsSchema),
   category: 'execute-filesystem',

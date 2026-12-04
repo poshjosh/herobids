@@ -366,7 +366,7 @@ async function sendBrokerSkillMutation(
 export const addSkillsTool: AgentTool = {
   name: 'add_skills',
   description:
-    'Add skills to this agent by slug (e.g. system/programming) or ID. Dependencies are added automatically by default. External skills use owner/repo@skill format (e.g. tychohq/agent-skills@flights). The @ separates the repo from the skill name.',
+    'Add skills to this agent by slug (e.g. system/programming) or ID. Dependencies are added automatically by default; set includeDependencies to false to skip them. External skills use owner/repo@skill format (e.g. tychohq/agent-skills@flights) or owner/repo/skill (e.g. traderton/skills/crypto-trading). The @ separates the repo from the skill name. External skills are installed into your workspace and listed in your skill index.',
   parametersSchema: AddSkillsParamsSchema,
   parameters: convertZodToJsonSchema(AddSkillsParamsSchema),
   category: 'write-database',

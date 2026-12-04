@@ -123,7 +123,7 @@ function cacheVariant(method: string, body: string | undefined): string | undefi
 function describeHttpRequest(): string {
   const { readDefaultChars, readMaxChars } = getFileToolLimits();
   return [
-    'Make structured HTTP requests to external APIs. Supports GET, POST, PUT, PATCH, DELETE, HEAD.',
+    'Make structured HTTP requests to external APIs. Supports GET, POST, PUT, PATCH, DELETE, HEAD. Useful for calling REST or GraphQL APIs with custom headers and authentication.',
     'SSRF-protected: private IPs and deny-listed hostnames are blocked.',
     'A 307 or 308 redirect resends the request body to the new location, even on another origin; only your Content-Type header is kept for another origin.',
     `Returns status code, response headers and the first ${readDefaultChars} characters of the body; limit sets the page size in characters (max ${readMaxChars}).`,

@@ -1208,14 +1208,17 @@ export function createBrowserTools(browserPool: BrowserPoolPort | undefined): Ag
   const browseInteractiveTool: AgentTool = {
     name: 'browse_interactive',
     description:
-      'Interactive browser automation: open pages, click elements, fill forms, select options, check or uncheck boxes, press keys, type text, take screenshots, and read accessibility trees. ' +
-      'Each element in a snapshot has a ref such as @e3; pass it as "ref" instead of "selector" to click, fill, get_text, select, check, uncheck, upload, or type. Refs are valid until the next snapshot. ' +
+      'Interactive browser automation: open pages, click elements, fill forms, select options, check or uncheck boxes, press keys, type text, take screenshots, and read accessibility trees. Responses are structured JSON. ' +
+      'Each element in a snapshot has a ref such as @e3; pass it as "ref" instead of "selector" to click, fill, get_text, select, check, uncheck, upload, or type. Refs are valid until the next snapshot: after a page change, take a new snapshot. ' +
       'Actions: open (navigate to URL), snapshot (get accessibility tree as structured text; optional maxNodes), click (click element by CSS selector), ' +
-      'fill (fill form field by CSS selector), select (choose an option in a native select or ARIA combobox by selector and option), ' +
-      'check / uncheck (set a checkbox or radio by selector), upload (attach a workspace file, given as "file", to a file input by selector), press (send a key such as Enter or Tab), ' +
-      'type (insert text into the focused element, or the element matched by selector; fields that reformat input, such as phone masks, can report an error even when the text was entered), ' +
+      'fill (set a text input to "value", by selector; fast, but React-controlled and masked fields can ignore it, so if the value does not stick use type), ' +
+      'select (choose an option, given as "option" by label or value, in a native select or ARIA combobox by selector), ' +
+      'check / uncheck (set a checkbox or radio by selector; nothing happens if it is already in that state), ' +
+      `upload (attach a workspace file, given as "file", to a file input by selector; "file" is relative to the workspace root, at most ${UPLOAD_MAX_BYTES / (1024 * 1024)} MiB, and an absolute path is rejected; target the file input, do not click the visible button), ` +
+      'press (send a key, given as "key", such as Enter, Tab or ArrowDown, to the focused element), ' +
+      'type (insert "text" into the focused element, or the element matched by selector, without key events; use it when fill is ignored; fields that reformat input, such as phone masks, can change the value, so check the read-back, and can report an error even when the text was entered: take a snapshot before retrying so you do not enter it twice), ' +
       'screenshot (capture page as base64 PNG), get_text (read element text), ' +
-      'close (release browser session). Call "open" first to start a session. ' +
+      'close (release browser session). select returns the selected option, check and uncheck return the new state, and upload returns the file name, size and file count: read the result before moving on. Call "open" first to start a session. ' +
       'You may use either snapshot or screenshot for page understanding — snapshot returns compact structured text (element roles and names), ' +
       'while screenshot returns a large base64 image and requires vision capability to interpret. Use screenshot only when visual layout matters.',
     parametersSchema: BrowseInteractiveParamsSchema,

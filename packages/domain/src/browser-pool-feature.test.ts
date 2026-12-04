@@ -395,8 +395,11 @@ describe('WEB_ACCESS_SKILL — make_http_request', () => {
     expect(WEB_ACCESS_SKILL.requiredTools).toContain('make_http_request');
   });
 
-  it('instructions mention make_http_request', () => {
-    expect(WEB_ACCESS_SKILL.instructions).toContain('make_http_request');
+  // Plan 006: how to call make_http_request is in its tool description (tool-usage-checklist.test.ts).
+  it('instructions keep when to share findings, and leave the tool usage to the tool descriptions', () => {
+    expect(WEB_ACCESS_SKILL.instructions).toContain('send_message');
+    expect(WEB_ACCESS_SKILL.instructions).toContain('publish_artifact');
+    expect(WEB_ACCESS_SKILL.instructions).not.toContain('make_http_request');
   });
 });
 

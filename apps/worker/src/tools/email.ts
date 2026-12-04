@@ -72,7 +72,7 @@ const SendEmailParamsSchema = z.object({
 export const sendEmailTool: AgentTool = {
   name: 'send_email',
   description:
-    'Send an email via a connected email account. Supports cc, bcc, and optional fromConnectionId. Set documentIds (up to 3, from list_agent_documents or a document notice you received) to attach documents you hold; recipients receive them as attachments.',
+    'Send an email via a connected email account. Supports cc, bcc, and optional fromConnectionId: your granted email connections are listed in your context under "Email Connections"; with several, pass fromConnectionId to choose the sender, or omit it to use the default (marked [DEFAULT]). Set documentIds (up to 3, from list_agent_documents or a document notice you received) to attach documents you hold; recipients receive them as attachments.',
   parametersSchema: SendEmailParamsSchema,
   parameters: convertZodToJsonSchema(SendEmailParamsSchema),
   category: 'write-messaging',
