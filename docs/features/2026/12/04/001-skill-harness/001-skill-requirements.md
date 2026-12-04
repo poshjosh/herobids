@@ -1,6 +1,7 @@
 # Skill requirements: external skills declare what they need, the platform supplies it
 
-**Status:** draft, revised 2026-11-19 after owner decisions (sticky removal without a table, no auto-removal, wider vocabulary). **No code written.**
+**Status:** tracked in [000-roadmap.md](./000-roadmap.md) (plan 001); not recorded here. Revised 2026-11-19 after owner decisions (sticky removal without a table, no auto-removal, wider vocabulary).
+**Related (2026-12-04):** [ADR 020](../../../../../tech/architecture/adrs/2026/12/020-skill-prompt-tiers-and-single-focus-skill.md) decides how assigned skills reach the prompt. The 6.6 requirement lines go on the requiring skill's index line. `long-running-task` is a harness skill (always inlined while assigned), so the "prompt bloat" risk in section 9 stands as written. Skills this plan assigns (`dependency`) are never the default focus.
 **Origin:** evaluation of agent `b4a4db8b` (`.ignore/eval/2026/11/19/b4a4db8b-8e60-4bc7-8d81-875819072e02/01/REPORT.md`, finding 1). The `job-search` skill needs task continuity, the agent was created without `long-running-task`, and nothing assigned it. An external skill cannot name a platform skill (it must run on any platform), so the need is written as a platform-neutral word and resolved by the platform.
 
 ## 1. Goal
@@ -297,13 +298,15 @@ No UI work and no API change for now. The data a badge would need (`assignment_s
 | Repo | Skill | Proposed `metadata.requires` | Notes |
 |------|-------|------------------------------|-------|
 | openaidom-skills | `job-search` | `task-continuity, filesystem, web-research, messaging, durable-storage` | Settled. |
+| openaidom-skills | `job-application` | `web-automation, web-research, filesystem, durable-storage, task-continuity, messaging` | Owner, 2026-12-04. Added to this table on 2026-12-04; its text uses "browser, web and document capabilities", saved progress and records, status lines and task continuity. |
 | openaidom-skills | `flight-deal-monitoring` | `web-research, filesystem, durable-storage, task-continuity, messaging` | Its list also has "read documents" (inside `web-research`) and "structured results/reports" (inside `messaging`). |
-| openaidom-skills | `lost-or-stolen-item-finder` | `web-research, filesystem, durable-storage, task-continuity, messaging` | **Ask:** "browse or crawl pages that resist simple fetching" may mean `web-automation`. Declaring it makes the platform assign `browser`, so it should be required, not just helpful. |
-| openaidom-skills | `raw-text-to-bitwarden-csv-converter` | `messaging` | **Ask:** it says "message it back or write it to a file", an either/or. There is no either/or in v1, so declare the one that is always available (`messaging`), or nothing. |
+| openaidom-skills | `lost-or-stolen-item-finder` | `web-research, web-automation, filesystem, durable-storage, task-continuity, messaging` | Owner, 2026-12-04: declare `web-automation` ("browse or crawl pages that resist simple fetching"); the platform assigns `browser`. |
+| openaidom-skills | `raw-text-to-bitwarden-csv-converter` | `messaging` | Owner, 2026-12-04: `messaging` (its text says "message it back or write it to a file"). |
 | traderton-skills | `ai4trade-trading-signals` | `web-research, filesystem, durable-storage, trading, messaging` | `trading` is documentation only for now. |
-| traderton-skills | `crypto-trading` | `trading, messaging` | **Ask:** it lists no capabilities section; confirm what it needs. |
-| traderton-skills | `crypto-bot-management` | `trading, messaging` | **Ask:** as above. It names platform tools directly, which is fine for a Traderton skill; making it platform-neutral is out of scope. |
-| traderton-skills | `crypto-risk-monitoring` | `trading, messaging` | **Ask:** "watch positions over time" may need `task-continuity`, but its text does not say how it is woken. |
+| traderton-skills | `crypto-trading` | `trading, messaging` | Owner, 2026-12-04: confirmed. |
+| traderton-skills | `crypto-bot-management` | `trading, messaging` | Owner, 2026-12-04: confirmed. It names platform tools directly, which is fine for a Traderton skill; making it platform-neutral is out of scope. |
+| traderton-skills | `crypto-risk-monitoring` | `trading, messaging, task-continuity` | Owner, 2026-12-04: add `task-continuity` ("watch positions over time"). |
+| traderton-skills | `crypto-ict-swing-trading` | `trading` | Owner, 2026-12-04. Added to this table on 2026-12-04; the skill states it works alongside `crypto-trading`. |
 
 `traderton-skills` already carries `metadata.tags` as a list, so Phase 1's parser test uses its real frontmatter.
 
@@ -353,11 +356,13 @@ No UI work and no API change for now. The data a badge would need (`assignment_s
 
 **Decided 2026-11-19:** no on/off flag (6.8); no UI badge for now (Phase 3); remove the `Bash` special case code (6.11).
 
-**Proposed, awaiting the owner's OK:** O13 add `code-execution` (maps to `programming`) to the v1 vocabulary as the replacement for the removed special case. Recommendation: yes; it is one row and gives skills that really need a shell an explicit, visible way to say so.
+**Approved by the owner (2026-12-04):** O13: add `code-execution` (maps to `programming`) to the v1 vocabulary as the replacement for the removed special case.
+
+**Decided by the owner (2026-12-04):** the Phase 4 rows formerly marked "Ask" (see the Phase 4 table).
 
 **Decided 2026-11-19 (also):** no `mode` field; `assign` is always a bundle (6.2). A "first allowed of several" option is added only when a real word needs it.
 
-**Nothing is open.**
+**Nothing is open** (2026-12-04, after roadmap OD-2 and OD-6).
 
 ## 11. Effort (estimates, not commitments; about 2 days in total)
 

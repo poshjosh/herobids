@@ -1,0 +1,279 @@
+# Skill harness roadmap
+
+**Created:** 2026-12-04. **Owner:** the product owner (the human who assigns work).
+**Decision record:** [ADR 020](../../../../../tech/architecture/adrs/2026/12/020-skill-prompt-tiers-and-single-focus-skill.md) (skill prompt tiers, one focus skill per agent), which amends [ADR 017](../../../../../tech/architecture/adrs/2026/10/017-uniform-skills-sh-skills-and-mcp-tool-discovery.md) §2.
+**This file is the only place where the status of the plans in this folder is recorded** (section 6).
+
+## 1. Start here (executing agent)
+
+You can run this roadmap without prior context. Work autonomously inside one plan (or Step 0) and stop at its end (section 5).
+
+1. Read, in this order:
+   1. this file
+   2. [ADR 020](../../../../../tech/architecture/adrs/2026/12/020-skill-prompt-tiers-and-single-focus-skill.md)
+   3. [skill-authoring.md](../../../../../tech/agents/skill-authoring.md)
+   4. [lessons: definition of done](../../../../../lessons/definition-of-done-and-goalpost-drift.md)
+   5. [lessons from the previous project](../../../../../lessons/lessons-from-previous-project.md)
+   6. [best practices index](../../../../../best-practices/README.md), and the best-practice docs for the areas your plan touches
+2. Read `AGENTS.md` at the repository root. Its rules apply on top of this file.
+3. Check section 7 (open owner decisions). Do not start work that a decision there blocks.
+4. Run `git status` and `git log -10` in `herobids`. If your plan touches `openaidom-skills` or `traderton-skills`, run them there too. This file can be behind the repository; trust the repository and correct this file.
+5. Pick your unit of work: the one the owner assigned, or else the first row in section 6 that is TODO and whose dependencies are DONE. If nothing is ready, report what each row is waiting for and stop.
+6. Follow section 5.
+
+## 2. Background
+
+### 2.1 The system
+
+Herobids is an agent host. A user creates an agent with a goal (the "job", free text) and a set of skills. Paths below are relative to the herobids repository root and were verified on 2026-12-04; line numbers drift.
+
+- **Ticks and runs.**
+  - The agent runtime wakes on a tick (schedule, reminder or message). It then builds a prompt and runs a tool loop with an LLM until the model calls `finish_run` or a limit is hit.
+  - One tick is one run.
+  - The main LLM call is the **judge** (`apps/worker/src/agent.ts`). A separate **scout** prompt exists (`buildScoutSystemPrompt`, `apps/worker/src/scout-dispatch.ts`) and carries no skill blocks.
+- **Where the runtime runs.**
+  - Each agent runs in its own container, `herobids-agent-<agent-id>`, from the image `herobids-agent:latest` (`docker/Dockerfile.agent`).
+  - The image is **not** rebuilt by `docker compose up --build`. After changing `apps/worker/src/agent.ts` or anything it imports, rebuild the image, then stop and start the agent (README, "agent runtime" section).
+- **Skills.** A skill has a name, description, instructions (body) and `requiredTools`. There are three kinds, described in [skill-authoring.md](../../../../../tech/agents/skill-authoring.md):
+  - **system:** code, `SYSTEM_SKILLS` in `packages/domain/src/skills.ts`
+  - **user:** DB rows, `skills` and `skill_revisions`
+  - **external:** a skills.sh ref such as `openaidom/skills/job-search`, installed into the agent workspace by `npx skills add` at every agent start, from the skill repository on GitHub ([ADR 017](../../../../../tech/architecture/adrs/2026/10/017-uniform-skills-sh-skills-and-mcp-tool-discovery.md))
+- **Assignment.**
+  - `agent_skills` (`packages/db/src/schema/agent-skills.ts`) links an agent to a pinned skill revision.
+  - It records `order_index` and `assignment_source` (`user_select`, `guided_setup`, `blueprint_instantiate`, `agent_self`; plan 001 adds `dependency`).
+  - Resolution into `resolvedSkills` is `resolveRuntimeCapabilityDescriptor` (`packages/db/src/agent-runtime-descriptor.ts`). It always prepends `BASE_SKILL`.
+- **Prompt assembly today.**
+  - `buildSystemPrompt` and `renderSkillPromptBlock` (`apps/worker/src/runtime-composition.ts`) build the system prompt every tick.
+  - Order: identity line, every skill block, `## Your Job`, `## Operating Context` (current time), `## Available Tools`, guardrails, `## Runtime Context` (includes agent memory), instructions.
+  - **System and user skills** are inlined in full.
+  - **External skills** are inlined as name, description and a `read_skill` hint until `read_skill` loads them. After that, the body is inlined for the rest of the session, held in memory (`ExternalSkillSessionState.loadedBodies`) and lost on restart.
+  - `read_skill` refuses system skills (`skill.not_external`, `apps/worker/src/tools/read-skill.ts`).
+- **Tools.**
+  - The visible tool set is the union of the assigned skills' `requiredTools` (`runtime-composition.ts` `formatVisibleTools`, `apps/worker/src/runtime-tool-visibility.ts`).
+  - Tool schemas are sent as native tool definitions (`apps/worker/src/tools/registry.ts` `getDefinitions`).
+  - Results of tools in `DURABLE_TOOL_NAMES` (`apps/worker/src/structured-tool-loop.ts`, including `read_skill`) are never truncated within a run.
+- **Limits** are runtime policy budgets:
+  - schema, ceilings and profiles in `packages/domain/src/config/schema.ts`
+  - defaults in `config/default.yaml` `defaultBudgets`
+  - examples: `maxVisibleToolSchemas`, `maxToolResultChars`, `toolResultMaxStaleChars`
+- **Prompt caching:** `packages/llm/src/llm-provider.ts` sets `cache_control: ephemeral` on the Anthropic and OpenRouter paths.
+
+### 2.2 Why this roadmap exists
+
+Evidence: the saved judge prompt and user context of job-search agent `da94c8e1`, 2026-12-04 08:00 UTC tick, at `.ignore/product/prompts/job-searcher/judge-system-prompt-1.md` and `judge-user-context-1.md`. `.ignore/` is not committed; if it is missing, rely on the numbers in ADR 020's Context section.
+
+- The system prompt was 60.7k characters, of which about 51k were skill blocks.
+- The user asked the agent whether it was following the job-search skill. The agent replied that it had not read the skill's reference files and had run ad-hoc web searches instead.
+- Whether the skill body was in the prompt on ticks before 07:52 UTC is not known. The loaded state is held in memory and not logged.
+
+ADR 020 records the owner's decision in response. Its Context section lists the facts it relies on.
+
+### 2.3 Terms
+
+| Term | Meaning (ADR 020) |
+|------|-------------------|
+| Executing agent | You: the coding agent carrying out this roadmap |
+| Agent (platform agent) | An agent hosted by herobids. Everywhere else in this roadmap, "agent" means a platform agent |
+| Job-search test agent | The platform agent created by the Step 0 script and evaluated at every measurement (section 8.1). It is evaluated; it does not evaluate |
+| Harness skill | System skill inlined in full in every run while assigned: `base`, `long-running-task`, `agent-communication` |
+| Capability skill | Every other skill (system, user, external) |
+| Focus skill | The one capability skill inlined in full, next to `## Your Job` |
+| Skill index | One line per assigned skill that is not inlined |
+| Creator | The user, or the parent agent of a child agent |
+| Section | The lines from a heading (one to six `#` and a space, outside code fences) up to the next heading of the same or a higher level |
+
+### 2.4 Working locally
+
+Facts, verified 2026-12-04. Read the scripts before running them.
+
+| Task | How |
+|------|-----|
+| Prerequisites | `.env` from `.env.example` (an LLM provider key is required, or the worker and agent containers exit), and `.env.ops.dev` from `.env.ops.dev.example` (login and setup credentials used by the scripts). A GitHub token with `read:packages` (README). |
+| Build and start the stack | `scripts/shell/run/build-and-run.sh` runs `pnpm build`, `pnpm lint`, builds `herobids-agent:latest`, then `docker compose -f docker-compose.yaml -f docker-compose.dev.yaml up -d --build`. API on `http://localhost:3000`. |
+| Full reset | `scripts/shell/run/reset-and-run.sh`. **Destroys all local volumes** (`down -v`, `docker system prune -f`), then rebuilds and runs `quick-setup.sh` and `create-agents.sh`. Use it only when a clean database is needed. |
+| Create an agent | `POST /agents` (`apps/api/src/routes/agents.ts`) with `name`, `prompt` (at most 8000 characters) and `skillIds`. Slugs and external refs are accepted, for example `"skillIds":["openaidom/skills/job-search"]`. Authenticate as in `scripts/shell/ops/quick-setup.sh`. |
+| Start and stop | `POST /agents/:id/start`, `POST /agents/:id/stop` (no restart route; restart is stop then start). Stop and start discard workspace files. |
+| Read the prompt the judge received | `docker exec herobids-redis-1 redis-cli GET agent:prompt:<agent-id>` for the system prompt, and `agent:prompt:judge-user-context:<agent-id>` for the user context. Both expire after 1 hour. `GET /agents/:id/prompt` exists but needs a plan with `canViewOwnPrompts` (false in `config/default.yaml`). |
+| Token usage | `billing_usage_events` (meter keys `llm.input_tokens`, `llm.output_tokens`, ...). The evaluator's check T5 describes how input tokens per judge run are read. |
+| Tests | `pnpm test` (unit), `pnpm lint` (typecheck), `pnpm test:integration` (needs Postgres). Full: `scripts/shell/tests/run-all-tests.sh` (starts Postgres and Redis if needed; `--e2e` adds Playwright). Extra tiers: `scripts/shell/tests/run-extra-tests.sh`. |
+| Migrations | `pnpm --filter @herobids/db run db:generate` (drizzle-kit); files go to `packages/db/drizzle/` with `meta/_journal.json`. Never hand-write SQL without a journal entry (lessons from the previous project). Compose applies migrations on start. |
+| External skills locally | No runtime switch installs from a local checkout. `LocalDirectorySkillInstaller` (`apps/worker/src/tools/local-directory-skill-installer.ts`) is test-only. A platform agent installs external skills from the skill repository's default branch on GitHub, so it does not see edits that exist only in a local checkout. |
+| CHANGELOG | `CHANGELOG.md`, Keep a Changelog 1.1.0, entries under `## [Unreleased]`. |
+
+## 3. Goal
+
+Agents work towards their job with clarity and focus over long periods. To get there, the prompt carries:
+- the harness
+- one focus skill
+- an index of everything else
+
+Everything else is read on demand.
+
+Done is a behaviour of the running system on local docker compose ([lessons](../../../../../lessons/definition-of-done-and-goalpost-drift.md) rule 1). Only the owner may change these checks. Confirmed by the owner on 2026-12-04 (OD-1). H1 (bounded prompt), H2 (stable prefix) and H5 (outline of oversized skills) were removed by the owner the same day.
+
+| # | Behaviour | How it is checked |
+|---|-----------|-------------------|
+| H3 | **Focus rules.** <ul><li>The creator's focus is inlined; other capability skills are index lines.</li><li>With a creator-set focus, `set_focus_skill` reports scope `run`, and the next tick's prompt shows the creator's focus again.</li><li>With a default focus, the switch is persistent and survives a restart.</li><li>Removing the focus skill removes the focus.</li><li>A skill named in the goal text does not become focus.</li><li>Switching focus leaves the visible tool set unchanged.</li></ul> | Saved prompts, tool results and visible tools around a switch and a restart |
+| H4 | **Reading on demand, by lines.** `read_skill` reads, in pages of whole lines that reach the end:<ul><li>any assigned skill (system, user, external)</li><li>a file in its folder (`references/*.md`)</li><li>one section, located through the heading list it returns</li></ul>A heading is a line of one to six `#` and a space, outside code fences. A section runs from its heading to the next heading of the same or a higher level (ADR 020 §4). | Tool results |
+| H6 | **No usage lost.** Every tool-usage rule that plan 006 moves out of a system skill is still reachable: in a tool description, in the skill body read by `read_skill`, or in a harness skill. Applies only to plan 006, which needs the owner's permission. | The checklist produced by plan 006 |
+| H7 | **The evaluated failure is fixed.** On the job-search test agent (created with only `job-search` selected, no manual skill assignment), `evaluate-job-search-agent` checks P5, D1, D7 and CO1 PASS, and judge input tokens per run (check T5) are below the baseline. | Evaluator report |
+
+## 4. Invariants
+
+These must hold after every plan, not only at the end.
+
+1. **User intent is supreme.** A creator-set focus is never overridden for longer than one run. A skill the user removed stays removed (plan 001 D9).
+2. **Focus never changes tools.** Tool visibility comes from all assigned skills' `requiredTools`.
+3. **Nothing disappears silently.** A skill that is not inlined is an index line. Unavailable or unmet states are stated in the prompt.
+4. **No literals.** Any limit a plan adds is operator config, with a ceiling. See [configuration best practices](../../../../../best-practices/configuration.md).
+5. **No LLM-written skill text.** Skill text is never summarised or rewritten by a model at runtime.
+6. **Third-party skill text is untrusted data:** bounded, parsed, and never used to decide permissions beyond the reviewed vocabulary (plan 001 §6.9).
+7. **Each plan ships on its own** and leaves the system working. No plan relies on a later plan to be correct.
+8. **One copy of each fact.** Status lives in this file. Rules live in ADR 020 and skill-authoring.md. Plans link to them instead of restating them (lessons rule 6).
+
+## 5. How to execute a unit of work
+
+### 5.1 Steps
+
+1. **Mark it started.** Set the row in section 6 to `IN PROGRESS (<date>)`.
+2. **Investigate.**
+   - Re-verify every "current state" fact in the plan against the source.
+   - Search `docs/bug-reports/` for the files and functions you will touch.
+   - Read `git log` for those files.
+   - Record what differs from the plan in the plan, under "Current state".
+3. **If the plan is a stub, write it in full first,** in the same file, using the structure of [001-skill-requirements.md](./001-skill-requirements.md):
+   - goal
+   - definition of done
+   - non-goals
+   - current state (verified, with paths)
+   - design
+   - phases with exit checks
+   - tests
+   - risks
+   - decisions
+   - unverified items
+
+   Rules for the definition of done:
+   - It contains the roadmap checks listed for the plan in section 6, unchanged.
+   - Plan-specific checks may be added. They must not replace or weaken a roadmap check.
+   - Once you start coding, the definition of done is frozen. Changing it needs the owner.
+4. **Implement** phase by phase. Run focused tests as you go.
+5. **Verify.**
+   - `pnpm lint` and `pnpm test` pass.
+   - `pnpm test:integration` passes when DB code changed.
+   - For runtime changes, rebuild the stack (`build-and-run.sh`, which rebuilds the agent image), restart the affected agent, and check the plan's exit check on the running system.
+   - Partially met means not done (lessons rule 3).
+6. **Update the documents** the plan changes, in the same change:
+   - skill-authoring.md
+   - the base skill text
+   - `.github/skills/evaluate-job-search-agent/SKILL.md` if checks or markers change
+   - `CHANGELOG.md` `[Unreleased]`
+   - the `.example` env twins if env vars change (AGENTS.md)
+7. **Measure.** Evaluate the job-search test agent as section 8.1 describes, and add a row to section 8.2.
+8. **Finish.** Set the row to `DONE (<date>)`, or `BLOCKED (<what, who>)`. Then stop and write the report (5.4).
+
+### 5.2 Decisions you may make
+
+- Lightweight decisions inside the plan's scope that ADR 020, the invariants and the plan do not settle (names, file layout, internal structure, test layout, wording).
+- Record each one in the plan's "Decisions" section: the options, the choice, the reason, and whether it is reversible.
+
+### 5.3 Stop and ask the owner (do not work around)
+
+Stop when any of these apply:
+- The work would contradict ADR 020, an invariant, or a frozen exit check, or an exit check cannot be met as written.
+- A product or policy choice is needed that ADR 020 and the plan do not settle. For example: user-visible behaviour, permissions, what a creator may or may not do.
+- A new dependency, a new external service, or LLM spend beyond the evaluation limits in section 8.1.
+- Changes to staging, production or other shared infrastructure (deploys, Terraform, DNS). Local docker compose is not shared infrastructure.
+- An open decision in section 7 blocks the next step.
+- A gap outside the plan's scope that is not small. Record it in the plan with a proposed home, then stop if it blocks the exit check.
+
+When you stop for one of these, set the row to `BLOCKED (<reason>)`, write the report, and wait.
+
+### 5.4 Report at the end of every unit of work
+
+- What was done, with file paths.
+- Exit check results, each PASS, FAIL or UNVERIFIED, with evidence (command output, prompt excerpt, evaluator report path).
+- Decisions made (5.2) and gaps recorded with their homes.
+- Files changed.
+- The next unit of work and whether it is ready.
+
+## 6. Plans
+
+Numbers give the default order. "Depends on" shows what can run in parallel: plan 002 can run alongside plan 001 once 001's Phase 1 (the vocabulary) is done. Status values: TODO, IN PROGRESS (date), BLOCKED (what, who), DONE (date).
+
+| # | Unit of work | Depends on | Exit check | Blocked by (section 7) | Status |
+|---|--------------|-----------|------------|------------------------|--------|
+| 0 | Step 0: job-search test agent and baseline (section 8.1) | none | Section 8.2 baseline row filled from evaluator reports | none | TODO |
+| 001 | [Skill requirements](./001-skill-requirements.md): external skills declare needs (`metadata.requires`), the platform assigns providers | 0 | Its §2 D1 to D12 | none | TODO (full plan, written 2026-11-19) |
+| 002 | [System skill classes](./002-system-skill-classes.md): harness or capability, and the requirement words each capability skill provides | 0, and 001 Phase 1 | Its stub's exit check; no prompt change | none | TODO (stub) |
+| 003 | [Focus skill and skill index](./003-focus-skill-and-index.md) | 001, 002 | H3, and H4 for whole skills | none | TODO (stub) |
+| 004 | [Read skills by lines and files](./004-read-skill-by-lines-and-files.md) | 003 | H4 | none | TODO (stub) |
+| 005 | [Skill content restructure](./005-skill-content-restructure.md) | 003, 004 | H7 | none | TODO (stub) |
+| 006 | [Tool usage in tool descriptions](./006-tool-usage-in-tool-descriptions.md): reversible, in its own change | 0 to 005 DONE and tested | H6 | **The owner's explicit permission**, asked for only after 005 is DONE. Do not start it otherwise. | TODO (stub) |
+
+When rows 0 to 005 are DONE: stop, report, and ask the owner whether to start 006.
+
+When every row is DONE, or the owner decides 006 will not be done:
+- set ADR 020's status to Implemented
+- remove the status note in skill-authoring.md
+- update the ADR 020 and skill-authoring.md links if this folder has moved
+
+## 7. Open owner decisions
+
+The executing agent does not decide these. Record the owner's answer here, with the date, and the blocked rows become workable.
+
+| ID | Question | Blocks | Answer |
+|----|----------|--------|--------|
+| OD-1 | Confirm goal checks H1 to H7 (section 3) as the frozen definition of done. | 001 to 006 | **Answered 2026-12-04.** <ul><li>H3 and H7 confirmed.</li><li>H4 confirmed, provided a section is determinable: reads go by line numbers, with a heading list.</li><li>H6 confirmed, as the last plan (006), started only with the owner's permission after everything else is tested, and reversible.</li><li>H1, H2 and H5 removed: no prompt size bound, no stable-prefix work, no outline of the focus skill, no creator warning for the MVP.</li></ul> |
+| OD-2 | Plan 001 open items: <ul><li>§10 lists O13 (add the `code-execution` word) as "Proposed, awaiting the owner's OK" but also says "Nothing is open".</li><li>Phase 4 has rows marked **Ask**: `lost-or-stolen-item-finder`, `raw-text-to-bitwarden-csv-converter`, `crypto-trading`, `crypto-bot-management`, `crypto-risk-monitoring`.</li><li>`traderton-skills/skills/crypto-ict-swing-trading` exists but is not in the Phase 4 table.</li></ul> | 001 | **Answered 2026-12-04.** O13 approved. The Ask rows were decided as recorded in plan 001's Phase 4 table: `lost-or-stolen-item-finder` adds `web-automation`; `raw-text-to-bitwarden-csv-converter` declares `messaging`; `crypto-trading` and `crypto-bot-management` declare `trading, messaging`; `crypto-risk-monitoring` declares `trading, messaging, task-continuity`; `crypto-ict-swing-trading` declares `trading`. |
+| OD-6 | `openaidom-skills/skills/job-application` exists but is not in plan 001's Phase 4 table. Its text uses "browser, web and document capabilities", "save progress" and "saved records", status lines to the user, and "task-continuity capabilities" for ongoing work. What does it declare? | 001 (Phase 4 only) | **Answered 2026-12-04:** `web-automation, web-research, filesystem, durable-storage, task-continuity, messaging` (recorded in plan 001's Phase 4 table). |
+| OD-4 | Evaluation runs: <ul><li>LLM provider and judge model (keep the same for every row of section 8)</li><li>spend allowed per run</li><li>whether the local `.env` keys may be used</li></ul> | 0, and the measurement rows of every plan | **Answered 2026-12-04:** `anthropic/claude-haiku-5.5` for both scout and judge; 4 judge runs per evaluation, at most 3 evaluations per measurement; the local `.env` keys may be used. Applied in section 8.1. |
+
+## 8. Measurement
+
+### 8.1 Step 0: job-search test agent and baseline
+
+Purpose: one reproducible job-search platform agent, the **job-search test agent**. It is the subject being evaluated, used for the baseline and for every later row, so rows are comparable. The executing agent does the evaluating, with `evaluate-job-search-agent`.
+
+**Evaluation limits (owner, 2026-12-04):**
+- **Model:** `anthropic/claude-haiku-5.5` for both scout and judge. Use the same LLM provider for every evaluation, and record it in the row.
+- **Keys:** the LLM keys in the local `.env` may be used.
+- **One evaluation** = the test agent completes 4 judge runs, then `evaluate-job-search-agent` is run on them.
+- **Per measurement** (the baseline, or one plan's row): at most 3 evaluations. Do not run a second or third evaluation when the result is already clear.
+  - Clear means each of P5, D1, D7 and CO1 is PASS or FAIL with evidence, and the input tokens per judge run point the same way as in any earlier evaluation of the same measurement.
+  - If the result is still not clear after 3 evaluations, record that in the row with the reason and move on.
+
+Steps:
+
+1. **Write the test agent definition** as a script, `scripts/shell/run/create-job-search-test-agent.sh`, following the style of `scripts/shell/run/create-eval-agents.sh`, with a prompt file under `docs/agents/prompts/`. It creates an agent with:
+   - `skillIds: ["openaidom/skills/job-search"]` and no other skill selected
+   - a job text that supplies everything the skill's configuration step asks the user for:
+     - search interval
+     - daily report time and time zone
+     - goal
+     - ranking order
+     - a fictional candidate profile (no real personal data)
+   - the model from the evaluation limits above, for both scout and judge
+
+   The `job-search` skill pauses work that depends on missing configuration, so anything not supplied would make the run wait for a user. Read the installed skill's "Configure" step to get the full list.
+2. **Run it** on local docker compose until it has completed 4 judge runs. The builtin baseline in the evaluator skill used a 15-minute search interval.
+3. **Run `evaluate-job-search-agent`** (`.github/skills/evaluate-job-search-agent/SKILL.md`) with `baseline=builtin`. Record the `openaidom-skills` commit it ran (check P1).
+4. **Repeat steps 2 and 3** only if the result is not clear (see the evaluation limits).
+5. **Fill the Baseline row below.** Use the same script, interval, model and number of judge runs for every later row.
+
+### 8.2 Rows
+
+| When | Agent, build, skill commit | System prompt chars | Input tokens per judge run | Cost per run | P5 / D1 / D7 / CO1 | Report |
+|------|---------------------------|--------------------|----------------------------|--------------|--------------------|--------|
+| Pre-baseline (not an evaluator run; from `.ignore/product/prompts/job-searcher/judge-system-prompt-1.md`) | `da94c8e1`, unknown, unknown | 60.7k | not measured | $2.06 over a 10h56m session (from its user context) | not measured | none |
+| Baseline (Step 0) | | | | | | |
+
+## 9. References
+
+- [ADR 020](../../../../../tech/architecture/adrs/2026/12/020-skill-prompt-tiers-and-single-focus-skill.md), [ADR 017](../../../../../tech/architecture/adrs/2026/10/017-uniform-skills-sh-skills-and-mcp-tool-discovery.md)
+- [Skill authoring guide](../../../../../tech/agents/skill-authoring.md)
+- [Definition of done and goalpost drift](../../../../../lessons/definition-of-done-and-goalpost-drift.md), [lessons from the previous project](../../../../../lessons/lessons-from-previous-project.md)
+- [Agent runtime rollout guide](../../../../../tech/agents/agent-runtime-rollout-guide.md). Its scope is runtime placement and capabilities, and its rule is to ship dark behind a config flag. Plan 001 records the owner's decision to ship without a flag (its §3). Each later plan states in its "Decisions" section whether the guide applies, and why.
+- [Configuration best practices](../../../../../best-practices/configuration.md), [agent runtime best practices](../../../../../best-practices/agent-runtime.md)
+- Evaluator: `.github/skills/evaluate-job-search-agent/SKILL.md`
+- Pending capability program (requirement words follow its ids): [`000-capability-foundations`](../../../../pending/000-capability-foundations/000-README.md)

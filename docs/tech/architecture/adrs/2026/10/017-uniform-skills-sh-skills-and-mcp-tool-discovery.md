@@ -2,6 +2,7 @@
 
 **Date:** 2026-10-03
 **Status:** Accepted (operator, 2026-10-03)
+**Amended by:** [ADR 020](../12/020-skill-prompt-tiers-and-single-focus-skill.md) (§2: which skills are inlined, and loaded skills no longer stay in the prompt)
 **Supersedes:**
 - [ADR 015](../09/015-external-backend-skill-registration.md) §4 (signed descriptor) and the descriptor half of §5
 - [ADR 016](./016-mcp-as-external-backend-transport.md) Decision 4 (descriptor as sole tool authority)
