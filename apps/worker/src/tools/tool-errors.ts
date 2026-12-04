@@ -57,3 +57,16 @@ export function parseBrokerDenialReply(raw: Record<string, unknown>): ToolResult
     },
   };
 }
+
+/**
+ * Parse the text of a broker reply as a JSON object. Returns undefined for text that is not JSON or not an object, so
+ * the caller can return a malformed-reply result instead of throwing.
+ */
+export function parseBrokerReplyText(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}

@@ -23,7 +23,7 @@ The skill text is already close to portable. The blocker is everything around it
 
 **1. Installs and loads the skill**
 - It runs `npx skills add traderton/skills@crypto-trading` in the agent's workspace (`apps/worker/src/tools/skills.ts`). This always pulls the latest unpinned version from GitHub.
-- The prompt shows only the skill's name and description at first. The agent loads the full body by calling `read_skill` (`runtime-composition.ts` `renderSkillPromptBlock`).
+- Unless it is the agent's focus skill, the prompt shows only the skill's name and description (a line of the `## Skills` index). The agent reads the full body by calling `read_skill` (`apps/worker/src/skill-prompt.ts`, `apps/worker/src/tools/read-skill.ts`).
 
 **2. Decides which tools the agent sees**
 - It sends an HMAC-signed MCP `tools/list` to Traderton's `/internal/v1/mcp`.

@@ -1,4 +1,5 @@
 import {
+  BrokerReplyTimeoutSecondsSchema,
   FileToolsConfigSchema,
   SkillReadConfigSchema,
   WebCacheConfigSchema,
@@ -21,6 +22,7 @@ interface RuntimeConfigShape {
   tools?: { files?: unknown; webAccess?: { webCache?: unknown } };
   sandboxDefaults?: unknown;
   skillRead?: unknown;
+  brokerReplyTimeoutSeconds?: unknown;
 }
 
 interface Memo<T> {
@@ -63,6 +65,12 @@ export function getSkillReadLimits(): SkillReadConfig {
   const value = SkillReadConfigSchema.parse(readRuntimeConfig(raw).skillRead ?? {});
   skillReadMemo = { raw, value };
   return value;
+}
+
+/** Seconds a tool waits for one broker reply (`agentRuntime.brokerReplyTimeoutSeconds`). Defaults come from the domain schema. */
+export function getBrokerReplyTimeoutSeconds(): number {
+  const raw = process.env['AGENT_RUNTIME_CONFIG_JSON'];
+  return BrokerReplyTimeoutSecondsSchema.parse(readRuntimeConfig(raw).brokerReplyTimeoutSeconds);
 }
 
 /** Effective web cache settings. Defaults come from `WebCacheConfigSchema`. */

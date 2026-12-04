@@ -29,6 +29,7 @@ export {
   AgentRuntimeConfigSchema,
   RemindersConfigSchema,
   AgentRuntimeNonTradingDefaultsSchema,
+  BrokerReplyTimeoutSecondsSchema,
   SkillRequirementsConfigSchema,
   SkillIndexConfigSchema,
   SkillReadConfigSchema,

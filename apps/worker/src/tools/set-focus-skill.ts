@@ -8,10 +8,10 @@ import { z } from 'zod';
 import type { AgentTool, ToolContext, ToolResult } from '@herobids/domain';
 import { AGENT_MESSAGE_TYPES, FOCUS_CONFLICT_ERROR_CODE, SKILL_REF_MAX_LENGTH, SetFocusSkillResultSchema, getSkillClass } from '@herobids/domain';
 import { convertZodToJsonSchema } from './registry.js';
-import { parseBrokerDenialReply } from './tool-errors.js';
+import { parseBrokerDenialReply, parseBrokerReplyText } from './tool-errors.js';
+import { getBrokerReplyTimeoutSeconds } from './file-limits.js';
 import { findAssignedSkill, readSkillBody, skillRefOf } from './skill-body.js';
 
-const SET_FOCUS_SKILL_REPLY_TIMEOUT_S = 15;
 
 const SetFocusSkillParamsSchema = z.object({
   skill: z.string().min(1).max(SKILL_REF_MAX_LENGTH).describe('The ref of one of your skills, as shown in your skill index or on your Focus Skill heading: a slug such as "system/web-access" or an external ref such as "traderton/skills/crypto-trading". A harness skill cannot be the focus.'),
@@ -66,11 +66,14 @@ export const setFocusSkillTool: AgentTool = {
       AGENT_MESSAGE_TYPES.SET_FOCUS_SKILL,
       { skillId: skill.id, requestMessageId } as Record<string, unknown>,
     );
-    const reply = await ctx.redis.blpop(`agent:set-focus-skill:reply:${requestMessageId}`, SET_FOCUS_SKILL_REPLY_TIMEOUT_S);
+    const reply = await ctx.redis.blpop(`agent:set-focus-skill:reply:${requestMessageId}`, getBrokerReplyTimeoutSeconds());
     if (!reply) {
       return { success: false, retryable: true, error: 'Timed out waiting for broker reply', errorCode: 'broker.timeout', fault: false };
     }
-    const replyData = JSON.parse(reply[1]) as Record<string, unknown>;
+    const replyData = parseBrokerReplyText(reply[1]);
+    if (!replyData) {
+      return { success: false, error: 'Received malformed reply from broker', errorCode: 'broker.malformed_reply', fault: false };
+    }
     const denial = parseBrokerDenialReply(replyData);
     if (denial) return denial;
     const parsedReply = SetFocusSkillResultSchema.safeParse(replyData);

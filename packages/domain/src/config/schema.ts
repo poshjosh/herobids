@@ -1625,7 +1625,14 @@ export const SkillReadConfigSchema = z.object({
 });
 export type SkillReadConfig = z.infer<typeof SkillReadConfigSchema>;
 
+/**
+ * How long a tool waits for the broker's reply to one request (`set_focus_skill`, `update_my_prompt`). Distinct from
+ * `skillRequirements.brokerTimeoutSeconds`, which only bounds the start-up skill resolution. The schema default
+ * applies when the key is missing, so workers and agent images of different ages agree.
+ */
+export const BrokerReplyTimeoutSecondsSchema = z.number().int().min(1).max(60).default(15);
 export const AgentRuntimeConfigSchema = z.object({
+  brokerReplyTimeoutSeconds: BrokerReplyTimeoutSecondsSchema,
   failureBackoff: z.object({
     backoffThreshold: z.number().int().min(1).default(3),
     maxFailures: z.number().int().min(1).default(5),

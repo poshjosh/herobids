@@ -3,10 +3,10 @@ import { z } from 'zod';
 import type { AgentTool, ToolContext, ToolResult } from '@herobids/domain';
 import { AGENT_MESSAGE_TYPES, FOCUS_CONFLICT_ERROR_CODE, SKILL_REF_MAX_LENGTH, UpdatePromptResultSchema, getSkillClass } from '@herobids/domain';
 import { convertZodToJsonSchema } from './registry.js';
-import { parseBrokerDenialReply } from './tool-errors.js';
+import { parseBrokerDenialReply, parseBrokerReplyText } from './tool-errors.js';
+import { getBrokerReplyTimeoutSeconds } from './file-limits.js';
 import { findAssignedSkill, skillRefOf } from './skill-body.js';
 
-const UPDATE_PROMPT_REPLY_TIMEOUT_S = 15;
 
 const UpdateMyPromptParamsSchema = z.object({
   prompt: z.string().min(1, 'prompt must not be empty').max(8000, 'prompt must be at most 8000 characters'),
@@ -48,12 +48,15 @@ export const updateMyPromptTool: AgentTool = {
       { prompt: parsed.data.prompt, ...(focusSkillId ? { focusSkillId } : {}), requestMessageId } as Record<string, unknown>,
     );
 
-    const reply = await ctx.redis.blpop(`agent:update-prompt:reply:${requestMessageId}`, UPDATE_PROMPT_REPLY_TIMEOUT_S);
+    const reply = await ctx.redis.blpop(`agent:update-prompt:reply:${requestMessageId}`, getBrokerReplyTimeoutSeconds());
     if (!reply) {
       return { success: false, retryable: true, error: 'Timed out waiting for broker reply', errorCode: 'broker.timeout', fault: false };
     }
 
-    const replyData = JSON.parse(reply[1]) as Record<string, unknown>;
+    const replyData = parseBrokerReplyText(reply[1]);
+    if (!replyData) {
+      return { success: false, error: 'Received malformed reply from broker', errorCode: 'broker.malformed_reply', fault: false };
+    }
     const denialResult = parseBrokerDenialReply(replyData);
     if (denialResult) return denialResult;
 

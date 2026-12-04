@@ -39,6 +39,22 @@ describe('update_my_prompt tool', () => {
     expect(result).toMatchObject({ success: true, data: { ok: true, promptLength: 12 } });
   });
 
+  it.each([['text that is not JSON', 'not json'], ['JSON that is not an object', 'null'], ['a JSON array', '[]']])('returns a malformed-reply error for %s instead of throwing', async (_label, text) => {
+    const { ctx } = makeCtx(['key', text]);
+    await expect(updateMyPromptTool.execute({ prompt: 'Watch ETH.' }, ctx)).resolves.toMatchObject({ success: false, errorCode: 'broker.malformed_reply', fault: false });
+  });
+  it('waits for the broker as long as the operator configured', async () => {
+    const saved = process.env['AGENT_RUNTIME_CONFIG_JSON'];
+    process.env['AGENT_RUNTIME_CONFIG_JSON'] = JSON.stringify({ brokerReplyTimeoutSeconds: 40 });
+    try {
+      const { ctx, blpop } = makeCtx(['key', JSON.stringify({ status: 'ok', promptLength: 12 })]);
+      await updateMyPromptTool.execute({ prompt: 'Watch ETH.' }, ctx);
+      expect(blpop).toHaveBeenCalledWith(expect.stringMatching(/^agent:update-prompt:reply:/), 40);
+    } finally {
+      if (saved === undefined) delete process.env['AGENT_RUNTIME_CONFIG_JSON'];
+      else process.env['AGENT_RUNTIME_CONFIG_JSON'] = saved;
+    }
+  });
   it('returns a broker error with its code', async () => {
     const { ctx } = makeCtx(['key', JSON.stringify({ status: 'error', error: 'Agent not found', errorCode: 'agent.not_found' })]);
     const result = await updateMyPromptTool.execute({ prompt: 'Watch ETH.' }, ctx);

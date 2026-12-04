@@ -15,6 +15,8 @@ The roadmap's check for plan 005 (its section 6, H7), unchanged, and the stub's 
 
 **H7, the evaluated failure is fixed.** On the job-search test agent (created with only `job-search` selected, no manual skill assignment), `evaluate-job-search-agent` checks eval P5, eval D1, eval D7 and eval CO1 PASS, and judge input tokens per run (eval T5) are below the baseline. Evidence: the evaluator report.
 
+The H7 text above, including its token clause (eval T5), is the owner's (OD-7, roadmap section 7). This plan does not redefine H7.
+
 **Owner decision on eval T5 (2026-12-04), recorded here and in the report:** the executing agent does not decide T5. It reports the figures before and after (system prompt characters, mean total prompt tokens per run, mean fresh input per run, tokens per model call, model calls per run, the columns of roadmap 8.2) for the baseline and every row, so the owner can judge. H7 counts as met by this unit when eval P5, eval D1, eval D7 and eval CO1 PASS and the figures are delivered; the report says which parts PASS and what the owner must decide.
 
 **Plan-specific additions** (they do not replace or weaken H7):
@@ -120,7 +122,7 @@ README: the table lists `job-application` and shows each skill's new description
 
 ### 5.6 `traderton-skills`
 
-Reviewed against the same rules. Nothing is reworded: the trading rules are authored there and unchanged text is the only safe change (one punctuation change is listed in section 11).
+Reviewed against the same rules. Nothing is reworded beyond two small changes (an intro full stop and one cross-reference, decision J15): the trading rules are authored there and unchanged text is the only safe change.
 
 | Skill | Change |
 |-------|--------|
@@ -195,6 +197,7 @@ Each phase leaves the skills working (invariant 7). Nothing is pushed.
 | J12 | **Two rules at the top of the Procedure, plus an example entry (added after evaluation 1).** The saved-state read and the request rule are stated once at the top in short sentences, again in step 1 and step 4 where they apply. | Evaluation 1: the rules sat inside long step paragraphs and the first search of a run was recorded after the request (D7) and two runs read only tasks and the index (CO1). The duplication breaks "one copy of each fact" for skill text on purpose: a model skipped the rule where it was said once. Step 1 also says to read the records from storage even when the prompt shows them (the prompt's `## Agent Memory` copy was cut at about 2,100 characters) and to decide what is due from them, not from the clock. | Yes |
 | J13 | **The run allowance floor is spelled out, with a third rule (added after evaluation 2).** "Half of `<search-interval>`, but never less than 1 minute and never more than 30 minutes: 1 minute for an interval of 1 minute, 15 minutes for 30 minutes, 30 minutes for 1 hour or more." Third rule: a run that ends after seconds with work pending is incomplete. | Evaluation 2: the model recorded "a run's time allowance is 30s (half of 1 minute, max 30 min)" in its index, ended every run after 9 to 27 seconds, and never built the source list in 4 runs. The old text ("at least 1 and at most 30 minutes") has the same meaning; the unit was missing from the floor. Same family as J3. | Yes |
 | J14 | **Reference files are named as files of the skill, with the workspace path (added after evaluation 2).** | In evaluation 2 a model passed the file path as the skill `ref` of `read_skill` (`skill.not_assigned`), concluded the file was missing and deferred discovery. A platform change (accept a path in the ref) is not made here (no runtime changes); recorded in roadmap section 10. | Yes |
+| J15 | **Two small `traderton-skills` wording changes, no rule changed (`afb6d4e`, `2cdb637`).** `crypto-ict-swing-trading`: "as described above" became "as described under Exits" in step 7 of the new Procedure, because the Procedure now sits at the top and "above" no longer points at the Exits section. `crypto-trading`: the intro sentence ends with a full stop, not a colon, because the colon led into the Terms list that moved to the end. | Both follow from moving blocks (J9), and both are listed in section 11 as the only differences. Not exercised by an agent. | Yes |
 
 ## 10. Unverified at planning time (resolved items are answered in section 11)
 
@@ -219,6 +222,10 @@ Run on 2026-12-04. Nothing is pushed: `openaidom-skills` `origin/main` is still 
 | | `99f4623` | job-search: run allowance floor, use-the-run's-time rule, reference files by workspace path (after evaluation 2) |
 | `traderton-skills` | `afb6d4e` | crypto-trading, crypto-ict-swing-trading: procedure first, headed sections |
 | | `f052479` | title headings for crypto-bot-management and crypto-risk-monitoring, ai4trade "Each run" first, CHANGELOG |
+| `openaidom-skills` (after evaluation 3) | `0fc06d5` | job-application and raw-text-to-bitwarden-csv-converter: the safety rules are also kept in the inlined guide, reference files are named by workspace path, the README shows the current descriptions. Local only. |
+| `traderton-skills` (after evaluation 3) | `2cdb637` | crypto-trading: the intro sentence ends with a full stop, not a colon, before the Procedure. Local only. |
+
+`0fc06d5` and `2cdb637` came after evaluation 3 (which ran `99f4623`) and were checked statically only (the C4 sentence comparison and the heading scan); no agent ran them. They do not touch `job-search`, so the evaluation 3 result is unaffected.
 
 ### Phases
 
@@ -232,7 +239,7 @@ Run on 2026-12-04. Nothing is pushed: `openaidom-skills` `origin/main` is still 
 
 ### Static checks (C1 to C5)
 
-- **C4, no rule lost.** The script compares every sentence of the old `SKILL.md` (`9eb75ae`) with the new files. `job-application`, `flight-deal-monitoring` and `lost-or-stolen-item-finder`: every old sentence is found in the new files with the same words (after whitespace, heading and list markers are normalised; the script does not compare layout). In `job-application` the three safety rules above are in the new `SKILL.md` as well, as items of the "Never" list (verb form changed, same meaning), and the old copies stay in the references. `raw-text-to-bitwarden-csv-converter`: one ("To do so:", the lead-in of the list that became the Procedure); step 5 also names Handling sensitive input, so the rule holds before delivery. `traderton-skills`: every non-empty line of every old file is in the new file (a line-multiset check), except the eight "Summary of the flow" lines of `crypto-ict-swing-trading` (the lead-in and its seven steps), which are the new Procedure with a `Needs:` suffix (and "as described above" now "as described under Exits"), and one line of `crypto-trading`: its intro sentence now ends with a full stop, where the old one ended with a colon that led into the Terms list. `job-search`, the deliberate differences (all intended; the wording is in the commits):
+- **C4, no rule lost.** The script compares every sentence of the old `SKILL.md` (`9eb75ae`) with the new files. `job-application`, `flight-deal-monitoring` and `lost-or-stolen-item-finder`: every old sentence is found in the new files with the same words (after whitespace, heading and list markers are normalised; the script does not compare layout). In `job-application` the three safety rules above are in the new `SKILL.md` as well, as items of the "Never" list (verb form changed, same meaning), and the old copies stay in the references. `raw-text-to-bitwarden-csv-converter`: one ("To do so:", the lead-in of the list that became the Procedure); step 5 also names Handling sensitive input, so the rule holds before delivery. `traderton-skills`: every non-empty line of every old file is in the new file (a line-multiset check), except the eight "Summary of the flow" lines of `crypto-ict-swing-trading` (the lead-in and its seven steps), which are the new Procedure with a `Needs:` suffix (and "as described above" now "as described under Exits", decision J15), and one line of `crypto-trading`: its intro sentence now ends with a full stop, where the old one ended with a colon that led into the Terms list. `job-search`, the deliberate differences (all intended; the wording is in the commits):
 
   | Old text | New text |
   |----------|----------|

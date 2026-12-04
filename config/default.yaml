@@ -773,6 +773,9 @@ agentRuntime:
   skillRead:
     maxHeadings: 200                   # most headings listed per read; the rest are not listed and the result says so (ceiling 1000)
     headingMaxChars: 120               # most characters of one heading's text; a cut is marked with an ellipsis (min 20, ceiling 500)
+  # How long set_focus_skill and update_my_prompt wait for the broker's reply to one request (min 1, ceiling 60).
+  # Other broker-waiting tools (connections, bots, peer messages) still use their own module constants.
+  brokerReplyTimeoutSeconds: 15
 # Market intelligence — always-on discovery coordinator and monitor.
 # Controls the background market intelligence subsystem that wakes agents
 # when market conditions match their registered watches.

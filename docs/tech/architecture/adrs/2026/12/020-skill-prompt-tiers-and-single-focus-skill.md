@@ -1,7 +1,7 @@
 # ADR 020: Skill prompt tiers, one focus skill per agent
 
 **Date:** 2026-12-04
-**Status:** Accepted (owner, 2026-12-04). Revised the same day: no prompt size bound, no outline of oversized skills, no creator warning, no stable-prefix work, and tool-usage moves last with the owner's permission. Not yet implemented.
+**Status:** Accepted (owner, 2026-12-04). Revised the same day: no prompt size bound, no outline of oversized skills, no creator warning, no stable-prefix work, and tool-usage moves last with the owner's permission. Partially implemented (plans 001 to 004; plan 005 awaiting the owner; plan 006 not started).
 **Amends:** [ADR 017](../10/017-uniform-skills-sh-skills-and-mcp-tool-discovery.md) §2:
 - "Built-in `system/*` skills remain injected in full" no longer holds. Only harness skills and the focus skill are inlined.
 - "A loaded skill stays in the prompt for the rest of the session" no longer holds. Reading a skill puts it into the run's history, not into the system prompt.
@@ -107,6 +107,8 @@ Tool names, parameters, limits and call examples could move out of skill bodies 
 ### 7. Limits are operator config
 
 The `read_skill` page size is a runtime policy budget in operator config (`config/default.yaml` `defaultBudgets` and the runtime profiles in `packages/domain/src/config/schema.ts`), with a ceiling like the existing budgets. No literals in code.
+
+**Amendment (2026-12-04, plan 004 S3):** the `read_skill` page size reuses `agentRuntime.tools.files.readDefaultChars` (capped at `readMaxChars`), the page size of `read_file_lines`, instead of a new `defaultBudgets` entry. That is operator config with a ceiling and no literal in code, so it meets this section's requirement. The heading list of a read has its own bounded keys, `agentRuntime.skillRead` (`maxHeadings`, `headingMaxChars`). The status of this ADR stays Accepted.
 
 ## Alternatives considered
 
