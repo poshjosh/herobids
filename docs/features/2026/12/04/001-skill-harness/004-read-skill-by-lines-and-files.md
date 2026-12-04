@@ -186,7 +186,7 @@ Each phase ships on its own and leaves the system working (invariant 7).
 
 ### 7.2 Live checks (H4), on the running system
 
-Boundary on 8080, `WEB_PORT=8090 EXTRA_COMPOSE_FILES="-f docker/xstack.override.yml" scripts/shell/run/build-and-run.sh` (it rebuilds the agent image; never `reset-and-run.sh`). The external `job-search` skill with its folder is installed from GitHub (the owner pushed the skills commits on 2026-12-04; the stack uses `herobids-agent:latest`, no local-skills image). A fresh `AGENT_NAME` per test agent, `anthropic/claude-haiku-5.5`.
+Boundary on 8080, `WEB_PORT=8090 EXTRA_COMPOSE_FILES="-f docker/xstack.override.yml" scripts/shell/run/build-and-run.sh` (it rebuilds the agent image; never `reset-and-run.sh`). The external `job-search` skill with its folder is installed from GitHub (the owner pushed the skills commits on 2026-12-04, later `origin/main` = `0fc06d5` in `openaidom-skills` and `2cdb637` in `traderton-skills`; the stack uses `herobids-agent:latest`, no local-skills image). A fresh `AGENT_NAME` per test agent, `anthropic/claude-haiku-5.5`.
 
 | Route | What |
 |-------|------|

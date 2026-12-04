@@ -3,7 +3,7 @@
 **Status:** tracked in [000-roadmap.md](./000-roadmap.md) (plan 005); not recorded here. Written in full on 2026-12-04, before the skill text was changed (roadmap 5.1 step 3).
 **Implements:** the authoring rules in [skill-authoring.md](../../../../../tech/agents/skill-authoring.md#what-this-means-for-authors) for the skills we publish, and [ADR 020](../../../../../tech/architecture/adrs/2026/12/020-skill-prompt-tiers-and-single-focus-skill.md) §2 ("the focus skill is the hub that tells the agent when to read the others") and §4 (reading by lines, files and headings).
 **Depends on:** [003](./003-focus-skill-and-index.md) (the focus skill is inlined, other skills are index lines), [004](./004-read-skill-by-lines-and-files.md) (`read_skill` reads lines, headings and `references/*.md`). Plan 001 Phase 4 already added `metadata.requires` to these skills; this plan changes their text, not their requirements.
-**Repositories touched:** `openaidom-skills` and `traderton-skills` (local commits only, nothing pushed, roadmap 5.3), and in herobids documents and the evaluator only. **No herobids runtime change.**
+**Repositories touched:** `openaidom-skills` and `traderton-skills` (commits were local when written; the owner pushed them on 2026-12-04, except the wording-fix commit `760505d`, local until pushed again; the executing agent pushed nothing, roadmap 5.3), and in herobids documents and the evaluator only. **No herobids runtime change.**
 
 ## 1. Goal
 
@@ -17,7 +17,7 @@ The roadmap's check for plan 005 (its section 6, H7), unchanged, and the stub's 
 
 The H7 text above, including its token clause (eval T5), is the owner's (OD-7, roadmap section 7). This plan does not redefine H7.
 
-**Owner decision on eval T5 (2026-12-04), recorded here and in the report:** the executing agent does not decide T5. It reports the figures before and after (system prompt characters, mean total prompt tokens per run, mean fresh input per run, tokens per model call, model calls per run, the columns of roadmap 8.2) for the baseline and every row, so the owner can judge. H7 counts as met by this unit when eval P5, eval D1, eval D7 and eval CO1 PASS and the figures are delivered; the report says which parts PASS and what the owner must decide.
+**Owner decision on eval T5 (2026-12-04), recorded here and in the report:** the executing agent does not decide T5. It reports the figures before and after (system prompt characters, mean total prompt tokens per run, mean fresh input per run, tokens per model call, model calls per run, the columns of roadmap 8.2) for the baseline and every row, so the owner can judge. H7 counts as met by this unit when eval P5, eval D1, eval D7 and eval CO1 PASS and the figures are delivered; the report says which parts PASS and what the owner must decide. **Answered 2026-12-04 (OD-7, roadmap section 7): option D, tokens are reported figures only, so the token clause is satisfied by reporting; this is an owner-approved interpretation and the H7 text is unchanged.**
 
 **Plan-specific additions** (they do not replace or weaken H7):
 
@@ -34,7 +34,7 @@ The H7 text above, including its token clause (eval T5), is the owner's (OD-7, r
 - Herobids runtime changes (the plan 003 and 004 behaviour is used as it is).
 - New skill behaviour. The text of each rule is kept; it moves, is numbered, or is made explicit and ordered. The exceptions are listed in section 9 and each one is something H7 needs.
 - Editing the evaluator's D1, D7, CO1 or P5 definitions (only the P2 markers and file list may follow moved text).
-- Changing ADR 020 (the "every page repeats the heading list" question is answered with numbers only, section 11; the owner decides).
+- Changing ADR 020 (the "every page repeats the heading list" question is answered with numbers only, section 11; the owner decided to keep it, OD-10).
 - Pushing any commit (roadmap 5.3).
 - Tool usage in tool descriptions (plan 006).
 - Rewriting the trading rules of `traderton-skills`: those are reordered and headed, not reworded.
@@ -135,7 +135,7 @@ Descriptions are within 300 characters already or are shortened to fit. CHANGELO
 
 ## 6. Phases
 
-Each phase leaves the skills working (invariant 7). Nothing is pushed.
+Each phase leaves the skills working (invariant 7). The executing agent pushed nothing (the owner pushed later, section 11).
 
 ### Phase 1: `job-search`
 
@@ -144,7 +144,7 @@ Each phase leaves the skills working (invariant 7). Nothing is pushed.
 
 ### Phase 2: the other openaidom skills, README, CHANGELOG, local commits
 
-- **Exit:** the same C4 script for each skill; descriptions at most 300 characters; commits in `openaidom-skills`, local only.
+- **Exit:** the same C4 script for each skill; descriptions at most 300 characters; commits in `openaidom-skills` (local when made; pushed by the owner later).
 
 ### Phase 3: `traderton-skills`
 
@@ -175,7 +175,7 @@ Each phase leaves the skills working (invariant 7). Nothing is pushed.
 | The model still skips a step (it did in every earlier evaluation). | The text is the only lever in this plan; the three rules are first in the procedure, name the failed case, and are repeated once in the guide that holds them. Up to three evaluations; the result is reported as it is. |
 | A moved reference is not read, and a rule in it is lost to the agent. | Only text used at a known time moves (configure on first start, reports at report time); the privacy and approval sentences stay inlined (section 5.1, `### Permissions`). |
 | The evaluator's P2 or D checks miss the new text. | The three markers are kept word for word; two files are added to P2's existence list. D1, D7, CO1 and P5 are not edited. |
-| Unpushed skills cannot be tested by real agents. | The local-skills image; the owner decides when to push (roadmap 5.3). |
+| Unpushed skills cannot be tested by real agents. | The local-skills image; the owner decides when to push (roadmap 5.3). The owner pushed on 2026-12-04. |
 | `job-application` and the other skills are changed without an evaluation. | Only structure changes; the C4 script proves the text is kept; the plan says so. |
 | A wording fix changes the model's behaviour on the interval in later rows. | Recorded (J3); the row says the confounder was removed in this row. |
 
@@ -192,7 +192,7 @@ Each phase leaves the skills working (invariant 7). Nothing is pushed.
 | J7 | **The ledger rule also covers vetting requests** (`discovering-sources.md`). | Eval D7 counts every source, query and page request; a vetting request is one. Without it the guide and the check disagree. | Yes |
 | J8 | **Other skills: structure only.** Text kept, moved or numbered; descriptions rewritten. | "Keep behaviour unchanged except what H7 needs." The C4 script is the proof. | Yes |
 | J9 | **`traderton-skills`: reorder and head, no rewording.** | Trading text is authored there and `herobids` must not restate it; `terms` move last so the procedure and rules come first. | Yes |
-| J10 | **No ADR change; the repeated heading list is reported, not changed.** | Owner decision pending (roadmap section 10, unit 004). Numbers are in section 11. | n/a |
+| J10 | **No ADR change; the repeated heading list is reported, not changed.** | The owner decided to keep it (OD-10, 2026-12-04). Numbers are in section 11. | n/a |
 | J11 | **The rollout guide's dark-ship rule does not apply,** as for plans 001 to 004: it covers runtime placement and capabilities; skill text is data in another repository. | n/a | n/a |
 | J12 | **Two rules at the top of the Procedure, plus an example entry (added after evaluation 1).** The saved-state read and the request rule are stated once at the top in short sentences, again in step 1 and step 4 where they apply. | Evaluation 1: the rules sat inside long step paragraphs and the first search of a run was recorded after the request (D7) and two runs read only tasks and the index (CO1). The duplication breaks "one copy of each fact" for skill text on purpose: a model skipped the rule where it was said once. Step 1 also says to read the records from storage even when the prompt shows them (the prompt's `## Agent Memory` copy was cut at about 2,100 characters) and to decide what is due from them, not from the clock. | Yes |
 | J13 | **The run allowance floor is spelled out, with a third rule (added after evaluation 2).** "Half of `<search-interval>`, but never less than 1 minute and never more than 30 minutes: 1 minute for an interval of 1 minute, 15 minutes for 30 minutes, 30 minutes for 1 hour or more." Third rule: a run that ends after seconds with work pending is incomplete. | Evaluation 2: the model recorded "a run's time allowance is 30s (half of 1 minute, max 30 min)" in its index, ended every run after 9 to 27 seconds, and never built the source list in 4 runs. The old text ("at least 1 and at most 30 minutes") has the same meaning; the unit was missing from the floor. Same family as J3. | Yes |
@@ -208,9 +208,9 @@ Each phase leaves the skills working (invariant 7). Nothing is pushed.
 
 ## 11. Results
 
-Run on 2026-12-04. Nothing is pushed: `openaidom-skills` `origin/main` is still `9eb75ae` and `traderton-skills` `origin/main` still `2fea524`.
+Run on 2026-12-04. The commits were local when the work was done and measured. **Afterwards the owner pushed both repositories** (`openaidom-skills` `origin/main` = `0fc06d5`, `traderton-skills` `origin/main` = `2cdb637`, checked with `git fetch` and `git log`). The `job-search` wording fixes (section "Wording fixes after the evaluations" below) are one local commit, `openaidom-skills` `760505d`, until the owner pushes them again.
 
-### Commits (local only)
+### Commits (local when made; pushed by the owner on 2026-12-04)
 
 | Repository | Commit | What |
 |------------|--------|------|
@@ -222,8 +222,8 @@ Run on 2026-12-04. Nothing is pushed: `openaidom-skills` `origin/main` is still 
 | | `99f4623` | job-search: run allowance floor, use-the-run's-time rule, reference files by workspace path (after evaluation 2) |
 | `traderton-skills` | `afb6d4e` | crypto-trading, crypto-ict-swing-trading: procedure first, headed sections |
 | | `f052479` | title headings for crypto-bot-management and crypto-risk-monitoring, ai4trade "Each run" first, CHANGELOG |
-| `openaidom-skills` (after evaluation 3) | `0fc06d5` | job-application and raw-text-to-bitwarden-csv-converter: the safety rules are also kept in the inlined guide, reference files are named by workspace path, the README shows the current descriptions. Local only. |
-| `traderton-skills` (after evaluation 3) | `2cdb637` | crypto-trading: the intro sentence ends with a full stop, not a colon, before the Procedure. Local only. |
+| `openaidom-skills` (after evaluation 3) | `0fc06d5` | job-application and raw-text-to-bitwarden-csv-converter: the safety rules are also kept in the inlined guide, reference files are named by workspace path, the README shows the current descriptions. Pushed by the owner. |
+| `traderton-skills` (after evaluation 3) | `2cdb637` | crypto-trading: the intro sentence ends with a full stop, not a colon, before the Procedure. Pushed by the owner. |
 
 `0fc06d5` and `2cdb637` came after evaluation 3 (which ran `99f4623`) and were checked statically only (the C4 sentence comparison and the heading scan); no agent ran them. They do not touch `job-search`, so the evaluation 3 result is unaffected.
 
@@ -286,12 +286,16 @@ Three evaluations, the cap. A fresh agent each time. The text of `job-search/SKI
 | Plan 005 evaluation 2 `6bbc4623` | 51,171 | 119,677 | 35,458 | 31.7k to 37.1k | 6 / 3 / 3 / 2 |
 | **Plan 005 evaluation 3 `316003cb` (final text)** | **54,734** | **463,386** | **97,813** | **37.9k to 43.7k** | **10 / 8 / 17 / 9** |
 
-Notes: the plan 005 system prompt figures are from the tick 5 prompt (the agent was still running when it was read), so they include more saved memory (5,983 characters in evaluation 3, 4,579 in plan 003 evaluation 2); without memory evaluation 3 is 48,751 characters. The focus block grew from 22,245 to 25,296 characters (body 24,608; old body 21,664). **Eval T5 ("input tokens per judge run below the baseline") is not met on any figure.** The runs do work now (more calls, long page reads in the history), and the baseline agent had no tools. Evaluation 2 is the lowest because it did almost nothing. Which figure is the comparison is the owner's decision (roadmap section 10, unit 0).
+Notes: the plan 005 system prompt figures are from the tick 5 prompt (the agent was still running when it was read), so they include more saved memory (5,983 characters in evaluation 3, 4,579 in plan 003 evaluation 2); without memory evaluation 3 is 48,751 characters. The focus block grew from 22,245 to 25,296 characters (body 24,608; old body 21,664). **Eval T5 ("input tokens per judge run below the baseline") is not met on any figure.** The runs do work now (more calls, long page reads in the history), and the baseline agent had no tools. Evaluation 2 is the lowest because it did almost nothing. The owner decided which figure counts (OD-7, roadmap section 7): tokens are reported, not a threshold.
 
 ### What PASSES and what the owner decides
 
 - **PASS (one observation, evaluation 3):** eval P5, eval D1, eval D7 (with one retry exception), eval CO1 (under the evaluator's definition; the step-1 read list was partly followed).
-- **Owner decides:** (1) eval T5, above the baseline on every figure; (2) whether the one-evaluation result is enough for H7 or a repeat is wanted, on a held-out scenario (the evaluation cap was reached); (3) pushing the skills commits (roadmap 5.3); (4) the repeated heading list: numbers below.
+- **Owner decided (2026-12-04, roadmap section 7):** (1) eval T5, OD-7 option D: tokens are reported figures only, so H7's token clause is satisfied by the figures above, and system prompt characters against the pre-roadmap agent's 60.7k are now about 54.7k, roughly 10% lower (option B, reported alongside); (2) OD-9: one passing evaluation is accepted for now, and the owner evaluates manually on staging (the caveat above stays); (3) the skills commits are pushed; (4) OD-10: keep the repeated heading list, ADR 020 §4 unchanged (numbers below). OD-8 (the stopped agent that kept ticking) is handled by the owner separately and is outside this plan.
+
+### Wording fixes after the evaluations (local commit `760505d`, not pushed, NOT re-evaluated)
+
+A review of the evaluated `job-search` text found four wording problems. They are fixed in `openaidom-skills` `760505d` (one commit on top of `0fc06d5`), with no new rules: (1) the Procedure intro said steps 1 and 7 apply to every run, but step 7 is after each search or report; (2) step 1.4 said to decide what is due "not from the clock", which conflicted with the Configuration guide, and now compares saved due times with the current time from the run status; (3) every page read (source pages, search queries, listing validation fetches, `robots.txt`) has a `planned` ledger entry saved before it and updated after, in the top rule, step 4 and the Ledger guide (a validation's result is also on the job record); (4) "the continuity index" is "your saved progress index", and the discovery guide is read in every run that does source work (a later run does not share context), with `discoveryGuideReadAt` replaced at each read. Checked statically only: a sentence-level comparison with `origin/main` (only these differences), the worker's `parseSkillFrontmatter` and `readSkillRequirements` (`metadata.requires` intact, description 236 characters, at most `agentRuntime.skillIndex.descriptionMaxChars` 300), the heading list, and the evaluator markers. **No agent ran this text and no evaluation is planned from this roadmap** (the budget is used; the owner evaluates manually on staging). The commit is local until the owner pushes it again.
 
 ### The repeated heading list (numbers only, no ADR change)
 

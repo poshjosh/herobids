@@ -198,7 +198,7 @@ Each phase ships on its own and leaves the system working (invariant 7). Phases 
 
 ### 7.2 Live checks (H3, H4), on the running system
 
-Boundary on 8080 first, rebuild with `build-and-run.sh` (it rebuilds the agent image), a fresh `AGENT_NAME` per test agent. The skills repositories' `metadata.requires` commits are not pushed, so a check that needs an external skill's requirements uses `build-local-skills-agent-image.sh build` then `apply` (and `restore` afterwards).
+Boundary on 8080 first, rebuild with `build-and-run.sh` (it rebuilds the agent image), a fresh `AGENT_NAME` per test agent. The skills repositories' `metadata.requires` commits were not pushed when this was written; the owner pushed them on 2026-12-04 (`origin/main` is now `0fc06d5` in `openaidom-skills` and `2cdb637` in `traderton-skills`), so a check that needs an external skill's requirements installs from GitHub. `build-local-skills-agent-image.sh build` then `apply` (and `restore` afterwards) is for skills commits that are not pushed (today only `openaidom-skills` `760505d`).
 
 Agent A (creator-set): created through the API with two capability skills, `focusSkillId` the second. Agent B (default): created through the API with the same skills and no focus. Evidence per step: `GET /agents/:id`, the saved system prompt (`agent:prompt:<id>`), the tool results (`agent.tool.result` and the agent log), and the visible tool list in the prompt.
 
