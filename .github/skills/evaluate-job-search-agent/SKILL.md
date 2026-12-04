@@ -14,7 +14,7 @@ Use `evaluate-agent` for trading agents. This skill is for job-search agents and
 
 - After a test run of a job-search agent on a rebuilt image or a new skill commit.
 - To compare a run with the builtin baseline below or with an earlier evaluation folder.
-- To validate a specific change: the long-running-task stop rule, the job-search Step 3 frontier sweep and run time allowance, the source list and keyed ledger, `references/discovering-sources.md`, the `openaidom/job-search/` key prefix, `references/finding-and-validating-listings.md`, the `make_http_request` paging and web cache, the continuation guard, or the clearer `provider.invalid_tool_args` message.
+- To validate a specific change: the long-running-task stop rule, the job-search Step 4 frontier sweep and run time allowance, the source list and keyed ledger, `references/discovering-sources.md`, the `openaidom/job-search/` key prefix, `references/finding-and-validating-listings.md`, the `make_http_request` paging and web cache, the continuation guard, or the clearer `provider.invalid_tool_args` message.
 
 ## When Not to Use
 
@@ -89,7 +89,7 @@ Without it a test of old code looks like a failed change.
 | Check | Evidence |
 |-------|----------|
 | P1 Skill commit | `workspace/skills-lock.json` lists `job-search` at the pushed `openaidom-skills` commit you expect (`git -C <openaidom-skills> log origin/main -1`); the installed `SKILL.md` equals `git show <commit>:skills/job-search/SKILL.md`. On a local stack whose agent image installs from a local checkout instead of GitHub (see roadmap section 2.4 and plan 001 section 14: `scripts/shell/run/build-local-skills-agent-image.sh`), the expected commit is the local checkout's `HEAD`, not `origin/main`; say so in the report |
-| P2 Skill markers | Installed `SKILL.md` contains "Before searching, read", "The search is complete when every frontier entry", "### Ledger" and `openaidom/job-search/`; `references/finding-and-validating-listings.md`, and `references/discovering-sources.md` exist in the workspace |
+| P2 Skill markers | Installed `SKILL.md` contains "Before searching, read", "The search is complete when every frontier entry", "### Ledger" and `openaidom/job-search/`; `references/finding-and-validating-listings.md`, and `references/discovering-sources.md` exist in the workspace. From the plan 005 layout on (the Procedure first), `SKILL.md` also contains "### 1. Load saved state", "Request rule" and `discoveryGuideReadAt`, and `references/configure.md` and `references/reports.md` exist; an earlier skill commit has none of these, so say which layout was tested rather than failing P2 for them |
 | P3 long-running-task text | Resolved `long-running-task` instructions contain "Do as many units as you can until a stop condition is met" and "when a run must stop" |
 | P4 Image age | `docker image inspect herobids-agent:latest --format '{{.Created}}'` is later than the commits you are testing (the tool changes live in the agent image) |
 | P5 Skills present | Resolved skills include `long-running-task` and `job-search`. PASS if `long-running-task` is assigned, by any route (selected by the user, added at run time with `add_skills`, or assigned by the platform for the skill's `metadata.requires` with `agent_skills.assignment_source = 'dependency'`). Record a finding if the source is not `dependency` on an agent created with only `job-search` (the requirement was not resolved), and note any `broker.timeout` on an `add_skills` call |
@@ -258,7 +258,7 @@ Write `<output-folder>/REPORT.md`:
    | Change | Checks |
    |--------|--------|
    | long-running-task stop rule and "do as many units as you can" | L2, L5, L6, L9 |
-   | job-search Step 3 frontier sweep and run time allowance | L5, L9, S16, D9, D10 |
+   | job-search Step 4 frontier sweep and run time allowance | L5, L9, S16, D9, D10 |
    | Source list, discovery reference and local sources | P1, P2, D1 to D6 |
    | Keyed ledger and reason codes | S10, D7 |
    | `openaidom/job-search/` key prefix | S4 |
