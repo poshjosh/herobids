@@ -608,6 +608,16 @@ describe('AgentRuntimePolicySchema', () => {
     expect(parse({ descriptionMaxChars: 1001 }).success).toBe(false);
     expect(parse({ descriptionMaxChars: 39 }).success).toBe(false);
   });
+  it('defaults the read_skill heading limits and keeps them within their ceilings', () => {
+    const parse = (skillRead?: unknown) => AgentRuntimePolicySchema.safeParse({ defaultBudgets: REQUIRED_RUNTIME_BUDGETS, llm: {}, ...(skillRead === undefined ? {} : { skillRead }) });
+    expect(parse().success && parse().data?.skillRead).toEqual({ maxHeadings: 200, headingMaxChars: 120 });
+    expect(parse({ maxHeadings: 1000, headingMaxChars: 500 }).success).toBe(true);
+    expect(parse({ maxHeadings: 1, headingMaxChars: 20 }).success).toBe(true);
+    expect(parse({ maxHeadings: 1001 }).success).toBe(false);
+    expect(parse({ maxHeadings: 0 }).success).toBe(false);
+    expect(parse({ headingMaxChars: 501 }).success).toBe(false);
+    expect(parse({ headingMaxChars: 19 }).success).toBe(false);
+  });
   it('rejects reminders when minRepeatIntervalMs exceeds maxRepeatIntervalMs', () => {
     const result = AgentRuntimePolicySchema.safeParse({
       defaultBudgets: REQUIRED_RUNTIME_BUDGETS,

@@ -1,7 +1,9 @@
 import {
   FileToolsConfigSchema,
+  SkillReadConfigSchema,
   WebCacheConfigSchema,
   type FileToolsConfig,
+  type SkillReadConfig,
   type WebCacheConfig,
 } from '@herobids/domain';
 import { z } from 'zod';
@@ -18,6 +20,7 @@ const QuotaEnvSchema = z.coerce.number().int().min(1);
 interface RuntimeConfigShape {
   tools?: { files?: unknown; webAccess?: { webCache?: unknown } };
   sandboxDefaults?: unknown;
+  skillRead?: unknown;
 }
 
 interface Memo<T> {
@@ -27,6 +30,7 @@ interface Memo<T> {
 
 let filesMemo: Memo<FileToolsConfig> | undefined;
 let cacheMemo: Memo<WebCacheConfig> | undefined;
+let skillReadMemo: Memo<SkillReadConfig> | undefined;
 
 /**
  * Parse AGENT_RUNTIME_CONFIG_JSON (injected by the worker). Evaluated at call time so
@@ -49,6 +53,15 @@ export function getFileToolLimits(): FileToolsConfig {
   if (filesMemo && filesMemo.raw === raw) return filesMemo.value;
   const value = FileToolsConfigSchema.parse(readRuntimeConfig(raw).tools?.files);
   filesMemo = { raw, value };
+  return value;
+}
+
+/** Effective heading limits of `read_skill` (`agentRuntime.skillRead`). Defaults come from `SkillReadConfigSchema`. */
+export function getSkillReadLimits(): SkillReadConfig {
+  const raw = process.env['AGENT_RUNTIME_CONFIG_JSON'];
+  if (skillReadMemo && skillReadMemo.raw === raw) return skillReadMemo.value;
+  const value = SkillReadConfigSchema.parse(readRuntimeConfig(raw).skillRead ?? {});
+  skillReadMemo = { raw, value };
   return value;
 }
 

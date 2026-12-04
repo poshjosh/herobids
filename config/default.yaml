@@ -769,6 +769,10 @@ agentRuntime:
     brokerTimeoutSeconds: 15           # how long start-up or add_skills waits for the broker to confirm one assignment (ceiling 60)
   skillIndex:
     descriptionMaxChars: 300           # most characters of a skill's description on its line of the prompt's skill index; a cut is marked with an ellipsis (min 40, ceiling 1000)
+  # read_skill returns the headings of what it reads. A page of lines uses tools.files (readDefaultChars, capped at readMaxChars).
+  skillRead:
+    maxHeadings: 200                   # most headings listed per read; the rest are not listed and the result says so (ceiling 1000)
+    headingMaxChars: 120               # most characters of one heading's text; a cut is marked with an ellipsis (min 20, ceiling 500)
 # Market intelligence — always-on discovery coordinator and monitor.
 # Controls the background market intelligence subsystem that wakes agents
 # when market conditions match their registered watches.

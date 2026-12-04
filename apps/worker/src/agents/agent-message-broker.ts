@@ -37,16 +37,16 @@ import {
   checkFocusChoice,
   describeFocusChoiceError,
   FOCUS_CONFLICT_ERROR_CODE,
+  CREATOR_FOCUS_PROTECTED_ERROR_CODE,
   lookupSkillClass,
-  resolveFocus,
 } from '@herobids/domain';
 import type { ConversationService, NotificationClass, PeerMessagingService, PeerSendResult } from '@herobids/domain';
 import type { OutboundAttachmentPort, OutboundDeliveryStatus, OutboundFile, ChatOutboundBody, StagedOutboundCopies } from '@herobids/domain';
-import type { AgentRepository, ConnectionOwnershipRepository, Database, DatabaseTransaction } from '@herobids/db';
+import type { AgentRepository, ConnectionOwnershipRepository, Database, DatabaseTransaction, SkillAssignmentResolution } from '@herobids/db';
 import type { NotificationDispatchEvent, NotificationDispatchOutcome } from '../notifications/notification-dispatcher.js';
 import type { UpdatePromptPayload, UpdatePromptResult, SetFocusSkillPayload, SetFocusSkillResult, FocusCandidate, Result, DomainError } from '@herobids/domain';
-import { eq, inArray } from 'drizzle-orm';
-import { agents, agentSkills, skills, users, resolveSkillAssignmentsForUser, syncAgentSkillAssignments, setRequirementsResolvedForInTx, setStoredFocusInTx } from '@herobids/db';
+import { asc, eq, inArray } from 'drizzle-orm';
+import { agents, agentSkills, skills, users, resolveSkillAssignmentsForUser, syncAgentSkillAssignments, setRequirementsResolvedForInTx, setStoredFocusInTx, CreatorFocusRemovalError } from '@herobids/db';
 import { randomUUID, randomBytes } from 'node:crypto';
 import type { ChatDelivery, ChatDeliveryResult } from '../alerting/chat-delivery.js';
 import type { EmailClient } from '../alerting/email-client.js';
@@ -65,14 +65,26 @@ import { AGENT_USER_MESSAGE_TYPE } from '../tick-gate-state.js';
 const logger = createLogger('agent-message-broker');
 /** Thrown inside a transaction when the skill to focus is not assigned, so the transaction rolls back. */
 class FocusNotAssignedError extends Error {}
-/** A PostgreSQL unique violation (23505), directly or as the cause of a wrapped query error. */
-function isUniqueViolation(err: unknown): boolean {
+/** Whether a PostgreSQL error with this SQLSTATE is the error or the cause of the wrapped query error. */
+function hasSqlState(err: unknown, sqlState: string): boolean {
   let current: unknown = err;
   for (let depth = 0; depth < 3 && typeof current === 'object' && current !== null; depth++) {
-    if ((current as { code?: unknown }).code === '23505') return true;
+    if ((current as { code?: unknown }).code === sqlState) return true;
     current = (current as { cause?: unknown }).cause;
   }
   return false;
+}
+/** A PostgreSQL unique violation (23505): two focus writes for one agent met at the one-focus index. */
+export function isUniqueViolation(err: unknown): boolean {
+  return hasSqlState(err, '23505');
+}
+/** A PostgreSQL deadlock (40P01): PostgreSQL rolled this transaction back to end a lock cycle. */
+export function isDeadlock(err: unknown): boolean {
+  return hasSqlState(err, '40P01');
+}
+/** A focus write that lost a race (unique violation or deadlock victim) and is safe to retry. */
+export function isFocusWriteConflict(err: unknown): boolean {
+  return isUniqueViolation(err) || isDeadlock(err);
 }
 
 /** Brokered send_message rate limit: max messages per agent per minute. */
@@ -1400,6 +1412,23 @@ export class AgentMessageBroker {
     });
   }
 
+  /** Refuses a removal of the creator-set focus skill: the agent has to ask its creator. */
+  private async replyCreatorFocusProtected(
+    db: Database,
+    skillId: string,
+    publishReply: (result: Parameters<InstanceEventPublisher['publishSkillsReply']>[1]) => Promise<void>,
+  ): Promise<void> {
+    const slug = (await this.lookupSlugsForIds(db, [skillId])).get(skillId) ?? skillId;
+    await publishReply({
+      status: 'error',
+      action: 'remove',
+      skillIds: [],
+      warnings: [],
+      error: `"${slug}" is the focus skill your creator chose, so you cannot remove it. Ask your creator to remove it or to choose another focus skill (for example with send_message).`,
+      errorCode: CREATOR_FOCUS_PROTECTED_ERROR_CODE,
+    });
+  }
+
   private async handleSkillRemove(
     agentId: string,
     payload: ManageAgentSkillsPayload,
@@ -1416,10 +1445,18 @@ export class AgentMessageBroker {
 
     // 2. Load current agent skill assignments
     const existingRows = await db
-      .select({ skillId: agentSkills.skillId })
+      .select({ skillId: agentSkills.skillId, focusSource: agentSkills.focusSource })
       .from(agentSkills)
       .where(eq(agentSkills.agentId, agentId));
     const existingSkillIds = new Set(existingRows.map((r) => r.skillId));
+
+    // The creator's focus skill is not the agent's to drop (ADR 020 §2, plan 003 §10). A user removes it through the
+    // API, which also removes the focus; the agent has to ask the creator.
+    const creatorFocusSkillId = existingRows.find((row) => row.focusSource === 'creator')?.skillId;
+    if (creatorFocusSkillId !== undefined && payload.skillIds.includes(creatorFocusSkillId)) {
+      await this.replyCreatorFocusProtected(db, creatorFocusSkillId, publishReply);
+      return;
+    }
 
     // 3. Validate requested skillIds — collect warnings for not-assigned (use slugs for diagnostics)
     const toRemove: string[] = [];
@@ -1444,6 +1481,7 @@ export class AgentMessageBroker {
     // 4. Compute remaining skills and re-resolve assignments
     const removeSet = new Set(toRemove);
     const remainingSkillIds = [...existingSkillIds].filter((id) => !removeSet.has(id));
+    let assignmentsToStore: SkillAssignmentResolution[];
 
     if (remainingSkillIds.length > 0) {
       // Load user for entitlement check
@@ -1499,10 +1537,22 @@ export class AgentMessageBroker {
         return;
       }
 
-      await syncAgentSkillAssignments(db, agentId, agent.userId, resolution.assignments!, 'agent_self');
+      assignmentsToStore = resolution.assignments!;
     } else {
       // All skills removed — sync with empty assignments
-      await syncAgentSkillAssignments(db, agentId, agent.userId, [], 'agent_self');
+      assignmentsToStore = [];
+    }
+
+    // The creator-focus check above read the rows without a lock. The sync checks again on locked rows, so a creator
+    // focus stored since then (a PATCH) is honoured and not removed by this write.
+    try {
+      await syncAgentSkillAssignments(db, agentId, agent.userId, assignmentsToStore, 'agent_self', { protectCreatorFocus: true });
+    } catch (err) {
+      if (err instanceof CreatorFocusRemovalError) {
+        await this.replyCreatorFocusProtected(db, err.skillId, publishReply);
+        return;
+      }
+      throw err;
     }
 
     // 5. Publish success reply
@@ -1563,8 +1613,8 @@ export class AgentMessageBroker {
         await publishReply({ status: 'error', error: describeFocusChoiceError('focus.not_assigned'), errorCode: 'focus.not_assigned' });
         return;
       }
-      if (isUniqueViolation(err)) {
-        // Two focus writes for one agent met at the one-focus index; the loser is safe to retry.
+      if (isFocusWriteConflict(err)) {
+        // Two focus writes for one agent met (at the one-focus index, or in a lock cycle); the loser is safe to retry.
         await publishReply({ status: 'error', error: 'Another focus change for this agent was in progress. Try again.', errorCode: FOCUS_CONFLICT_ERROR_CODE });
         return;
       }
@@ -1638,20 +1688,33 @@ export class AgentMessageBroker {
         await publishReply({ status: 'error', error: describeFocusChoiceError(check.code), errorCode: check.code });
         return;
       }
-      const current = resolveFocus(candidates);
-      if (current?.source === 'creator') {
-        await publishReply({ status: 'ok', scope: 'run', skillId: payload.skillId, focus: { skillId: current.skillId, source: 'creator' } });
+      // The scope is decided inside the transaction, on rows it has locked: a creator focus the user stored since the
+      // candidates above were read (a PATCH that is still committing waits for this lock, or is waited for) is never replaced.
+      const creatorFocusSkillId = await this.db.transaction(async (tx) => {
+        const rows = await tx
+          .select({ skillId: agentSkills.skillId, focusSource: agentSkills.focusSource })
+          .from(agentSkills)
+          .where(eq(agentSkills.agentId, agentId))
+          // The same order as syncAgentSkillAssignmentsInTx, so two writers lock the rows in one order.
+          .orderBy(asc(agentSkills.orderIndex))
+          .for('update');
+        const creatorRow = rows.find((row) => row.focusSource === 'creator');
+        if (creatorRow) return creatorRow.skillId;
+        await this.storeFocusOrThrow(tx, agentId, payload.skillId, 'agent');
+        return null;
+      });
+      if (creatorFocusSkillId !== null) {
+        await publishReply({ status: 'ok', scope: 'run', skillId: payload.skillId, focus: { skillId: creatorFocusSkillId, source: 'creator' } });
         return;
       }
-      await this.db.transaction((tx) => this.storeFocusOrThrow(tx, agentId, payload.skillId, 'agent'));
       await publishReply({ status: 'ok', scope: 'persistent', skillId: payload.skillId, focus: { skillId: payload.skillId, source: 'agent' } });
     } catch (err) {
       if (err instanceof FocusNotAssignedError) {
         await publishReply({ status: 'error', error: describeFocusChoiceError('focus.not_assigned'), errorCode: 'focus.not_assigned' });
         return;
       }
-      if (isUniqueViolation(err)) {
-        // Two focus writes for one agent met at the one-focus index; the loser is safe to retry.
+      if (isFocusWriteConflict(err)) {
+        // Two focus writes for one agent met (at the one-focus index, or in a lock cycle); the loser is safe to retry.
         await publishReply({ status: 'error', error: 'Another focus change for this agent was in progress. Try again.', errorCode: FOCUS_CONFLICT_ERROR_CODE });
         return;
       }

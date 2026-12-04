@@ -58,7 +58,7 @@ vi.mock('@herobids/db', async (importOriginal) => {
 });
 
 // Import the mocked functions so we can configure per-test behavior
-import { resolveSkillAssignmentsForUser, syncAgentSkillAssignments, setRequirementsResolvedForInTx } from '@herobids/db';
+import { CreatorFocusRemovalError, resolveSkillAssignmentsForUser, syncAgentSkillAssignments, setRequirementsResolvedForInTx } from '@herobids/db';
 
 function makeEnvelope(overrides: Record<string, unknown> = {}) {
   return {
@@ -2945,6 +2945,7 @@ describe('handleManageAgentSkills — handler logic', () => {
         'user-1',
         expect.any(Array),
         'agent_self',
+        { protectCreatorFocus: true },
       );
       expect((eventPublisher as any).publishSkillsReply).toHaveBeenCalledWith(
         'req-remove-1',
@@ -3070,6 +3071,7 @@ describe('handleManageAgentSkills — handler logic', () => {
         'user-1',
         [{ skillId: 'analytics', skillRevisionId: 'rev-2' }],
         'agent_self',
+        { protectCreatorFocus: true },
       );
       expect((eventPublisher as any).publishSkillsReply).toHaveBeenCalledWith(
         'req-remove-partial',
@@ -3320,7 +3322,7 @@ describe('handleManageAgentSkills — slug enrichment', () => {
    * Callers define the exact call sequence via the `callSequence` array.
    */
   function makeRemoveDbMockWithSlugs(
-    callSequence: Array<{ type: 'agentSkills'; data: Array<{ skillId: string }> }
+    callSequence: Array<{ type: 'agentSkills'; data: Array<{ skillId: string; focusSource?: string | null }> }
       | { type: 'slugLookup'; data: Array<{ id: string; slug: string }> }
       | { type: 'users'; data: Array<Record<string, unknown>> }>,
   ) {
@@ -3670,6 +3672,94 @@ describe('handleManageAgentSkills — slug enrichment', () => {
           warnings: ['nonexistent-skill'],
         }),
       );
+    });
+  });
+
+  // ── handleSkillRemove: the creator's focus skill ─────────────────────────
+
+  describe('remove action — creator-set focus skill', () => {
+    function brokerFor(db: unknown, eventPublisher: InstanceEventPublisher) {
+      const agentRepo = mockAgentRepo();
+      agentRepo.getAgent.mockResolvedValue({ id: 'agent-123', userId: 'user-1', status: 'active' });
+      return new AgentMessageBroker(
+        {} as any,
+        agentRepo as any,
+        mockDecisionHandler(),
+        mockSessionManager(),
+        eventPublisher,
+        undefined, undefined, undefined, undefined, undefined, undefined,
+        db as any,
+      );
+    }
+
+    it('refuses to remove the skill the creator chose as focus, names the slug and writes nothing', async () => {
+      const eventPublisher = makeSkillsEventPublisher();
+      const db = makeRemoveDbMockWithSlugs([
+        { type: 'agentSkills', data: [{ skillId: 'skill-focus', focusSource: 'creator' }, { skillId: 'skill-other', focusSource: null }] },
+        { type: 'slugLookup', data: [{ id: 'skill-focus', slug: 'community/research' }] },
+      ]);
+      const result = await brokerFor(db, eventPublisher).processInbound(makeSkillsEnvelope({
+        payload: { action: 'remove', skillIds: ['skill-other', 'skill-focus'], requestMessageId: 'req-focus-1' },
+      }));
+      expect(result.accepted).toBe(true);
+      expect((eventPublisher as any).publishSkillsReply).toHaveBeenCalledWith('req-focus-1', expect.objectContaining({
+        status: 'error',
+        action: 'remove',
+        skillIds: [],
+        errorCode: 'focus.creator_protected',
+        error: expect.stringMatching(/community\/research.*creator.*send_message/s),
+      }));
+      expect(syncAgentSkillAssignmentsMock).not.toHaveBeenCalled();
+    });
+
+    it('removes a skill that is not the creator focus, and an agent-set focus', async () => {
+      const eventPublisher = makeSkillsEventPublisher();
+      resolveSkillAssignmentsMock.mockResolvedValue({ assignments: [{ skillId: 'skill-focus', skillRevisionId: 'rev-1' }] });
+      const db = makeRemoveDbMockWithSlugs([
+        { type: 'agentSkills', data: [{ skillId: 'skill-focus', focusSource: 'creator' }, { skillId: 'skill-agent', focusSource: null }] },
+        { type: 'users', data: [{ planId: 'plan-free', isAdmin: false }] },
+      ]);
+      await brokerFor(db, eventPublisher).processInbound(makeSkillsEnvelope({
+        payload: { action: 'remove', skillIds: ['skill-agent'], requestMessageId: 'req-focus-2' },
+      }));
+      expect((eventPublisher as any).publishSkillsReply).toHaveBeenCalledWith('req-focus-2', expect.objectContaining({ status: 'ok', action: 'remove', skillIds: ['skill-agent'] }));
+      expect(syncAgentSkillAssignmentsMock).toHaveBeenCalled();
+    });
+
+    it('refuses when the write finds a creator focus that was stored after the first read, and names its slug', async () => {
+      const eventPublisher = makeSkillsEventPublisher();
+      resolveSkillAssignmentsMock.mockResolvedValue({ assignments: [{ skillId: 'skill-other', skillRevisionId: 'rev-1' }] });
+      syncAgentSkillAssignmentsMock.mockRejectedValueOnce(new CreatorFocusRemovalError('skill-focus'));
+      const db = makeRemoveDbMockWithSlugs([
+        { type: 'agentSkills', data: [{ skillId: 'skill-focus', focusSource: null }, { skillId: 'skill-other', focusSource: null }] },
+        { type: 'users', data: [{ planId: 'plan-free', isAdmin: false }] },
+        { type: 'slugLookup', data: [{ id: 'skill-focus', slug: 'community/research' }] },
+      ]);
+      await brokerFor(db, eventPublisher).processInbound(makeSkillsEnvelope({
+        payload: { action: 'remove', skillIds: ['skill-focus'], requestMessageId: 'req-focus-race' },
+      }));
+      expect(syncAgentSkillAssignmentsMock).toHaveBeenCalledWith(db, 'agent-123', 'user-1', expect.any(Array), 'agent_self', { protectCreatorFocus: true });
+      expect((eventPublisher as any).publishSkillsReply).toHaveBeenCalledWith('req-focus-race', expect.objectContaining({
+        status: 'error',
+        action: 'remove',
+        skillIds: [],
+        errorCode: 'focus.creator_protected',
+        error: expect.stringContaining('community/research'),
+      }));
+    });
+
+    it('falls back to the skill id in the message when the slug lookup finds nothing', async () => {
+      const eventPublisher = makeSkillsEventPublisher();
+      const db = makeRemoveDbMockWithSlugs([
+        { type: 'agentSkills', data: [{ skillId: 'skill-focus', focusSource: 'creator' }] },
+      ]);
+      await brokerFor(db, eventPublisher).processInbound(makeSkillsEnvelope({
+        payload: { action: 'remove', skillIds: ['skill-focus'], requestMessageId: 'req-focus-3' },
+      }));
+      expect((eventPublisher as any).publishSkillsReply).toHaveBeenCalledWith('req-focus-3', expect.objectContaining({
+        errorCode: 'focus.creator_protected',
+        error: expect.stringContaining('"skill-focus"'),
+      }));
     });
   });
 

@@ -20,7 +20,7 @@ The kind is derived from the `skills` row: `source_ref` set means external; othe
 
 [ADR 020](../architecture/adrs/2026/12/020-skill-prompt-tiers-and-single-focus-skill.md) sets the rules below.
 
-> **Status:** the prompt tiers, the focus skill, the skill index and `read_skill` for every skill are implemented ([plan 003](../../features/2026/12/04/001-skill-harness/003-focus-skill-and-index.md)). Reading by lines and files, the restructure of skill content and moving tool usage into tool descriptions are not ([plans 004 to 006](../../features/2026/12/04/001-skill-harness/000-roadmap.md)): until then `read_skill` returns a whole skill, and system skill bodies still carry tool usage text. ADR 020 stays "Accepted" until the roadmap's last step.
+> **Status:** the prompt tiers, the focus skill, the skill index and `read_skill` for every skill, by lines, files and headings, are implemented ([plan 003](../../features/2026/12/04/001-skill-harness/003-focus-skill-and-index.md), [plan 004](../../features/2026/12/04/001-skill-harness/004-read-skill-by-lines-and-files.md)). The restructure of skill content and moving tool usage into tool descriptions are not ([plans 005 and 006](../../features/2026/12/04/001-skill-harness/000-roadmap.md)): system skill bodies still carry tool usage text. ADR 020 stays "Accepted" until the roadmap's last step.
 
 | Tier | Which skills | What the agent sees in its system prompt |
 |------|--------------|------------------------------------------|
@@ -33,25 +33,28 @@ How the focus is chosen and changed:
 - If the creator did not pick one, the default is the first assigned capability skill by order. Skills the platform assigned automatically (`dependency`) and skills the agent added itself (`agent_self`) are excluded. The default is computed, never stored.
 - The focus is stored on the skill's assignment (`agent_skills.focus_source`, `creator` or `agent`), at most one per agent. A save of the skill list that does not mention it keeps it. Removing the focus skill removes the stored focus, and the default rule applies again.
 - The agent can call `set_focus_skill`. If the creator set the focus, the change lasts for the current run only: nothing is stored and the next run starts with the creator's choice again. Otherwise the change is stored and the prompt shows it from the next run. The result is a durable tool result that carries the new skill's instructions and the scope.
-- A creator-approved job change (`update_my_prompt` with `focusSkill`) stores a new creator focus together with the new goal, in one transaction. The broker cannot check that the user asked for it, and an agent can also remove a creator-focus skill, add it again and set it as its own focus. The creator's focus is therefore a default the agent honours, not a guarantee the platform enforces. See plan 003 section 10.
+- A creator-approved job change (`update_my_prompt` with `focusSkill`) stores a new creator focus together with the new goal, in one transaction. The agent cannot remove the skill that holds a creator-set focus: the broker refuses `remove_skills` for it (`focus.creator_protected`) and the agent has to ask its creator. A user's removal (API or form) is not affected and removes the focus with the skill. **Accepted limit:** the broker cannot check that the user asked for an `update_my_prompt` with `focusSkill`, so an agent can replace the creator's focus that way; the tool description says to use it only when the user asks. See plan 003 section 10.
 - Goal text never decides the focus.
 - Focus never changes which tools are visible.
 - An agent that has children, and holds `system/child-agent-management` without it being the focus, gets a `## Child Agents` block in its runtime context that tells it to check on them at the start of each run, because the skill's own text is not in its prompt.
 
 The skill part of the prompt, in order: the harness skills, a `## Skills` index, `## Focus Skill: <name>`, then `## Your Job`. An index line is `` - `<ref>`: <name>. <description> `` with, in brackets, a status (`unavailable: ...`, `no ready <family> connection yet`) and the requirement words a system skill provides. For an external skill, plan 001's requirement lines follow on indented lines. The description is cut at `agentRuntime.skillIndex.descriptionMaxChars` (default 300, ceiling 1000) and a cut ends with an ellipsis, so write the point of the skill first.
 
-The agent reads everything else on demand with `read_skill`:
-- **Implemented (plan 003):** `read_skill({ ref, refresh? })` returns the whole instructions of any skill the agent holds (system, user or external, harness included). A read lasts for the run and is not added to the system prompt. A second read of the same skill in the same run returns `alreadyRead: true` instead of a second copy, unless `refresh: true`.
-- **Planned (plan 004):** reading a file in the skill folder such as `references/*.md`, and whole lines with `startLine`, `limit` and `nextLine`.
-- **Planned (plan 004):** every read also returns the file's headings with their line numbers. A section is the lines from a heading (one to six `#` and a space, outside code fences) up to the next heading of the same or a higher level, read by passing the heading's line number as `startLine`.
+The agent reads everything else on demand with `read_skill({ ref, file?, startLine?, limit?, refresh? })`:
+- **Any skill the agent holds** (system, user or external, harness included). A read lasts for the run and is not added to the system prompt.
+- **Pages of whole lines.** The result has `content`, `startLine`, `endLine`, `totalLines` and `nextLine`. The agent passes `nextLine` back as `startLine` until it is null, so a skill is read to its end. A page is at most `agentRuntime.tools.files.readDefaultChars` characters (50,000 by default), the same limit as `read_file_lines`. The line numbers are those of the text the prompt shows: for an external skill, `SKILL.md` without its frontmatter.
+- **A file in the skill folder.** An external skill's folder is installed with it, so `file: "references/<name>.md"` reads a reference file the same way. `file` stays inside the folder: a path with `..`, an absolute path and a symlink that leaves the folder are refused, and only text files up to `tools.files.maxFileBytes` are read. System and user skills have only their text, no files.
+- **One section.** Every result lists the file's headings: `{ line, level, text, endLine }`. A heading is a line of one to six `#` and a space, at the start of the line and outside a fenced code block (backtick or tilde fence). `endLine` is the last line of its section, which runs up to the next heading of the same or a higher level. The agent reads the section with `startLine: line` and `limit: endLine - line + 1`. Setext headings (an underline of `=` or `-`) and indented `#` are not headings. The list holds at most `agentRuntime.skillRead.maxHeadings` entries (200 by default) and each text at most `headingMaxChars` (120): a longer list or text is cut and marked.
+- **A repeat is a pointer.** The same request twice in a run (same skill, file, `startLine` and `limit`) returns `alreadyRead: true` instead of a second copy, unless `refresh: true`. Another page or section is a new read.
+- **A name is not a ref.** A ref the agent does not hold gets `skill.not_assigned` with the list of refs it does hold.
 
 ### What this means for authors
 
 - **The description is what most agents see.** For most agents your skill is one index line, so the description must say what the skill does and when to read it. Keep it to one or two sentences.
 - **Write the focus skill as a hub.** It should say which other skills or capabilities it relies on, and at which step to read them. The agent has one focus; everything else is reached from it.
 - **Put the procedure first.** Start with a short, numbered procedure. Each step names the reference file or section it needs. Put detailed rules in `references/` or in later sections, not in the opening section.
-- **Use clear headings.** Once plan 004 lands, `read_skill` lists headings with their line numbers, and they are how the agent finds the section it needs.
-- **A long skill costs reads.** The focus skill is inlined whatever its size, and other skills are read with `read_skill`. A long skill means more reading the agent may skip.
+- **Use clear headings.** `read_skill` lists the headings of what it reads with their line numbers and the end of each section, and they are how the agent finds the section it needs. Use `#` headings (not underlines), keep a heading on one short line, and do not put a `#` heading inside an indented block that is not fenced. A `# comment` inside a fenced code block is safe.
+- **A long skill costs reads.** The focus skill is inlined whatever its size, and other skills are read with `read_skill`. A long skill means more reading the agent may skip. Every page of a read repeats the file's heading list (about 70 characters per heading), so many headings and many small pages cost more than one page; keep a skill's headings to the ones that locate a section (the largest published skill has 23).
 - **Name needs, not platform skills (external skills).** An external skill must run on any platform, so it cannot name `system/*` skills. Describe the capability in prose, and also declare it in `metadata.requires` with the words in [skill-requirements.md](./skill-requirements.md). The platform assigns the skills that provide them.
 
 ## Markdown skills
@@ -135,7 +138,7 @@ The class is the optional `skillClass` field of `SkillDefinition`, set in code a
 ## External skills
 
 - Content lives in the skill's repository. Herobids stores only the assignment, name and description (ADR 017 §1).
-- The full folder is installed at every agent start. `references/`, `scripts/` and `assets/` are readable with `read_skill({ ref, file })` or the file tools.
+- The full folder is installed at every agent start. Text files in `references/`, `scripts/` and `assets/` are readable with `read_skill({ ref, file })` (by lines, with their headings) or the file tools. Name the file with a path relative to the skill folder, for example `references/discovering-sources.md`, and say in the skill text which section of which file a step needs.
 - For skills we publish (`openaidom-skills`, `traderton-skills`), follow [What this means for authors](#what-this-means-for-authors).
 - A skill declares what it needs from the platform in `metadata.requires`. The vocabulary, how a requirement is resolved and the `agentRuntime.skillRequirements` keys are in [skill-requirements.md](./skill-requirements.md).
 

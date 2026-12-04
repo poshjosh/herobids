@@ -62,7 +62,7 @@ describe('load_skill', () => {
     const data = result.data as Record<string, unknown>;
     expect(data.available).toBe(true);
     expect(data.added).toBe(true);
-    expect(String(data.instructions)).toContain('BODY LINE ONE');
+    expect(String(data.content)).toContain('BODY LINE ONE');
   });
 
   it('skips the add when the skill is already assigned and only loads the body', async () => {
@@ -94,14 +94,14 @@ describe('load_skill', () => {
     assigned = true;
     const ctx = makeCtx();
     const first = await loadSkillTool.execute({ ref: REF }, ctx);
-    expect(String((first.data as Record<string, unknown>).instructions)).toContain('BODY LINE ONE');
+    expect(String((first.data as Record<string, unknown>).content)).toContain('BODY LINE ONE');
 
     const second = await loadSkillTool.execute({ ref: REF }, ctx);
     expect(second.success).toBe(true);
     const data = second.data as Record<string, unknown>;
     expect(data.alreadyRead).toBe(true);
     expect(data.added).toBe(false);
-    expect(data).not.toHaveProperty('instructions');
+    expect(data).not.toHaveProperty('content');
     expect(addExecute).not.toHaveBeenCalled();
   });
 
@@ -118,7 +118,7 @@ describe('load_skill', () => {
     const result = await loadSkillTool.execute({ ref: REF, refresh: true }, ctx);
     const data = result.data as Record<string, unknown>;
     expect(data).not.toHaveProperty('alreadyRead');
-    expect(String(data.instructions)).toContain('UPDATED BODY');
+    expect(String(data.content)).toContain('UPDATED BODY');
   });
 
   it('reads a system skill the agent holds, without adding it again', async () => {
@@ -126,7 +126,7 @@ describe('load_skill', () => {
     expect(result.success).toBe(true);
     expect(addExecute).not.toHaveBeenCalled();
     const data = result.data as Record<string, unknown>;
-    expect(data.instructions).toBe('PROGRAMMING BODY');
+    expect(data.content).toBe('PROGRAMMING BODY');
     expect(data.added).toBe(false);
   });
 

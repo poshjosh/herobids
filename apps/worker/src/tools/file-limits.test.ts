@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { getFileToolLimits, getWebCacheConfig, getWorkspaceQuotaBytes } from './file-limits.js';
+import { getFileToolLimits, getSkillReadLimits, getWebCacheConfig, getWorkspaceQuotaBytes } from './file-limits.js';
 
 const MIB = 1024 * 1024;
 
@@ -61,5 +61,14 @@ describe('file limits reader', () => {
     expect(getWorkspaceQuotaBytes()).toBe(100 * MIB);
     process.env['AGENT_WORKSPACE_QUOTA_MB'] = 'abc';
     expect(getWorkspaceQuotaBytes()).toBe(100 * MIB);
+  });
+
+  it('reads the read_skill heading limits and falls back to the schema defaults', () => {
+    delete process.env['AGENT_RUNTIME_CONFIG_JSON'];
+    expect(getSkillReadLimits()).toEqual({ maxHeadings: 200, headingMaxChars: 120 });
+    process.env['AGENT_RUNTIME_CONFIG_JSON'] = JSON.stringify({ skillRead: { maxHeadings: 7 } });
+    expect(getSkillReadLimits()).toEqual({ maxHeadings: 7, headingMaxChars: 120 });
+    process.env['AGENT_RUNTIME_CONFIG_JSON'] = 'not json';
+    expect(getSkillReadLimits().maxHeadings).toBe(200);
   });
 });

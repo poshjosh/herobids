@@ -3,9 +3,11 @@
 
 import type { AssignedSkillView, ToolContext } from '@herobids/domain';
 import { normalizeSourceRefToSlug } from '@herobids/db';
+import { dirname } from 'node:path';
 import { getWorkspacePaths } from './workspace.js';
 import { readInstalledSkillBody, stripFrontmatter } from '../external-skill-startup.js';
-import { activateExternalSkill, npxSkillsCliInstaller } from './skills.js';
+import { activateExternalSkill, installedSkillMdPath, npxSkillsCliInstaller } from './skills.js';
+import { resolveSkillFile, type SkillFileResolution } from './skill-files.js';
 
 /**
  * The ref the prompt shows for a skill and `read_skill` takes: an external skill's source ref, else its slug (system
@@ -79,4 +81,30 @@ export async function readSkillBody(skill: AssignedSkillView, ctx: ToolContext):
     };
   }
   return { available: true, body: result.body };
+}
+
+export type SkillFileRead =
+  | { status: 'ready'; absolutePath: string }
+  | { status: 'unavailable'; reason: string }
+  | { status: 'refused'; error: string; errorCode: string };
+
+/**
+ * A file in an external skill's folder (`references/x.md`), resolved to a readable real path. The skill is made
+ * available first (installed if missing). A system or user skill has no folder, so any file is refused.
+ */
+export async function readSkillFile(skill: AssignedSkillView, ctx: ToolContext, file: string): Promise<SkillFileRead> {
+  if (skill.sourceRef === undefined) {
+    return {
+      status: 'refused',
+      errorCode: 'skill.no_files',
+      error: `"${skillRefOf(skill)}" is a ${skill.slug?.startsWith('system/') ? 'system' : 'user'} skill: it has only its instructions and no files. Read it without "file".`,
+    };
+  }
+  const body = await readSkillBody(skill, ctx);
+  if (!body.available) return { status: 'unavailable', reason: body.reason };
+  const ref = normalizeSourceRefToSlug(skill.sourceRef);
+  const folder = dirname(installedSkillMdPath(getWorkspacePaths(ctx.agentId).root, ref));
+  const resolved: SkillFileResolution = await resolveSkillFile(folder, file);
+  if (!resolved.ok) return { status: 'refused', error: resolved.error, errorCode: resolved.errorCode };
+  return { status: 'ready', absolutePath: resolved.absolutePath };
 }

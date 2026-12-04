@@ -60,6 +60,14 @@ describe('BASE_SKILL', () => {
     expect(BASE_SKILL.requiredTools).toContain('read_skill');
   });
 
+  it('instructions say how read_skill pages, finds a section by its heading and reads a file (plan 004)', () => {
+    const text = BASE_SKILL.instructions;
+    expect(text).toContain('nextLine');
+    expect(text).toContain('endLine');
+    expect(text).toContain('startLine');
+    expect(text).toContain('limit');
+    expect(text).toContain('references/<name>.md');
+  });
   it('instructions mention add by slug and drop by slug', () => {
     expect(BASE_SKILL.instructions).toContain('add skills by slug');
     expect(BASE_SKILL.instructions).toContain('drop skills by slug');

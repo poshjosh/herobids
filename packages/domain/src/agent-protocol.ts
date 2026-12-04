@@ -292,6 +292,9 @@ export type UpdatePromptResult = z.infer<typeof UpdatePromptResultSchema>;
 
 /** Error code of a focus write that lost a race with another focus write on the same agent. Retrying is safe. */
 export const FOCUS_CONFLICT_ERROR_CODE = 'focus.conflict';
+
+/** Error code of an agent's `remove_skills` that names the skill its creator set as the focus (ADR 020 §2). */
+export const CREATOR_FOCUS_PROTECTED_ERROR_CODE = 'focus.creator_protected';
 /** Brokered focus switch (`set_focus_skill`): the agent asks to make one of its skills the focus. */
 export const SetFocusSkillPayloadSchema = z.object({
   skillId: z.string().min(1).max(SKILL_REF_MAX_LENGTH),

@@ -1612,6 +1612,19 @@ export const SkillIndexConfigSchema = z.object({
 });
 export type SkillIndexConfig = z.infer<typeof SkillIndexConfigSchema>;
 
+/**
+ * The heading list `read_skill` returns with every read (ADR 020 §4, plan 004). Heading text comes from skill files of
+ * third-party repositories (untrusted), so the list and each entry are bounded. The page size is not here: a page of
+ * whole lines reuses `agentRuntime.tools.files` (`readDefaultChars`, capped at `readMaxChars`).
+ */
+export const SkillReadConfigSchema = z.object({
+  /** Most headings listed per read; the rest are not listed (a marker says so). */
+  maxHeadings: z.number().int().min(1).max(1000).default(200),
+  /** Most characters of one heading's text in the list; a cut is marked with an ellipsis. */
+  headingMaxChars: z.number().int().min(20).max(500).default(120),
+});
+export type SkillReadConfig = z.infer<typeof SkillReadConfigSchema>;
+
 export const AgentRuntimeConfigSchema = z.object({
   failureBackoff: z.object({
     backoffThreshold: z.number().int().min(1).default(3),
@@ -1875,6 +1888,7 @@ export const AgentRuntimeConfigSchema = z.object({
   }).default({}),
   skillRequirements: SkillRequirementsConfigSchema.default({}),
   skillIndex: SkillIndexConfigSchema.default({}),
+  skillRead: SkillReadConfigSchema.default({}),
 });
 
 export const AgentRuntimePolicySchema = AgentRuntimeConfigSchema.extend({

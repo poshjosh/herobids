@@ -5,7 +5,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import {
   countCodePoints,
   readCharPage,
+  linesOfText,
   readLinePage,
+  readLinePageFrom,
   sliceCodePoints,
   streamLines,
 } from './file-text.js';
@@ -171,5 +173,79 @@ describe('file text readers', () => {
     // Generous bound: the scan is normally tens of milliseconds.
     expect(elapsedMs).toBeLessThan(5_000);
     console.info(`file-text benchmark: 10 MiB readCharPage scan took ${elapsedMs} ms`);
+  });
+});
+
+describe('line pages over in-memory text (plan 004)', () => {
+  const collect = async (text: string, options: { startLine: number; limit?: number; maxChars: number }) => {
+    const seen: number[] = [];
+    const page = await readLinePageFrom(linesOfText(text), { ...options, onLine: (line) => { seen.push(line.number); } });
+    return { page, seen };
+  };
+
+  it('yields the same lines as streamLines: terminators kept, no empty final line', async () => {
+    const text = 'a\r\nb\n\nc';
+    const lines = [...linesOfText(text)];
+    expect(lines.map((line) => line.text)).toEqual(['a\r\n', 'b\n', '\n', 'c']);
+    expect(lines.map((line) => line.startOffset)).toEqual([0, 3, 5, 6]);
+    expect([...linesOfText('x\n')].map((line) => line.text)).toEqual(['x\n']);
+    expect([...linesOfText('')]).toEqual([]);
+  });
+
+  it('pages to the end and the pages add up to the text', async () => {
+    const text = Array.from({ length: 10 }, (_, i) => `line ${i + 1}\n`).join('');
+    let startLine = 1;
+    let rebuilt = '';
+    let pages = 0;
+    for (;;) {
+      const { page } = await collect(text, { startLine, maxChars: 25 });
+      rebuilt += page.content;
+      pages++;
+      if (page.nextLine === null) break;
+      startLine = page.nextLine;
+    }
+    expect(rebuilt).toBe(text);
+    expect(pages).toBeGreaterThan(1);
+  });
+
+  it('stops after limit lines and points at the next one', async () => {
+    const { page } = await collect('a\nb\nc\nd\n', { startLine: 2, limit: 2, maxChars: 1000 });
+    expect(page.content).toBe('b\nc\n');
+    expect(page.endLine).toBe(3);
+    expect(page.nextLine).toBe(4);
+    expect(page.totalLines).toBe(4);
+  });
+
+  it('never splits a line: it stops before the line that does not fit', async () => {
+    const { page } = await collect('aaaa\nbbbb\ncccc\n', { startLine: 1, maxChars: 11 });
+    expect(page.content).toBe('aaaa\nbbbb\n');
+    expect(page.nextLine).toBe(3);
+    expect(page.lineCut).toBe(false);
+  });
+
+  it('cuts a first line longer than the cap and continues at the next line', async () => {
+    const { page } = await collect(`${'x'.repeat(30)}\nshort\n`, { startLine: 1, maxChars: 10 });
+    expect(page.content).toBe('x'.repeat(10));
+    expect(page.lineCut).toBe(true);
+    expect(page.nextLine).toBe(2);
+  });
+
+  it('has no next line after a cut last line', async () => {
+    const { page } = await collect('x'.repeat(30), { startLine: 1, maxChars: 10 });
+    expect(page.lineCut).toBe(true);
+    expect(page.nextLine).toBeNull();
+  });
+
+  it('returns nothing past the end and still counts the lines', async () => {
+    const { page } = await collect('a\nb\n', { startLine: 9, maxChars: 100 });
+    expect(page.content).toBe('');
+    expect(page.endLine).toBeNull();
+    expect(page.totalLines).toBe(2);
+    expect(page.nextLine).toBeNull();
+  });
+
+  it('shows every line to onLine exactly once, in order, including lines outside the page', async () => {
+    const { seen } = await collect('a\nb\nc\nd\n', { startLine: 2, limit: 1, maxChars: 100 });
+    expect(seen).toEqual([1, 2, 3, 4]);
   });
 });

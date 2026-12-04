@@ -172,6 +172,26 @@ export interface LinePageOptions {
   limit?: number;
   /** Character cap in code points. */
   maxChars: number;
+  /** Called once for every line of the text, in order, including lines outside the page. */
+  onLine?: (line: LineInfo) => void;
+}
+
+/** The lines of an in-memory text, with the same rules as {@link streamLines}. */
+export function* linesOfText(text: string): Generator<LineInfo> {
+  let number = 0;
+  let offset = 0;
+  let start = 0;
+  const emit = (lineText: string): LineInfo => {
+    const length = countCodePoints(lineText);
+    const info: LineInfo = { number: ++number, text: lineText, startOffset: offset, length };
+    offset += length;
+    return info;
+  };
+  for (let newline = text.indexOf('\n'); newline !== -1; newline = text.indexOf('\n', start)) {
+    yield emit(text.slice(start, newline + 1));
+    start = newline + 1;
+  }
+  if (start < text.length) yield emit(text.slice(start));
 }
 
 /**
@@ -180,7 +200,15 @@ export interface LinePageOptions {
  * scanned to the end so `totalLines` is exact.
  */
 export async function readLinePage(absolutePath: string, options: LinePageOptions): Promise<LinePage> {
-  const { startLine, limit, maxChars } = options;
+  return readLinePageFrom(streamLines(absolutePath), options);
+}
+
+/** {@link readLinePage} over any source of lines (a file stream, or {@link linesOfText}). */
+export async function readLinePageFrom(
+  lines: AsyncIterable<LineInfo> | Iterable<LineInfo>,
+  options: LinePageOptions,
+): Promise<LinePage> {
+  const { startLine, limit, maxChars, onLine } = options;
   const parts: string[] = [];
   let usedChars = 0;
   let included = 0;
@@ -191,8 +219,9 @@ export async function readLinePage(absolutePath: string, options: LinePageOption
   let lineCut = false;
   let lineStartOffset: number | undefined;
 
-  for await (const line of streamLines(absolutePath)) {
+  for await (const line of lines) {
     totalLines = line.number;
+    onLine?.(line);
     if (line.number < startLine) continue;
     if (stopped) continue;
 

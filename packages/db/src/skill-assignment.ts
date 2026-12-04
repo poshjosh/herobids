@@ -179,6 +179,20 @@ export interface SyncAssignmentOptions {
    * other. The id must be one of the assignments.
    */
   focusSkillId?: string | null;
+  /**
+   * Refuse, with {@link CreatorFocusRemovalError}, a replace that drops the creator-set focus skill. The check runs on
+   * the agent's rows read with a lock (in `orderIndex` order, as `set_focus_skill` locks them), so a creator focus that
+   * a concurrent write stored is seen, not missed. For a write by the agent: a user's own removal leaves this off.
+   */
+  protectCreatorFocus?: boolean;
+}
+
+/** A replace would drop the skill the creator chose as focus (see {@link SyncAssignmentOptions.protectCreatorFocus}). */
+export class CreatorFocusRemovalError extends Error {
+  constructor(readonly skillId: string) {
+    super(`Skill ${skillId} is the creator's focus and cannot be removed`);
+    this.name = 'CreatorFocusRemovalError';
+  }
 }
 
 /**
@@ -198,13 +212,20 @@ export async function syncAgentSkillAssignmentsInTx(
   options: SyncAssignmentOptions = {},
 ): Promise<void> {
   const now = new Date();
-  const existingRows = await tx.select({
+  const existingQuery = tx.select({
     skillId: agentSkills.skillId,
     skillRevisionId: agentSkills.skillRevisionId,
-  }).from(agentSkills).where(eq(agentSkills.agentId, agentId));
+    focusSource: agentSkills.focusSource,
+  }).from(agentSkills).where(eq(agentSkills.agentId, agentId)).orderBy(agentSkills.orderIndex);
+  const existingRows = options.protectCreatorFocus ? await existingQuery.for('update') : await existingQuery;
 
   const existingBySkillId = new Map(existingRows.map((row) => [row.skillId, row.skillRevisionId] as const));
   const nextSkillIds = assignments.map((assignment) => assignment.skillId);
+
+  if (options.protectCreatorFocus) {
+    const dropped = existingRows.find((row) => row.focusSource === 'creator' && !nextSkillIds.includes(row.skillId));
+    if (dropped) throw new CreatorFocusRemovalError(dropped.skillId);
+  }
 
   if (nextSkillIds.length === 0) {
     await tx.delete(agentSkills).where(eq(agentSkills.agentId, agentId));

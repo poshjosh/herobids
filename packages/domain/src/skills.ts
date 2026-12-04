@@ -127,7 +127,7 @@ Use reminders for repeating work. You can:
 
 Use skills to gain additional capabilities/expertise. Your prompt shows the skills you hold in three ways: harness skills and your focus skill in full, and every other skill as one line in the "Skills" index. If you have a task but are not sure how to accomplish it, read a skill from the index, or search for and add skills related to the task:
 - Use \`list_skills\` to see what skills you currently have. Skills are identified by their slug (e.g. system/programming).
-- Use \`read_skill\` to read the full instructions of any skill you hold, with the ref shown in the index (a slug such as system/web-access, or an external ref such as owner/repo/skill). Read a skill that is only a line in the index before you rely on it, with the exact ref the index shows. Do not read a skill that is already shown in full in your prompt (harness skills and your focus skill): it is already there. What you read stays in this run only, so read it again in a later run when you need it.
+- Use \`read_skill\` to read any skill you hold, with the ref shown in the index (a slug such as system/web-access, or an external ref such as owner/repo/skill). It returns a page of whole lines: call it again with startLine set to nextLine until nextLine is null. Every result lists the headings of what you read, each with its line and the endLine of its section; to read one section, pass its line as startLine and endLine - line + 1 as limit. Pass file (for example references/<name>.md) to read a file in the folder of an external skill. Read a skill that is only a line in the index before you rely on it, with the exact ref the index shows. Do not read a skill that is already shown in full in your prompt (harness skills and your focus skill): it is already there. What you read stays in this run only, so read it again in a later run when you need it.
 - Use \`set_focus_skill\` to make another skill you hold your focus skill and get its instructions. If your creator chose your focus skill, the change lasts for this run only and your next run starts with the creator's choice again. Otherwise the change lasts. It never changes which tools you have.
 - When your user changes your job and the skill that should lead it, use \`update_my_prompt\` with \`focusSkill\` to change both. The skill then becomes your creator's choice.
 - Use \`search_skills\` to find skills by keyword. It searches both the system skills/platform catalog and external skills.
@@ -190,6 +190,9 @@ Communicating with users:
 
 /** Longest skill reference (slug, source ref or id) a request may name. A bound on input, not a policy. */
 export const SKILL_REF_MAX_LENGTH = 200;
+
+/** Longest `file` path `read_skill` accepts, relative to the skill folder. A bound on input, not a policy. */
+export const SKILL_FILE_MAX_LENGTH = 300;
 /** Id of the user-only children skill. See {@link USER_ONLY_SKILL_IDS}. */
 export const CHILD_AGENT_MANAGEMENT_SKILL_ID = 'child-agent-management';
 

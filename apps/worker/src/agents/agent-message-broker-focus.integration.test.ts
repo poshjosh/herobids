@@ -1,6 +1,7 @@
 /**
  * The broker's focus skill handlers (plan 003, ADR 020 §2) against a real Postgres: `set_focus_skill` decides the scope
- * from the stored focus, and `update_my_prompt` can set the creator's focus with the new goal.
+ * from the stored focus, `update_my_prompt` can set the creator's focus with the new goal, and an agent's
+ * `remove_skills` cannot drop the skill its creator chose as focus (plan 004 owner decision).
  *
  * Runs in a scratch database it creates and drops, and only against a local Postgres (DATABASE_URL on localhost).
  * Skipped otherwise.
@@ -18,6 +19,8 @@ import { AgentMessageBroker } from './agent-message-broker.js';
 import type { InstanceEventPublisher } from './instance-event-publisher.js';
 
 const BASE_URL = localDatabaseUrl();
+
+type SkillsReply = Parameters<InstanceEventPublisher['publishSkillsReply']>[1];
 
 function envelope(type: string, payload: Record<string, unknown>): Record<string, unknown> {
   return {
@@ -42,6 +45,7 @@ describe.skipIf(!BASE_URL)('focus skill broker handlers (integration)', () => {
   let broker: AgentMessageBroker;
   const publishSetFocusSkillReply = vi.fn<(id: string, result: SetFocusSkillResult) => Promise<void>>(async () => undefined);
   const publishUpdatePromptReply = vi.fn<(id: string, result: UpdatePromptResult) => Promise<void>>(async () => undefined);
+  const publishSkillsReply = vi.fn<(id: string, result: SkillsReply) => Promise<void>>(async () => undefined);
   const updateAgent = vi.fn(async () => undefined);
 
   beforeAll(async () => {
@@ -82,7 +86,7 @@ describe.skipIf(!BASE_URL)('focus skill broker handlers (integration)', () => {
       agentRepo,
       {} as never,
       {} as never,
-      { publishSetFocusSkillReply, publishUpdatePromptReply } as unknown as InstanceEventPublisher,
+      { publishSetFocusSkillReply, publishUpdatePromptReply, publishSkillsReply } as unknown as InstanceEventPublisher,
       undefined, undefined, undefined, undefined, undefined, undefined,
       db,
     );
@@ -152,6 +156,84 @@ describe.skipIf(!BASE_URL)('focus skill broker handlers (integration)', () => {
       await broker.processInbound(envelope('agent.set_focus_skill', { skillId: b.skillId, requestMessageId: 'req-6b' }));
       expect(publishSetFocusSkillReply).toHaveBeenLastCalledWith('req-6b', expect.objectContaining({ scope: 'run', focus: { skillId: a.skillId, source: 'creator' } }));
       expect(await stored()).toEqual([{ skillId: a.skillId, source: 'creator' }]);
+    });
+
+    it('keeps a creator focus that is stored while the switch is in flight (the user\'s write commits first)', async () => {
+      await assign([{ skill: a, order: 0 }, { skill: b, order: 1 }]);
+      let pending: Promise<unknown> | undefined;
+      // The user's PATCH, in its own transaction: it has stored a as the creator's focus and has not committed yet.
+      await scratch.sql.begin(async (userTx) => {
+        await userTx`UPDATE agent_skills SET focus_source = NULL WHERE agent_id = 'agent-1' AND focus_source IS NOT NULL`;
+        await userTx`UPDATE agent_skills SET focus_source = 'creator' WHERE agent_id = 'agent-1' AND skill_id = ${a.skillId}`;
+        // The agent's switch reads the default focus (the PATCH is not visible), then has to wait for the PATCH's row locks.
+        pending = broker.processInbound(envelope('agent.set_focus_skill', { skillId: b.skillId, requestMessageId: 'req-race' }));
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(publishSetFocusSkillReply).not.toHaveBeenCalled();
+      });
+      await pending;
+      expect(publishSetFocusSkillReply).toHaveBeenCalledWith('req-race', {
+        status: 'ok', scope: 'run', skillId: b.skillId, focus: { skillId: a.skillId, source: 'creator' },
+      });
+      expect(await stored()).toEqual([{ skillId: a.skillId, source: 'creator' }]);
+    });
+  });
+
+  describe('remove_skills by the agent', () => {
+    const remove = (skillIds: string[], requestMessageId: string) =>
+      broker.processInbound(envelope('agent.manage_skills', { action: 'remove', skillIds, requestMessageId }));
+    async function heldSkills() {
+      const rows = await scratch.sql`SELECT skill_id FROM agent_skills WHERE agent_id = 'agent-1' ORDER BY skill_id`;
+      return rows.map((row) => row['skill_id'] as string).sort();
+    }
+
+    it('refuses to remove the creator-set focus skill and leaves every assignment and the focus as they were', async () => {
+      await assign([{ skill: a, order: 0, focus: 'creator' }, { skill: b, order: 1 }]);
+      await remove([a.skillId], 'req-rm-1');
+      expect(publishSkillsReply).toHaveBeenCalledWith('req-rm-1', expect.objectContaining({
+        status: 'error', action: 'remove', errorCode: 'focus.creator_protected', error: expect.stringContaining('creator'),
+      }));
+      expect(await heldSkills()).toEqual([a.skillId, b.skillId].sort());
+      expect(await stored()).toEqual([{ skillId: a.skillId, source: 'creator' }]);
+    });
+
+    it('refuses the whole request when the creator-set focus skill is one of several named', async () => {
+      await assign([{ skill: a, order: 0, focus: 'creator' }, { skill: b, order: 1 }]);
+      await remove([b.skillId, a.skillId], 'req-rm-2');
+      expect(publishSkillsReply).toHaveBeenCalledWith('req-rm-2', expect.objectContaining({ status: 'error', errorCode: 'focus.creator_protected' }));
+      expect(await heldSkills()).toEqual([a.skillId, b.skillId].sort());
+    });
+
+    it('keeps the skill when the creator stores it as focus while the removal is in flight (the user\'s write commits first)', async () => {
+      await assign([{ skill: a, order: 0 }, { skill: b, order: 1 }]);
+      let pending: Promise<unknown> | undefined;
+      // The user's PATCH, in its own transaction: it has stored a as the creator's focus and has not committed yet.
+      await scratch.sql.begin(async (userTx) => {
+        await userTx`UPDATE agent_skills SET focus_source = 'creator' WHERE agent_id = 'agent-1' AND skill_id = ${a.skillId}`;
+        // The agent's removal reads no creator focus (the PATCH is not visible), then waits for the PATCH's row locks.
+        pending = remove([a.skillId], 'req-rm-race');
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(publishSkillsReply).not.toHaveBeenCalled();
+      });
+      await pending;
+      expect(publishSkillsReply).toHaveBeenCalledWith('req-rm-race', expect.objectContaining({ status: 'error', errorCode: 'focus.creator_protected' }));
+      expect(await heldSkills()).toEqual([a.skillId, b.skillId].sort());
+      expect(await stored()).toEqual([{ skillId: a.skillId, source: 'creator' }]);
+    });
+
+    it('still removes a skill that is not the creator focus', async () => {
+      await assign([{ skill: a, order: 0, focus: 'creator' }, { skill: b, order: 1 }]);
+      await remove([b.skillId], 'req-rm-3');
+      expect(publishSkillsReply).toHaveBeenCalledWith('req-rm-3', expect.objectContaining({ status: 'ok', action: 'remove', skillIds: [b.skillId] }));
+      expect(await heldSkills()).toEqual([a.skillId]);
+      expect(await stored()).toEqual([{ skillId: a.skillId, source: 'creator' }]);
+    });
+
+    it('still removes the agent-set focus skill, and the focus goes with it', async () => {
+      await assign([{ skill: a, order: 0 }, { skill: b, order: 1, focus: 'agent' }]);
+      await remove([b.skillId], 'req-rm-4');
+      expect(publishSkillsReply).toHaveBeenCalledWith('req-rm-4', expect.objectContaining({ status: 'ok', skillIds: [b.skillId] }));
+      expect(await heldSkills()).toEqual([a.skillId]);
+      expect(await stored()).toEqual([]);
     });
   });
 

@@ -108,8 +108,6 @@ function makeCtx(assigned: Set<string>, broker: ReturnType<typeof makeBroker>, o
     externalSkillSession: {
       assignedRefs: () => [],
       availabilityFor: () => undefined,
-      markLoaded: () => undefined,
-      isLoaded: () => false,
       familyReadiness: () => ({}),
       setRequirementLines,
     },

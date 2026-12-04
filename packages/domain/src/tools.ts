@@ -362,7 +362,7 @@ export const TOOL_CATALOG: Record<string, ToolCatalogEntry> = {
   list_agent_documents: { category: 'read-database',    description: 'List the documents you hold, up to 100 (no paging). Lists only materialized, available documents. Call it before a send that uses documentIds. Returns documentId values for the send tools and for read_agent_document.' },
   list_files:          { category: 'read-filesystem',     description: 'List files and directories in the agent workspace.' },
   stat_file:           { category: 'read-filesystem',     description: 'Get metadata about a file/directory: exists, type, size, modification time.' },
-  read_skill:          { category: 'read-filesystem',     description: "Read the full instructions of any skill you hold, by its ref. The skill index in your prompt lists the skills that are not shown in full. The result lasts for this run." },
+  read_skill:          { category: 'read-filesystem',     description: "Read a skill you hold, by its ref, or a file in its folder, in pages of whole lines with the headings of what you read. The skill index in your prompt lists the skills that are not shown in full. The result lasts for this run." },
   load_skill:          { category: 'write-database',      description: 'Add a skill and read its full instructions in one call (add_skills then read_skill). Skips the add if the skill is already assigned.' },
 
   // write-filesystem

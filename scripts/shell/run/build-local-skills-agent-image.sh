@@ -45,6 +45,8 @@ Environment overrides:
   BASE_IMAGE            default: herobids-agent:latest (build it first, e.g. via
                         scripts/shell/run/build-and-run.sh)
   LOCAL_IMAGE           default: herobids-agent:local-skills
+  EXTRA_COMPOSE_FILES   optional extra compose overlays for apply and restore, as
+                        build-and-run.sh takes them (for example "-f docker/xstack.override.yml")
 
 Only COMMITTED state of the skills repos is cloned; commit locally first. Mapped
 URLs: https://github.com/openaidom/skills.git, https://github.com/traderton/skills.git.
@@ -71,7 +73,9 @@ build_image() {
 
   local ctx
   ctx="$(mktemp -d)"
-  trap 'rm -rf "$ctx"' EXIT
+  # Expand now: a function-local variable is out of scope when the EXIT trap runs.
+  # shellcheck disable=SC2064
+  trap "rm -rf '$ctx'" EXIT
 
   # Local bare clones: committed state only, no network, no push.
   git clone --bare --quiet "$OPENAIDOM_SKILLS_DIR" "$ctx/openaidom-skills.git"
@@ -108,9 +112,13 @@ apply_overlay() {
   require_tools
   load_dev_env
   docker image inspect "$LOCAL_IMAGE" >/dev/null 2>&1 || die "$LOCAL_IMAGE not found; run 'build' first"
-  local overlay
-  overlay="$(mktemp "${TMPDIR:-/tmp}/local-skills.override.XXXXXX.yml")"
-  trap 'rm -f "$overlay"' EXIT
+  # A temp directory, not `mktemp <template>.yml`: BSD (macOS) mktemp reuses one name for a template with a suffix,
+  # so a second `apply` failed on the file left by the first.
+  local overlay_dir overlay
+  overlay_dir="$(mktemp -d)"
+  overlay="$overlay_dir/local-skills.override.yml"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$overlay_dir'" EXIT
   cat >"$overlay" <<EOF
 # LOCAL TEST ONLY: launch agents from the derived image that resolves the skills repos to local clones.
 services:
@@ -119,14 +127,18 @@ services:
       AGENT_IMAGE: ${LOCAL_IMAGE}
 EOF
   log "Recreating worker with AGENT_IMAGE=${LOCAL_IMAGE}"
-  (cd "$REPO_ROOT" && docker compose "${COMPOSE_BASE[@]}" -f "$overlay" up -d --no-deps worker)
+  # EXTRA_COMPOSE_FILES: the same optional `-f <file>` overlays build-and-run.sh takes (for example the cross-stack
+  # docker/xstack.override.yml), so recreating the worker keeps its boundary settings.
+  # shellcheck disable=SC2086
+  (cd "$REPO_ROOT" && docker compose "${COMPOSE_BASE[@]}" ${EXTRA_COMPOSE_FILES:-} -f "$overlay" up -d --no-deps worker)
 }
 
 restore_default() {
   require_tools
   load_dev_env
   log "Recreating worker with the default agent image"
-  (cd "$REPO_ROOT" && docker compose "${COMPOSE_BASE[@]}" up -d --no-deps worker)
+  # shellcheck disable=SC2086
+  (cd "$REPO_ROOT" && docker compose "${COMPOSE_BASE[@]}" ${EXTRA_COMPOSE_FILES:-} up -d --no-deps worker)
 }
 
 case "${1:-build}" in
