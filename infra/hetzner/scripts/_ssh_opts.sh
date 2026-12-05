@@ -3,7 +3,17 @@
 # Source this file in deploy scripts to get:
 #   SSH_OPTS              SSH options string for use with ssh/scp commands.
 #   HEROBIDS_SSH_KEY      Exported for child scripts to inherit.
-#   HEROBIDS_ENV          Deployment environment: staging | production (default: production).
+#   HEROBIDS_ENV          Deployment environment: staging | production. Defaults to production
+#                         when unset; destructive scripts call require_explicit_env and have
+#                         NO default.
+#   HEROBIDS_ENV_SOURCE   Where HEROBIDS_ENV came from: `default` (this helper applied the
+#                         production default), `flag` (--env / parse_env_flag), or unset
+#                         (the operator exported HEROBIDS_ENV themselves). Exported so child
+#                         processes see it. require_explicit_env refuses `default`, so a
+#                         shell that merely sourced this file (and therefore holds an
+#                         exported HEROBIDS_ENV=production) can never wipe production by
+#                         running reset.sh without --env. Deliberate
+#                         `export HEROBIDS_ENV=staging` still counts as explicit.
 #   COMPOSE_OVERLAY       Compose overlay filename for the current environment.
 #   COMPOSE_OVERLAY_PATH  Full server-side path to the compose overlay.
 #   compose_files()       Prints compose file arguments for docker compose commands.
@@ -12,7 +22,8 @@
 #   HEROBIDS_SSH_KEY      Override path to SSH private key (optional).
 #                          If not set, auto-detected from terraform.tfvars,
 #                          falling back to ${HEROBIDS_ENV}.tfvars.
-#   HEROBIDS_ENV          Deployment environment: staging | production (default: production).
+#   HEROBIDS_ENV          Deployment environment: staging | production (default: production
+#                          for non-destructive scripts only; see above).
 #
 # Scripts that accept --env can call parse_env_flag() to set HEROBIDS_ENV.
 # Ad-hoc ssh: set HEROBIDS_ENV BEFORE sourcing this file. The key is resolved at source time.
@@ -99,7 +110,17 @@ resolve_ssh_key() {
 
 # ─── Environment selection ────────────────────────────────────────────────
 
-HEROBIDS_ENV="${HEROBIDS_ENV:-production}"
+# Remember whether the caller exported HEROBIDS_ENV before the production default
+# below is applied; require_explicit_env (destructive scripts) needs to know.
+# HEROBIDS_ENV_SOURCE=default marks a value this helper invented, and is exported with
+# HEROBIDS_ENV so a later script in the same shell (or a child) cannot mistake it for
+# an operator choice. A value inherited with SOURCE=default stays "default".
+if [[ -z "${HEROBIDS_ENV:-}" ]]; then
+  HEROBIDS_ENV="production"
+  HEROBIDS_ENV_SOURCE="default"
+fi
+export HEROBIDS_ENV_SOURCE="${HEROBIDS_ENV_SOURCE:-}"
+if [[ -z "${HEROBIDS_ENV_SOURCE}" ]]; then unset HEROBIDS_ENV_SOURCE; fi
 
 case "${HEROBIDS_ENV}" in
   staging)    COMPOSE_OVERLAY="docker-compose.staging.yaml" ;;
@@ -120,6 +141,44 @@ export HEROBIDS_ENV COMPOSE_OVERLAY COMPOSE_OVERLAY_PATH
 # Resolve SSH key now that HEROBIDS_ENV is known
 resolve_ssh_key
 
+# require_explicit_env — guard for DESTRUCTIVE scripts (reset, destroy). The
+# production default above is right for read/deploy scripts but wrong for ones
+# that wipe data: a forgotten flag must never mean "production".
+# Call right after sourcing this file, passing the script's arguments:
+#   require_explicit_env "$@"
+# Passes when the FIRST argument is --env/--env=*, or HEROBIDS_ENV is non-empty and
+# HEROBIDS_ENV_SOURCE is not `default` (i.e. the operator exported it deliberately,
+# not inherited from a shell that merely sourced this helper). --help/-h anywhere
+# always passes so usage stays reachable. A non-leading --env is rejected because
+# parse_env_flag only honours a leading one.
+# Exits 1 with a message otherwise (nothing has run yet at that point).
+require_explicit_env() {
+  local _arg _has_env_flag=0 _has_help=0
+  for _arg in "$@"; do
+    case "${_arg}" in
+      --help|-h) _has_help=1 ;;
+      --env|--env=*) _has_env_flag=1 ;;
+    esac
+  done
+  [[ "${_has_help}" == 1 ]] && return 0
+  case "${1:-}" in
+    --env|--env=*) return 0 ;;
+  esac
+  if [[ -n "${HEROBIDS_ENV:-}" && "${HEROBIDS_ENV_SOURCE:-}" != "default" ]]; then
+    return 0
+  fi
+  if [[ "${_has_env_flag}" == 1 ]]; then
+    echo "ERROR: --env must be the first argument (e.g. ${0##*/} --env staging --yes)." >&2
+    exit 1
+  fi
+  echo "ERROR: ${0##*/} is destructive and requires an explicit environment." >&2
+  echo "  Pass --env staging (or --env production) as the FIRST argument, or export HEROBIDS_ENV yourself." >&2
+  if [[ "${HEROBIDS_ENV_SOURCE:-}" == "default" ]]; then
+    echo "  HEROBIDS_ENV=${HEROBIDS_ENV:-} here is only the production default applied by sourcing _ssh_opts.sh, not an explicit choice." >&2
+  fi
+  echo "  There is no default — this guards against wiping the wrong environment." >&2
+  exit 1
+}
 # parse_env_flag — parse --env <name> from the current argument list.
 # Call this after sourcing _ssh_opts.sh, before your own arg parsing.
 #
@@ -155,6 +214,7 @@ parse_env_flag() {
     esac
   done
   HEROBIDS_ENV_SHIFT=$_i
+  if [[ $_i -gt 0 ]]; then export HEROBIDS_ENV_SOURCE=flag; fi
 
   # Re-derive compose overlay from the (possibly updated) HEROBIDS_ENV
   case "${HEROBIDS_ENV}" in

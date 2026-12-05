@@ -12,6 +12,7 @@ description: >-
 ---
 
 # External Backend Genericization (herobids Phase 3, Steps 11–13)
+> **Note:** staging is not provisioned (since 2026-12-05); see `infra/hetzner/docs/runbooks/recreate-staging.md` or target production read-only. `run-live-boundary.sh` defaults to the staging boundary, which no longer exists, so set `BOUNDARY_BASE_URL` explicitly.
 
 Facts that cost real time to establish. Read the normative documents for
 decisions; read this for coordinates and traps.

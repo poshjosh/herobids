@@ -2,9 +2,11 @@
 
 Deployment of Herobids on Hetzner Cloud VPS (CPX22, Ubuntu 24.04). Supports two environments: **staging** and **production**.
 
+> **Staging is not provisioned (torn down 2026-12-05); only production is running.** Its tfvars, env files, Terraform workspace and state key were kept, so it can be re-created with [`docs/runbooks/recreate-staging.md`](docs/runbooks/recreate-staging.md). Everything below that mentions staging describes the environment as it will look once re-created. Until then there is no pre-production environment, see [production-notes.md](docs/runbooks/production-notes.md#no-pre-production-environment).
+
 ## Environments
 
-| | Staging | Production |
+| | Staging (**not provisioned since 2026-12-05**; re-create with [recreate-staging.md](docs/runbooks/recreate-staging.md)) | Production (the only running environment) |
 |---|---|---|
 | **Purpose** | Pre-production validation, smoke tests, deploy rehearsals | Live trading, real users |
 | **Terraform `environment` var** | `staging` | `production` |
@@ -25,7 +27,9 @@ Deployment of Herobids on Hetzner Cloud VPS (CPX22, Ubuntu 24.04). Supports two 
 
 ### Selecting an environment
 
-All deploy scripts accept `--env staging` or `--env production`. If omitted, `HEROBIDS_ENV` is read from the environment, defaulting to `production`.
+All deploy scripts accept `--env staging` or `--env production`. If omitted, `HEROBIDS_ENV` is read from the environment, defaulting to `production`. Staging is not provisioned right now, so the staging examples below fail until it is re-created.
+
+**Destructive scripts have no default.** `scripts/reset.sh`, `scripts/reset-and-run.sh` and `scripts/destroy.sh` REQUIRE an explicit `--env` (or an exported `HEROBIDS_ENV`) and exit with an error before running anything otherwise. `--help` works without it. `--env` must be the **first** argument (`reset.sh --yes --env staging` is rejected with a clear message). An exported `HEROBIDS_ENV` counts only if you set it yourself: `source scripts/_ssh_opts.sh` applies the production default and tags it `HEROBIDS_ENV_SOURCE=default` (exported), and destructive scripts refuse that inherited value, telling you to pass `--env`. A deliberate `export HEROBIDS_ENV=staging` in a fresh shell, or any `--env` flag, still works. Non-destructive scripts (`push.sh`, `logs.sh`, `deploy.sh`, `smoke-test.sh`) keep the `production` default. `scripts/shell/ops/start-stopped-agents.sh` and `download-eval-reports.sh` also require an explicit env.
 
 ```bash
 # Set via flag
@@ -42,7 +46,7 @@ Each environment has its own Terraform workspace and an isolated state key in th
 
 | Workspace | Environment | S3 State Key |
 |---|---|---|
-| `staging` | Staging server (`herobids-staging`) | `herobids/staging/terraform.tfstate` |
+| `staging` | Staging server (`herobids-staging`). **Not provisioned since 2026-12-05**: workspace and state key are kept (empty); re-create with [recreate-staging.md](docs/runbooks/recreate-staging.md) | `herobids/staging/terraform.tfstate` |
 | `production` | Production server (`herobids`) | `herobids/production/terraform.tfstate` |
 | `default` | Deprecated — do not use | — |
 
@@ -71,7 +75,7 @@ terraform workspace show              # print the current workspace name
 
 **Provisioning a new environment:**
 ```bash
-# Staging (already exists)
+# Staging (not provisioned since 2026-12-05: follow docs/runbooks/recreate-staging.md)
 ./scripts/provision.sh --env staging
 
 # Production (created on first run)
@@ -224,8 +228,8 @@ infra/hetzner/
     ├── setup-autoscale-env.sh      # Upload autoscale.env (infra secrets) to server
     ├── seed-admin.sh               # Create or promote admin user on the server
     ├── logs.sh                     # Stream container logs from the server
-    ├── reset.sh                    # Wipe DB, Redis, Caddy; fresh start
-    ├── reset-and-run.sh            # Nuclear reset + full provision
+    ├── reset.sh                    # Wipe DB, Redis, Caddy; fresh start (requires explicit --env)
+    ├── reset-and-run.sh            # Nuclear reset + full provision (requires explicit --env)
     ├── create-agents.sh            # Create agents on a OpenAIdom instance
     ├── maintenance-restart.sh              # Server-side agent restart (--skip-deploy, --include-live, --start-stopped, --restart-running, --start-interval=N)
     ├── maintenance-restart-from-local.sh   # Run maintenance restart from local machine (forwards flags; DEPLOY_REF selects the script ref)
@@ -939,7 +943,7 @@ Staging-only failure injection hooks for validation testing are in `scripts/test
 
 ## Isolation Model
 
-Staging and production run on **separate Hetzner servers**. Each server has its own:
+Staging (when provisioned; not since 2026-12-05) and production run on **separate Hetzner servers**. Each server has its own:
 
 | Resource | Isolation |
 |---|---|
@@ -973,7 +977,7 @@ to the selected workspace's isolated S3 state.
 ```bash
 cd infra/hetzner
 
-# Tear down staging
+# Tear down staging (done on 2026-12-05; state and workspace were kept)
 ./scripts/destroy.sh --env staging --var-file staging.tfvars --backend-env-file .env.backend
 
 # CI/CD (skip the interactive confirm)
@@ -1061,6 +1065,8 @@ ADMIN_EMAIL=you@example.com ADMIN_PASSWORD=strong-pass ./scripts/seed-admin.sh
 ```
 
 ### Staging
+
+> Staging is not provisioned since 2026-12-05. Prefer [recreate-staging.md](docs/runbooks/recreate-staging.md), which covers the current prerequisites. The steps below are the generic flow.
 
 ```bash
 # Option A: Edit terraform.tfvars for staging
@@ -1196,7 +1202,7 @@ You must create DNS A records before the deploy will work over HTTPS.
 | **Production** | `openaidom.com` | A | Production server IP |
 | | `www.openaidom.com` | A (or CNAME → `openaidom.com`) | Production server IP |
 | | `app.openaidom.com` | A (or CNAME → `openaidom.com`) | Production server IP |
-| **Staging** | `staging.openaidom.com` | A | Staging server IP |
+| **Staging** | `staging.openaidom.com` | A | Staging server IP (record deleted 2026-12-05; re-add when staging is re-created) |
 
 > The production Caddyfile also handles `www.openaidom.com` and `app.openaidom.com` as
 > alternative names on the same certificate. Staging uses a single domain.
@@ -1354,9 +1360,10 @@ curl -sf https://staging.openaidom.com/health
 ## Smoke-Test Checklist
 
 After every staging deploy, run the smoke-test checklist to verify the environment is
-healthy before using it for pre-production validation.
+healthy before using it for pre-production validation. Staging is not provisioned since
+2026-12-05; for production use the read-only `./scripts/smoke-test.sh --env production`.
 
-See the full runbook: **[Staging Smoke-Test Checklist](../../docs/runbooks/staging-smoke-test.md)**
+See the full runbook: **[Staging Smoke-Test Checklist](../../docs/runbooks/smoke-test-staging.md)**
 
 Quick reference:
 

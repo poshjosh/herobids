@@ -5,6 +5,7 @@ argument-hint: 'agent-id/s (required), evaluation-period, deployment-target, exp
 ---
 
 # Evaluate Agent and Fix
+> **Note:** staging is not provisioned (since 2026-12-05); see `infra/hetzner/docs/runbooks/recreate-staging.md` or target production read-only.
 
 Run `evaluate-agent`, identify quickly-fixable problems, fix them, file bug reports, and repeat until the agent reaches a stable state.
 

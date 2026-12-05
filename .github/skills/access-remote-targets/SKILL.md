@@ -5,6 +5,7 @@ argument-hint: 'environment (staging or production) and agent-id (e.g. "env=stag
 ---
 
 # Access Remote Targets (read-only)
+> **Note:** staging is not provisioned (since 2026-12-05); see `infra/hetzner/docs/runbooks/recreate-staging.md` or target production read-only.
 
 Shared recipe for reading evidence from staging or production. Calling skills decide what to collect and how to judge it. This skill only says how to reach the data safely. Note the target in the calling skill's report.
 

@@ -1,11 +1,13 @@
 # Herobids useful commands
 
+> **Staging is not provisioned (torn down 2026-12-05).** Every staging IP, hostname and `--env staging` example below is **stale** and kept only as a reference for when staging is re-created ([recreate-staging.md](../../infra/hetzner/docs/runbooks/recreate-staging.md); a new server gets a new IP). Production is the only running environment. `reset.sh`, `reset-and-run.sh` and `destroy.sh` require an explicit `--env`.
+
 production 
 - ip = 167.233.213.107
 - previous agent image commit sha = b317176e94386bf6f6ac230724cfef730fa6ec37
 
-staging
-- ip = 138.199.172.202
+staging (STALE: not provisioned since 2026-12-05)
+- ip = 138.199.172.202 (stale, server destroyed)
 - previous agent image commit sha = 4a71f8e97fbdaa68fafb5a99f6c951b9d93d204
 
 ## local
@@ -86,6 +88,8 @@ pnpm --filter @herobids/scripts run update-browser-profiles -- --safari-version 
 Restart the worker afterwards; agents pick the new identity up on their next relaunch or update.
 
 ## staging|production
+
+> Staging examples in this section are stale (staging is not provisioned since 2026-12-05). The production examples still apply.
 
 ssh into remote server
 ```sh

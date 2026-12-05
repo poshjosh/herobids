@@ -3,16 +3,18 @@
 # download-eval-reports.sh — Trigger evaluations and download reports for all
 # of a user's trading agents.
 #
-# Works against dev, staging, or production via HEROBIDS_ENV.
+# Works against dev, staging, or production via HEROBIDS_ENV. HEROBIDS_ENV is
+# REQUIRED: there is no default. Staging is not provisioned (torn down
+# 2026-12-05); see infra/hetzner/docs/runbooks/recreate-staging.md.
 #
 # Requires bash >= 4 (for associative arrays).
 #
 # Usage:
 #   HEROBIDS_ENV=dev    scripts/shell/ops/download-eval-reports.sh
 #   HEROBIDS_ENV=staging  scripts/shell/ops/download-eval-reports.sh
-#   HEROBIDS_ENV=prod     scripts/shell/ops/download-eval-reports.sh
+#   HEROBIDS_ENV=production scripts/shell/ops/download-eval-reports.sh
 #
-# Required in the env file (loaded automatically from .env.ops.{dev,staging,prod} at repo root):
+# Required in the env file (loaded automatically from .env.ops.{dev,staging,production} at repo root; 'prod' is an alias for production):
 #   AUTH_EMAIL       User email address
 #   AUTH_PASSWORD    User password
 #
@@ -46,7 +48,7 @@ fi
 HEROBIDS_ENV="${HEROBIDS_ENV:-}"
 
 if [ -z "$HEROBIDS_ENV" ]; then
-  echo "Error: HEROBIDS_ENV is required. Set to 'dev', 'staging', or 'prod'." >&2
+  echo "Error: HEROBIDS_ENV is required. Set to 'dev', 'staging', or 'production' (alias: prod)." >&2
   exit 1
 fi
 
@@ -54,9 +56,9 @@ fi
 case "$HEROBIDS_ENV" in
   dev)   DEFAULT_API_URL="http://localhost:3000" ;;
   staging) DEFAULT_API_URL="https://staging.openaidom.com" ;;
-  prod)    DEFAULT_API_URL="https://openaidom.com" ;;
+  prod|production) DEFAULT_API_URL="https://openaidom.com"; ENV_FILE_NAME="production" ;;
   *)
-    echo "Error: HEROBIDS_ENV must be 'dev', 'staging', or 'prod'. Got '$HEROBIDS_ENV'" >&2
+    echo "Error: HEROBIDS_ENV must be 'dev', 'staging', 'production' (or 'prod'). Got '$HEROBIDS_ENV'" >&2
     exit 1
     ;;
 esac
@@ -66,7 +68,7 @@ API_BASE_URL="${API_BASE_URL:-$DEFAULT_API_URL}"
 # Derive env file path from HEROBIDS_ENV
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-ENV_FILE="$REPO_ROOT/.env.ops.${HEROBIDS_ENV}"
+ENV_FILE="$REPO_ROOT/.env.ops.${ENV_FILE_NAME:-$HEROBIDS_ENV}"
 
 if [ ! -f "$ENV_FILE" ]; then
   echo "Error: Env file not found: $ENV_FILE" >&2

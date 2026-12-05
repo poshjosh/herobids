@@ -40,25 +40,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TF_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Track whether --env was explicitly provided (destroy has no safe default).
-# --help/-h always short-circuits the requirement so usage is always reachable.
-_ENV_EXPLICIT=0
-_WANTS_HELP=0
-for _a in "$@"; do
-  case "${_a}" in
-    --env|--env=*) _ENV_EXPLICIT=1 ;;
-    --help|-h)     _WANTS_HELP=1 ;;
-  esac
-done
-if [[ "${_WANTS_HELP}" -eq 0 && -z "${HEROBIDS_ENV:-}" && "${_ENV_EXPLICIT}" -eq 0 ]]; then
-  echo "ERROR: destroy requires an explicit environment." >&2
-  echo "  Pass --env staging (or --env production), or set HEROBIDS_ENV." >&2
-  echo "  There is no default — this guards against tearing down the wrong environment." >&2
-  exit 1
-fi
-
+# destroy has no safe default env: require --env or an exported HEROBIDS_ENV
+# (--help/-h always passes). The shared helper lives in _ssh_opts.sh.
 # Source _ssh_opts.sh for HEROBIDS_ENV and parse_env_flag.
 source "${SCRIPT_DIR}/_ssh_opts.sh"
+require_explicit_env "$@"
 
 # ─── Parse arguments ─────────────────────────────────────────────────────────
 

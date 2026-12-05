@@ -7,12 +7,14 @@
 #   3. create-agents.sh   — create security-auditor agent
 #
 # Usage:
-#   infra/hetzner/scripts/reset-and-run.sh --env-file <path> [--env <staging|production>] [<server-ip>]
+#   infra/hetzner/scripts/reset-and-run.sh --env <staging|production> --env-file <path> [<server-ip>]
 #   infra/hetzner/scripts/reset-and-run.sh --env staging --env-file .env.ops.staging
-#   ADMIN_EMAIL=... ADMIN_PASSWORD=... ./reset-and-run.sh --env-file .env.ops.staging
+#   ADMIN_EMAIL=... ADMIN_PASSWORD=... ./reset-and-run.sh --env staging --env-file .env.ops.staging
+#   --env-file defaults to <repo>/.env.ops.<env> (e.g. .env.ops.production for --env production).
 #
 # Environment:
-#   HEROBIDS_ENV       Deployment environment: staging | production (default: production).
+#   HEROBIDS_ENV       Deployment environment: staging | production. REQUIRED unless --env is
+#                      passed (no default: this script wipes the server).
 #   ADMIN_EMAIL        Admin user email for seeding (required).
 #   ADMIN_PASSWORD     Admin user password for seeding (required).
 #   AGENT_PROVIDER     LLM provider override (default: openrouter).
@@ -31,6 +33,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TF_DIR="$(dirname "$SCRIPT_DIR")"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 source "$(dirname "${BASH_SOURCE[0]}")/_ssh_opts.sh"
+# Destructive: no default environment (a forgotten --env must not mean production).
+require_explicit_env "$@"
 
 # ─── Parse environment flag first ────────────────────────────────────────────
 
@@ -39,7 +43,7 @@ shift $((HEROBIDS_ENV_SHIFT)) 2>/dev/null || true
 
 # ─── Defaults ────────────────────────────────────────────────────────────────
 
-ENV_FILE="${REPO_ROOT}/.env.ops.staging"
+ENV_FILE="${REPO_ROOT}/.env.ops.${HEROBIDS_ENV}"
 SERVER_IP=""
 
 # ─── Logging ─────────────────────────────────────────────────────────────────
@@ -80,19 +84,9 @@ done
 
 # ─── Validate env file ───────────────────────────────────────────────────────
 
-if [[ -z "$ENV_FILE" ]]; then
-  # Default: look for .env.ops.staging at repo root
-  ENV_FILE="$REPO_ROOT/.env.ops.staging"
-  if [[ ! -f "$ENV_FILE" ]]; then
-    die "No --env-file specified and default ${ENV_FILE} not found.
-  Create one:
-    cp ${REPO_ROOT}/.env.ops.environment.example ${ENV_FILE}
-    # edit and fill in values"
-  fi
-fi
-
 if [[ ! -f "$ENV_FILE" ]]; then
-  die "Environment file not found: ${ENV_FILE}"
+  die "Environment file not found: ${ENV_FILE}
+  Create it: cp ${REPO_ROOT}/.env.ops.environment.example ${ENV_FILE}  (or pass --env-file <path>)"
 fi
 
 # ─── Load env file ───────────────────────────────────────────────────────────

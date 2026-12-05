@@ -5,14 +5,16 @@
 # hold open positions and starting them can trade.
 #
 # Usage:
-#   scripts/shell/ops/start-stopped-agents.sh [--env dev|staging|prod] [--include-live] [--dry-run]
+#   scripts/shell/ops/start-stopped-agents.sh --env dev|staging|production|prod [--include-live] [--dry-run]
 #
 # Options:
-#   --env <name>     Target environment (default: staging).
+#   --env <name>     Target environment. REQUIRED (or export HEROBIDS_ENV): there is no
+#                    default. Staging is not provisioned (torn down 2026-12-05); see
+#                    infra/hetzner/docs/runbooks/recreate-staging.md.
 #   --include-live   Also start agents in live execution mode.
 #   --dry-run        List the agents that would be started, without starting them.
 #
-# Required in .env.ops.<env> at the repo root:
+# Required in .env.ops.<env> at the repo root (prod/production -> .env.ops.production):
 #   AUTH_EMAIL       User email address
 #   AUTH_PASSWORD    User password
 #
@@ -26,7 +28,7 @@
 
 set -euo pipefail
 
-HEROBIDS_ENV="staging"
+HEROBIDS_ENV="${HEROBIDS_ENV:-}"
 INCLUDE_LIVE=false
 DRY_RUN=false
 
@@ -42,12 +44,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -z "$HEROBIDS_ENV" ]]; then
+  echo "Error: an explicit environment is required. Pass --env dev|staging|production (alias: prod) or export HEROBIDS_ENV." >&2
+  exit 1
+fi
 case "$HEROBIDS_ENV" in
   dev)     DEFAULT_API_URL="http://localhost:3000" ;;
   staging) DEFAULT_API_URL="https://staging.openaidom.com" ;;
-  prod)    DEFAULT_API_URL="https://openaidom.com" ;;
+  prod|production) DEFAULT_API_URL="https://openaidom.com"; ENV_FILE_NAME="production" ;;
   *)
-    echo "Error: --env must be dev, staging, or prod. Got '${HEROBIDS_ENV}'" >&2
+    echo "Error: --env must be dev, staging, production (or prod). Got '${HEROBIDS_ENV}'" >&2
     exit 1 ;;
 esac
 
@@ -56,7 +62,7 @@ API_ROOT="${API}/api"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-ENV_FILE="$REPO_ROOT/.env.ops.${HEROBIDS_ENV}"
+ENV_FILE="$REPO_ROOT/.env.ops.${ENV_FILE_NAME:-$HEROBIDS_ENV}"
 
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "Error: Env file not found: $ENV_FILE" >&2

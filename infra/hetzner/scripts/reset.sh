@@ -7,22 +7,22 @@
 # Equivalent to a full clean deploy from a blank database.
 #
 # Usage:
-#   infra/hetzner/scripts/reset.sh [--env <staging|production>] [--yes|-y] [--seed] [<server-ip>]
+#   infra/hetzner/scripts/reset.sh --env <staging|production> [--yes|-y] [--seed] [<server-ip>]
 #   infra/hetzner/scripts/reset.sh --env staging --yes           # reset staging
-#   infra/hetzner/scripts/reset.sh 1.2.3.4                       # explicit IP
+#   infra/hetzner/scripts/reset.sh --env staging 1.2.3.4         # explicit IP
 #
 # Flags:
-#   --env <name>   Target environment: staging or production (default: production).
+#   --env <name>   Target environment: staging or production (REQUIRED, no default).
 #   --yes | -y     Skip confirmation prompt
 #   --seed         Also seed the admin user after reset (requires ADMIN_EMAIL + ADMIN_PASSWORD)
 #
 # Environment:
-#   HEROBIDS_ENV   Deployment environment: staging | production (default: production).
+#   HEROBIDS_ENV   Deployment environment: staging | production (REQUIRED, no default).
 #
 # Examples:
 #   ./reset.sh --env staging --yes
-#   ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD=changeme ./reset.sh --yes --seed
-#   ./reset.sh 1.2.3.4
+#   ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD=changeme ./reset.sh --env staging --yes --seed
+#   ./reset.sh --env staging 1.2.3.4
 #
 # WARNING: This is destructive — all trading data, user accounts, config
 # overrides, and market data cache will be lost. Caddy TLS certificates
@@ -35,6 +35,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TF_DIR="$(dirname "$SCRIPT_DIR")"
 source "$(dirname "${BASH_SOURCE[0]}")/_ssh_opts.sh"
+# Destructive: no default environment (a forgotten --env must not mean production).
+require_explicit_env "$@"
 
 # ─── Parse environment flag first ────────────────────────────────────────────
 
@@ -60,10 +62,10 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --help|-h)
-      echo "Usage: $0 [--env <staging|production>] [--yes] [--seed] [<server-ip>]" >&2
+      echo "Usage: $0 --env <staging|production> [--yes] [--seed] [<server-ip>]" >&2
       echo "" >&2
       echo "Flags:" >&2
-      echo "  --env <name>   Target environment: staging or production (default: production)." >&2
+      echo "  --env <name>   Target environment: staging or production (REQUIRED, no default)." >&2
       echo "  --yes | -y     Skip confirmation prompt." >&2
       echo "  --seed         Seed admin user after reset (requires ADMIN_EMAIL + ADMIN_PASSWORD)." >&2
       echo "" >&2

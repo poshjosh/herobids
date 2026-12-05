@@ -5,6 +5,7 @@ argument-hint: 'agent-id (required), evaluation-period, deployment-target, basel
 ---
 
 # Evaluate Job-Search Agent
+> **Note:** staging is not provisioned (since 2026-12-05); see `infra/hetzner/docs/runbooks/recreate-staging.md` or target production read-only.
 
 Read-only analysis of one agent that runs `openaidom/skills@job-search` on top of `system/long-running-task`. It answers one question: did our changes make the agent search, validate and report better, and did the platform behave as designed? It collects evidence into a versioned folder, checks it against the lists below, and writes `REPORT.md`.
 

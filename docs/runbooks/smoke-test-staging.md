@@ -1,5 +1,7 @@
 # Staging Smoke-Test Checklist
 
+> **Staging is not currently provisioned (torn down 2026-12-05).** Re-create it first with [`infra/hetzner/docs/runbooks/recreate-staging.md`](../../infra/hetzner/docs/runbooks/recreate-staging.md); the checks below fail against a missing host. For read-only checks of the running environment use `infra/hetzner/scripts/smoke-test.sh --env production`.
+
 Run this checklist after every staging deploy to verify the environment is healthy.
 
 ## Automated Smoke Test

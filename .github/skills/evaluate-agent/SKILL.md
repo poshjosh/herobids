@@ -5,6 +5,7 @@ argument-hint: 'agent-id/s (required), evaluation-period, deployment-target and 
 ---
 
 # Evaluate Agent
+> **Note:** staging is not provisioned (since 2026-12-05); see `infra/hetzner/docs/runbooks/recreate-staging.md` or target production read-only.
 
 This skill analyses one or more agents after a trading session: downloads the export bundle, collects logs, database and other agent as well as bot records/data etc, saves everything to a versioned output folder, and produces a `REPORT.md`. 
 

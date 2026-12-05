@@ -494,3 +494,54 @@ controller at that size. See `deploy.md`, "Agent image pin".
 **Files changed:** `scripts/check-agent-image-pin.sh`, `scripts/release-agent-image.sh`,
 `scripts/probe-agent-image.sh`, `scripts/push.sh`, `scripts/maintenance-restart.sh`,
 `deploy.sh`, `.env.environment.example`, `deploy.md`. See `docs/bug-reports/2026/11/17/001-*`.
+
+## 23. Tearing down staging (2026-12-05): autoscaler, staging-only backups, a unit that Docker requires
+
+**Date:** 2026-12-05
+**Environment:** Staging (teardown); two of the traps were live on production
+**Symptom:** Staging (herobids + traderton) was destroyed on purpose to save cost.
+Planning the teardown found four traps that would each have hurt, two of them on production.
+**Root cause:**
+- **The control-plane autoscaler keeps running during a destroy.** `nomad-autoscale`,
+  `nomad-scale-in` and `nomad-placement-failure-watcher` (each with a `.timer`) run terraform
+  on the control plane against the same S3 state. A scale-out mid-destroy can create nodes
+  that the destroy then orphans, or hold the state lock. Stop and disable the three timers
+  and services on the control plane, and confirm no terraform process is running, before
+  `destroy.sh`.
+- **Traderton's backup units were hard-coded to staging.** Host marker, `.env.staging`, the
+  restic tag, alert sender and every unit path pointed at `/opt/traderton/staging`. On the
+  production host that path does not exist, so every unit failed with `203/EXEC` and
+  production had never taken a backup, unnoticed. The env is now derived from the host marker
+  and the unit files are templates rendered per env. Anything installed by a shared deploy
+  script must not contain an env name.
+- **The nightly backup job used `docker compose` under systemd, which fails.** Compose
+  interpolates variables such as `BOUNDARY_IMAGE` from the invoking shell. Under systemd that
+  shell has none of them, so `docker compose` errors out even though the same command works
+  in a login shell. A job run by systemd must not depend on the operator's environment: pass
+  an env file explicitly or avoid compose (the backup now uploads to S3 through a pinned
+  `aws-cli` image).
+- **A systemd unit that `docker.service` `Requires=` must never point at a path that may not
+  exist.** `traderton-data.service` (required by Docker through a drop-in) ran
+  `/opt/traderton/staging/mount-data.sh`. On production it failed on every trigger. Docker was
+  only up because it started before the unit was installed, so the next reboot would very
+  likely have kept Docker, and the whole stack, down. Treat a hard `Requires=` on Docker as a
+  boot-critical dependency: test it by rendering the unit for every env and checking the path
+  exists, and use `nofail` or `Wants=` unless the dependency is truly mandatory.
+**Rules that fall out of it:**
+- Before any destroy, stop whatever else can write to the same state (autoscaler timers, CI,
+  a second operator), then check the lock.
+- Run a destructive script once with stdin closed (`</dev/null`). The typed confirmation then
+  cannot be answered and the run stops after the `plan -destroy` preview, which is a safe
+  preview-only run. Read the preview before running it for real.
+- Verify off-repo artifacts still exist before approving a destroy. Here that was the file with
+  the staging user emails, kept outside both repos with mode 600. If it is gone, stop.
+- A teardown plan should list what is kept so the environment can be re-created: tfvars, env
+  files, workspace and state keys (see `recreate-staging.md`).
+- With no pre-production environment, a forgotten `--env` on a destructive script is the
+  likeliest way to wipe production, so `reset.sh`, `reset-and-run.sh` and `destroy.sh` now
+  require an explicit env (`require_explicit_env` in `_ssh_opts.sh`).
+**Files changed:** `scripts/_ssh_opts.sh`, `scripts/reset.sh`, `scripts/reset-and-run.sh`,
+`scripts/destroy.sh`, `scripts/tests/test-require-explicit-env.sh`,
+`docs/runbooks/recreate-staging.md`, `docs/runbooks/production-notes.md`. Traderton side: the
+backup scripts, unit templates, `deploy-on-host.sh` and `destroy.sh` in the traderton repo. See
+`docs/features/2026/12/05/001-staging-teardown-production-only/001-plan.md`.

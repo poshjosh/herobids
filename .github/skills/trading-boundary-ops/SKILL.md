@@ -11,6 +11,7 @@ description: >-
 ---
 
 # Trading Boundary Ops (herobids ↔ traderton, staging)
+> **Note:** staging is not provisioned (since 2026-12-05); see `infra/hetzner/docs/runbooks/recreate-staging.md` or target production read-only. Its checks assume a staging stack; against production use only the read-only probes.
 
 Operational knowledge for an engineering agent working with the deployed
 trading boundary. The boundary is traderton's REST service that herobids
