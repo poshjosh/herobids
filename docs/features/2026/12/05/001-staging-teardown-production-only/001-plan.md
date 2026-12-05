@@ -60,7 +60,7 @@ Run only production for both repos. Keep staging re-creatable later. Save about 
 
 Every destructive step needs explicit owner approval when it is executed. Each lists what can go wrong and whether it can be undone. Gates are hard stops.
 
-### [PENDING] Phase 0. Fix, deploy and verify traderton production backups (prerequisite)
+### [DONE] Phase 0. Fix, deploy and verify traderton production backups (prerequisite)
 Status 2026-12-05: 0.1 DONE (finding below), 0.2/0.3/0.2b DONE and committed in traderton (3ee5de8, fc66408). **Owner decision 2026-12-05: backups use plain AWS S3 for both staging and production, no restic anywhere.** Implemented in traderton 4ec6d4c (S3 upload through a pinned `amazon/aws-cli` docker image, object-size verification before the success marker, retention by S3 lifecycle rule, `BACKUP_S3_URI` must be lowercase `s3://`, end in `/<env>`). Where this section below says "restic", read "S3 backup": `RESTIC_REPOSITORY` is now `BACKUP_S3_URI`, `restic snapshots` is `aws s3 ls`, and `traderton-<env>` snapshot tags are the `s3://bucket/.../<env>/` prefix. Commits are not pushed; the owner pushes and deploys traderton. 0.4 needs the owner to create the bucket, a backup-only IAM user, and `.env.backup.production` (see `infra/hetzner/docs/restore-backup.md`).
 
 **0.1 Confirm the current state, read-only on the production host** (ssh with the production key, `~/.ssh/traderton_deploy_production_key`, via `_ssh_opts.sh` after `TRADERTON_ENV=production`; no changes):
@@ -130,7 +130,7 @@ Run from the herobids repo. Staging must still be up.
 - Gate G1: file exists, count matches. Back it up on the owner's own device. It is the only thing surviving the teardown.
 - Risk: the file is PII. Mitigation: outside the repos, mode 600, delete after the invites are sent.
 
-### [PENDING] Phase 2. Freeze staging
+### [DONE] Phase 2. Freeze staging
 Owner approval (mutates staging only; reversible with `systemctl enable --now`, and moot once destroyed).
 1. Confirm nobody is mid-deploy: check `ps` for `deploy.sh`/`push.sh` locally, and on the control plane `pgrep -af 'terraform|scale-out|scale-in|capacity'` and `systemctl list-timers | grep nomad`.
 2. Stop the autoscaler so nodes cannot be re-provisioned mid-destroy:
@@ -139,7 +139,7 @@ Owner approval (mutates staging only; reversible with `systemctl enable --now`, 
    ```
 3. Gate G2: no nomad timers, no terraform process. If a run was in flight, wait for it to finish. Never use `-lock=false` or `force-unlock` without owner approval.
 
-### [PENDING] Phase 3. Destroy herobids staging
+### [DONE] Phase 3. Destroy herobids staging
 Destroy herobids first. It depends on traderton staging, not the other way round.
 1. Pre-check environment: `env | grep -E '^(HEROBIDS_ENV|TF_)'` (an inherited `TF_WORKSPACE` is already unset by the script, but look). Note `.terraform-envs/staging` is the only data dir that will be used.
 2. Pre-check the target list read-only in the Hetzner console or `hcloud server list -l environment=staging`: expect `herobids-staging` plus 2 agents and 2 agent-caps nodes. Nothing named `herobids-production*` may be in the set.
@@ -157,7 +157,7 @@ Destroy herobids first. It depends on traderton staging, not the other way round
 - Cannot be undone: servers and their disks are deleted. Staging data is gone by design (D1). Re-creation is Phase 6.
 - Failure modes: a stale state lock (wait, or ask for approval before force-unlock); partial destroy (rerun the same command, it is idempotent for what remains); a Hetzner network still attached (rerun).
 
-### [PENDING] Phase 4. Add traderton `destroy.sh`, then destroy traderton staging
+### [DONE] Phase 4. Add traderton `destroy.sh`, then destroy traderton staging
 Status 2026-12-05: 4.1 and 4.1b DONE and committed in traderton (95ca599, fa707ff; not pushed). 4.2 (the real destroy) PENDING, blocked on G0 and Phase 3, needs owner approval.
 **4.1 Code** (new `traderton: infra/hetzner/scripts/destroy.sh`, mirrors herobids):
 - `--env staging|production` is **required**, no default. Do not source `_ssh_opts.sh` (it defaults `TRADERTON_ENV` to staging). Validate against `^(staging|production)$`. `--help` always works.
@@ -183,7 +183,7 @@ bash scripts/destroy.sh --env staging --var-file staging.tfvars --backend-env-fi
 - Verify: `https://api.staging.traderton.com/health` no longer answers; Hetzner shows no `traderton-staging*` server, volume, firewall or ssh key; `https://api.traderton.com/health` is 200; the production host still has its volume attached.
 - Cannot be undone: the data volume and its contents are deleted (D1). The server's root disk goes too.
 
-### [PENDING] Phase 5. External cleanup (outside Terraform)
+### [SKIPPED BY OWNER, STILL OPEN] Phase 5. External cleanup (outside Terraform)
 Hand-off items if there is no local access. Do these after Phases 3 and 4 so staging is not mid-use.
 
 | Item | Where | Notes |
@@ -196,7 +196,7 @@ Hand-off items if there is no local access. Do these after Phases 3 and 4 so sta
 | Hetzner Primary IP quota | Console | Freed automatically (2 per server). Nothing to do, just note it. |
 | Any staging-only objects not in Terraform | SES verified identities, S3/object-storage buckets for uploads | Unknown, see section 8. List before closing the work. |
 
-### [PENDING] Phase 6. Keep staging re-creatable
+### [DONE] Phase 6. Keep staging re-creatable
 Do **not** delete: `infra/hetzner/staging.tfvars`, `.env.staging`, `.env.eval.staging`, `.env.ops.staging` (herobids); `infra/hetzner/staging.tfvars`, `.env.staging` (traderton); the S3 keys `herobids/staging/terraform.tfstate` and `traderton/staging/terraform.tfstate`; the empty Terraform workspaces (`destroy.sh` already preserves them). All are gitignored local config or empty state with no data.
 
 Housekeeping after teardown (local, gitignored files, safe): blank the dead `NOMAD_TOKEN=` in herobids `.env.staging` and `NOMAD_ACL_TOKEN=` in `.env.backend` only if `.env.backend` is staging-only (`reprovision-runbook.md` step 2; tokens are per env, check which file holds which before editing).
@@ -206,7 +206,7 @@ Add `infra/hetzner/docs/runbooks/recreate-staging.md` (herobids) with this recip
 2. Herobids: `infra/hetzner/scripts/provision-staging.sh` (plan) then `--apply`, or `scripts/provision.sh --env staging --var-file staging.tfvars --backend-env-file .env.backend`; clear `NOMAD_TOKEN`; `scripts/setup-nomad.sh --env staging`; `deploy.sh --env staging --env-file .env.staging`; DNS A record for `staging.openaidom.com`; `scripts/smoke-test.sh --env staging`.
 3. Re-register webhooks (Telegram `setWebhook`, Stripe test, Creem test) and OAuth redirect URIs. Follow `reprovision-runbook.md` for the ordered steps.
 
-### [PENDING] Phase 7. Guardrails, code and docs after teardown
+### [DONE] Phase 7. Guardrails, code and docs after teardown
 Status 2026-12-05: 7a (guardrail code, tests, `recreate-staging.md`) DONE and committed in herobids (c0bf0056). 7b (docs that say staging is not provisioned, traderton docs, optional explicit `--env` for reset scripts) PENDING until the teardown has actually happened.
 Herobids code commits (they can land before Phase 3, nothing depends on teardown):
 - New helper `scripts/shell/tests/_require-staging.sh` with `require_staging_target`:
@@ -237,7 +237,7 @@ Docs (traderton): `README.md` and `infra/hetzner/README.md` env tables, `docs/se
 - Keep the agents' risk defaults and `liveRollout` disabled (paper trading). Do not widen either until a rehearsal environment exists again.
 - Anything that needs new infrastructure (Terraform, cloud-init, autoscaler) should be rehearsed by re-creating staging first (cost is a few euros per day while it is up).
 
-### [PENDING] Phase 8. Communicate with the test users
+### [OWNER] Phase 8. Communicate with the test users
 Owner sends these, not the agent.
 1. New link: the email list from Phase 1 gets the production URL, and one line that they enter their email on openaidom.com and receive a login link (D3).
 2. Warn that production has **live** Stripe and Creem billing keys. They must not purchase. Confirm new accounts land on the free plan before inviting (`users.plan_id` defaults to `free`). Mention that billing in prod is real.
@@ -247,7 +247,7 @@ Owner sends these, not the agent.
 6. Before sending, verify: the production SES sender is out of the sandbox (a test email to an address that is not verified arrives), and the Google OAuth client allows the production redirect URI (same `GOOGLE_CLIENT_ID` in both envs, so the staging URIs removed in Phase 5 must not have included the production ones).
 7. After the invites, delete the emails file.
 
-### [PENDING] Phase 9. Final verification checklist
+### [PARTIAL] Phase 9. Final verification checklist
 - [ ] `https://openaidom.com/health` is 200 and `https://api.traderton.com/health/ready` is 200; `https://traderton.com` loads.
 - [ ] Hetzner: nothing labelled `environment=staging` and nothing named `herobids-staging*` or `traderton-staging*` among servers, volumes, firewalls, networks, ssh keys. Production resources all present (read-only console or `hcloud ... list`).
 - [ ] `dig +short staging.openaidom.com staging.traderton.com api.staging.traderton.com` returns nothing.
@@ -446,3 +446,11 @@ Traderton `1717bcb` (via release `56104013`) is deployed. On the production host
 - **INCIDENT:** after the destroy, `~/herobids-staging-user-emails-2026-12-05.txt` (14 staging emails, the only copy) could not be found: not in the home directory, Trash, Spotlight or local snapshots. It was verified present right after the export. No script in either repo deletes files under `$HOME`, and none of the commands run during the teardown removed it; the cause is unknown. The staging database no longer exists. The emails must come from the owner's own off-machine copy or another source.
 - **Not done (stage 4, skipped by the owner):** Route 53 records for `staging.openaidom.com`, `staging.traderton.com`, `api.staging.traderton.com` (dangling records are a subdomain-takeover risk), the staging Telegram webhook, the Stripe and Creem test webhooks, OAuth redirect URIs, and `traderton-staging-backups`/leftover AWS objects (none were created, staging had no bucket).
 - **Still pending:** Phase 7b docs (staging "not provisioned" banners, README tables, `production-notes.md` section 5, lessons-learnt, traderton docs), Phase 8 (owner's invites), Phase 9 final checklist.
+
+### Phase 7b (docs and explicit --env) — DONE (2026-12-05)
+Committed: herobids `6318cebb`, traderton `940363c`. Staging "not provisioned" docs, `production-notes.md` section 5 corrected, no-pre-prod section, lessons-learnt 23, skills notes, CHANGELOGs. `require_explicit_env` (reset.sh, reset-and-run.sh, destroy.sh, start-stopped-agents.sh) refuses a value that was only defaulted by sourcing `_ssh_opts.sh`; `reset-and-run.sh` env file now follows `--env`; ops scripts accept `production`. Review found no CRITICAL/HIGH; its MEDIUMs were fixed.
+
+### What is still open (2026-12-05)
+- **Owner:** delete DNS for `staging.openaidom.com` (A and AAAA), `staging.traderton.com`, `api.staging.traderton.com`. Webhooks and OAuth redirect URIs are deliberately kept so staging can be re-created. Phase 8 invites (live Stripe/Creem warning, Telegram `/start`, SES sandbox check, Google OAuth production redirect check). Confirm the 14 `venue_accounts` rows in traderton production. Push the herobids commits. The staging emails file was moved by the owner.
+- **Phase 9 not verifiable here:** no `hcloud` CLI, so a console look for anything labelled `environment=staging` is still needed; a read-only production `terraform plan` was not run.
+- **Low-priority follow-ups:** `cloud-init.sh.tftpl` still installs the unused `restic` package (editing it forces a VM replacement); `destroy.sh` partial-destroy handling and `state list` exit code; aws-cli image pinned by tag not digest; standalone tier test scripts accept a production `API_BASE_URL`.
