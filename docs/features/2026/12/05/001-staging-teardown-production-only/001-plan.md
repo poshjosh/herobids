@@ -377,3 +377,13 @@ M1 to M4 and L2 to L5 from review 1 are fixed and committed in traderton. L1 (in
 - L-3 A syntax error in `.env.backup` is hidden behind a generic "Could not read" message.
 - L-4 `blkid ... 2>/dev/null` hides the reason for a failure.
 - L-5 The tests mock `blkid`/`wipefs`. Do one manual check on a scratch volume. No test covers a `sed` failure inside `render_unit` or `blkid` exit 2 with output.
+
+### Item 4.1 (traderton `scripts/destroy.sh`) — review 3 (no CRITICAL/HIGH)
+Wrong-env risk is contained by design (state key, workspace and `TF_DATA_DIR` all come from `--env`, no `workspace new`, override removed by trap). Items D1, D2, D3, D4, D5 are tracked as plan item **4.1b** and must be fixed before the real run (4.2).
+- **D1 (MEDIUM)** Also pass `-var "environment=${ENVIRONMENT}"` to `plan -destroy` and `destroy`, and `unset TF_VAR_environment` after sourcing the backend file. The grep guard on the var file can be fooled by a nested key or a comment.
+- **D2 (MEDIUM)** Preview and destroy are separate plans. Use `plan -destroy -out=<mode 600 file under TF_DATA_DIR>` then apply that exact plan, or programmatically assert the volume name and a count of 5 before prompting. Remove the plan file in the trap.
+- **D3 (MEDIUM)** A stale `zz_destroy_override.tf` (SIGKILL/power loss) would silently disable the volume's `prevent_destroy` on later runs. `destroy.sh` should warn on a leftover file at start and `plan-apply.sh` should refuse to run if it exists.
+- **D4 (MEDIUM)** An explicit `--backend-env-file` that does not exist is silently ignored. Error when passed explicitly, tolerate only a missing default.
+- **D5 (MEDIUM)** Tests never assert the `-var-file`/`-var` arguments that reach terraform, nor guard-evasion var files (nested key, comment) or `TF_VAR_environment` leakage. The wrong-var-file and missing-var-file cases do not assert zero terraform calls.
+- D6 (MEDIUM, optional) A token for the wrong Hetzner project can drop resources from state on refresh and leave them running orphaned. Add a post-destroy `state list` empty check.
+- LOW: offline-guards greps are string presence only; `--help` test checks exit code only; `TF_CLI_ARGS_plan/_destroy` unset is untested; SIGHUP not trapped.
