@@ -21,6 +21,13 @@
 # vs customer_id). This test catches regressions by sending Creem's actual
 # payload format (camelCase, nested objects).
 #
+# Environment scope: staging/local only. Real test-mode Stripe/Creem keys exist only
+# for staging, and this script cannot run against production (NODE_ENV=production
+# refuses mock billing; run-extra-tests.sh refuses production targets). Run it
+# against the local stack, which signs the synthetic payloads with the dummy
+# creem_test_local / whsec_test values below and never calls Creem. It self-skips
+# when the stack uses the mock provider (see the pre-check further down).
+#
 # Usage:
 #   scripts/shell/tests/billing-webhook-smoke-test.sh
 #   scripts/shell/tests/billing-webhook-smoke-test.sh --env /path/to/custom.env

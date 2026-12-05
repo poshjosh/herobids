@@ -43,6 +43,16 @@
 # billing-webhook-smoke       Tier 3  Requires BILLING_PRIMARY_PROVIDER=creem.
 #                                     Default dev config uses 'mock' provider.
 #                                     Set in config/{staging,production}.yaml.
+#                                     Needs test-mode Stripe/Creem keys, which exist only
+#                                     for staging; it cannot run against production
+#                                     (NODE_ENV=production refuses mock billing, and tiers
+#                                     3-6 refuse production targets). Run it against the
+#                                     local stack with the mock provider.
+#
+# billing-creem-cancel-upgrade-smoke  (not in any tier — manual)
+#                                     Calls Creem's real test-mode API, so it needs a
+#                                     creem_test_* key plus EXTERNAL_SUBSCRIPTION_ID and is
+#                                     staging-only. Never run against production. Run by hand.
 #
 # agent-trade-test            Tier 5  Self-skips on a cold Ollama, as below; reported as SKIP (exit 77).
 # scanner-provider-smoke      Tier 5  (disabled by default — see CURRENT STATE.)
@@ -60,6 +70,19 @@
 #
 # autoscale-smoke             Tier 6  Requires SSH to control plane and .env.backend.
 #                                     Pre-check: .env.backend file exists.
+#
+# Tier 6 guard                        The staging-existence check runs only when tier 6 is
+#                                     selected. If staging is not provisioned (no A record
+#                                     for staging.openaidom.com, or its /health is not 200),
+#                                     tier 6 is SKIPPED: the Summary shows a SKIP line, the
+#                                     other tiers still run, and the skip alone does not
+#                                     change the exit code (0). See
+#                                     infra/hetzner/docs/runbooks/recreate-staging.md.
+#                                     Tiers 3-6 ABORT with exit 2 (fail closed, no override)
+#                                     when HEROBIDS_ENV=production or API_BASE_URL / BASE_URL /
+#                                     CADDY_BASE_URL host is not on the allowlist
+#                                     (localhost, 127.0.0.1, ::1, host.docker.internal,
+#                                     staging.openaidom.com, *.staging.openaidom.com).
 #
 # telegram-messaging          Tier 6  Requires TELEGRAM_WEBHOOK_URL set.
 #                                     Webhook absence is a config choice; the
@@ -80,7 +103,8 @@
 #   3. API + DB              — requires API + Postgres
 #   4. Full stack (no keys)  — requires API + worker + DB, no venue credentials
 #   5. Full stack + venue    — requires full stack + Hyperliquid credentials
-#   6. External infra        — tests remote endpoints (staging/prod, Telegram)
+#   6. External infra        — tests remote endpoints (staging only, Telegram); refuses
+#                              production (exit 2); SKIPs when the staging stack is missing
 #   (tiers 3-5 also bring up the traderton boundary before api/worker)
 #
 # Usage:
@@ -97,6 +121,7 @@
 #   Tier 5 also needs: HL_API_KEY, HL_SECRET, HL_WALLET_ADDRESS.
 #   Tier 6 also needs: TELEGRAM_BOT_TOKEN, TEST_CHAT_IDS (telegram),
 #                      CADDY_BASE_URL (caddy, defaults to staging).
+#   Never point tiers 3-6 at production (.env.ops.production): they are refused.
 #
 # Stack lifecycle:
 #   - Postgres and Redis are started if not already healthy.
@@ -127,6 +152,8 @@ COMPOSE_FILE="${ROOT}/docker-compose.yaml"
 
 # One definition of the traderton-boundary bring-up — shared with with-boundary.sh.
 source "${ROOT}/scripts/shell/run/boundary.sh"
+# Fail-closed production allowlist guard (exit 2) and staging-existence check.
+source "${SCRIPT_DIR}/_require-staging.sh"
 
 # ─── NPM_TOKEN for Docker builds ─────────────────────────────────────────────
 # The migrate/api/worker/web images pull @poshjosh/contracts from GitHub Packages
@@ -448,6 +475,25 @@ export TICK_INTERVAL_MS TIMEOUT_MS CADDY_BASE_URL
 export LLM_PROVIDER LLM_LIGHT_MODEL LLM_HEAVY_MODEL
 export DOCKER_COMPOSE_UP DOCKER_COMPOSE_DOWN SKIP_TEARDOWN
 
+# ─── Production guards (fail closed, no override) ───────────────────────────
+# Tiers 3-6 create users/agents against API_BASE_URL (which an env file such as
+# .env.ops.production can point at production) and tier 6 targets staging hosts.
+# Refuse a non-allowlisted target up front (exit 2), before any stack is started.
+# Tiers 1-2 are local-only. Tier 6 additionally needs the staging stack: when it
+# does not exist, tier 6 is SKIPPED (visible in the Summary) instead of aborting
+# the whole run, so `--all` still runs tiers 1-5.
+if tier_enabled 3 || tier_enabled 4 || tier_enabled 5 || tier_enabled 6; then
+  refuse_production_target
+fi
+TIER6_RUNNABLE=false
+if tier_enabled 6; then
+  if staging_exists; then
+    TIER6_RUNNABLE=true
+  else
+    warn "Skipping tier 6: staging stack is not provisioned (see infra/hetzner/docs/runbooks/recreate-staging.md)"
+    RESULTS+=("${YELLOW}SKIP${RESET}  tier 6 external infra (staging stack not provisioned)")
+  fi
+fi
 # ══════════════════════════════════════════════════════════════════════════════
 # Tier 1: No-stack tests (pure vitest, no services needed)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -656,7 +702,7 @@ fi
 # Tier 6: External infra checks  [opt-in]
 # ══════════════════════════════════════════════════════════════════════════════
 
-if tier_enabled 6; then
+if ${TIER6_RUNNABLE}; then
   header "Tier 6 / External infra checks"
 
   # --- Autoscale smoke test ---

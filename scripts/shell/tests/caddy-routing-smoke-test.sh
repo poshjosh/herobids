@@ -13,11 +13,21 @@
 #   BASE_URL   Base URL of the stack (default: https://staging.openaidom.com). Must be the
 #              Caddy entry point (port 80/443), not the API port directly.
 #
-# Exit code: 0 if all checks pass, 1 if any check fails.
+# Staging only: any target outside the allowlist (HEROBIDS_ENV=production, or a BASE_URL /
+# CADDY_BASE_URL host other than localhost, 127.0.0.1, ::1, host.docker.internal,
+# staging.openaidom.com, *.staging.openaidom.com) is refused with exit 2,
+# and a missing staging stack exits 3 (see
+# infra/hetzner/docs/runbooks/recreate-staging.md).
+#
+# Exit code: 0 if all checks pass, 1 if any check fails, 2 if the target is
+# production, 3 if the staging stack does not exist.
 
 set -euo pipefail
 
 BASE_URL="${1:-${BASE_URL:-https://staging.openaidom.com}}"
+# Fail closed on production / missing staging before any request is made.
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_require-staging.sh"
+require_staging_target
 
 # ── Colour helpers ──────────────────────────────────────────────────────────
 

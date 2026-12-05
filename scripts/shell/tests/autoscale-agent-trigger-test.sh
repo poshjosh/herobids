@@ -3,7 +3,7 @@
 #
 # STATUS: EXPERIMENTAL — This test has known reliability issues with cleanup
 # and node lifecycle. It may leave orphaned agents or nodes, and incurs LLM
-# costs. Run only in staging with close monitoring. See the
+# costs. Run only in staging (enforced: production is refused) with close monitoring. See the
 # autoscale-smoke-test.sh for a reliable read-only alternative.
 #
 # Creates enough agents via the API to consume cluster capacity below the
@@ -16,7 +16,11 @@
 #     --env-file .env.ops.staging
 #
 # Options:
-#   --env <name>              Target environment: staging or production (default: staging).
+#   --env <name>              Target environment. Only staging is accepted: production is
+#                             refused (exit 2, no override). Omitting --env resolves to
+#                             production (the _ssh_opts.sh default), so pass --env staging.
+#                             If staging is not provisioned the test exits 3 (see
+#                             infra/hetzner/docs/runbooks/recreate-staging.md).
 #   --backend-env-file <path> Path to .env.backend file (for resolving server IP via terraform).
 #   --env-file <path>         Path to env file with TEST_EMAIL, TEST_PASSWORD, API_BASE_URL.
 #   --skip-cleanup            Leave agents running for manual inspection.
@@ -32,7 +36,8 @@
 #   - SSH access to the control plane (herobids_deploy_key).
 #   - /etc/herobids/autoscale.env present on the server.
 #
-# Exit code: 0 if scale-out triggered and verified, 1 if any check fails.
+# Exit code: 0 if scale-out triggered and verified, 1 if any check fails, 2 if the
+# target is production, 3 if the staging stack does not exist.
 
 set -euo pipefail
 
@@ -82,6 +87,8 @@ check() {
 
 parse_env_flag "$@"
 shift $((HEROBIDS_ENV_SHIFT)) 2>/dev/null || true
+# Production / missing-staging guard runs right after argument parsing (below).
+source "${SCRIPT_DIR}/_require-staging.sh"
 
 BACKEND_ENV_FILE="${BACKEND_ENV_FILE:-${ROOT}/infra/hetzner/.env.backend}"
 ENV_FILE=""
@@ -121,6 +128,8 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+# Guard after parsing so --help is honoured only as a real flag (never as an option value).
+require_staging_target
 
 # Source env file if provided (for TEST_EMAIL, TEST_PASSWORD, API_BASE_URL)
 if [[ -n "${ENV_FILE}" ]]; then
@@ -152,6 +161,7 @@ fi
 
 # ─── Defaults ─────────────────────────────────────────────────────────────────
 
+refuse_production_target  # the env files may have exported HEROBIDS_ENV / API_BASE_URL
 API="${API_BASE_URL:-${CADDY_BASE_URL:-http://localhost:3000}}"
 TEST_EMAIL="${TEST_EMAIL:-}"
 TEST_PASSWORD="${TEST_PASSWORD:-}"

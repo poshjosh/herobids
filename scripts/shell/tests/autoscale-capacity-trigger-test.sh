@@ -3,7 +3,7 @@
 #
 # STATUS: EXPERIMENTAL — This test has known reliability issues with cleanup
 # and node lifecycle. It may leave orphaned jobs or nodes. Run only in staging
-# with close monitoring. See the autoscale-smoke-test.sh for a reliable
+# (enforced: production is refused) with close monitoring. See the autoscale-smoke-test.sh for a reliable
 # read-only alternative.
 #
 # Submits dummy Nomad jobs to consume free slots, waits for the autoscaler to
@@ -15,7 +15,11 @@
 #     --env staging --backend-env-file infra/hetzner/.env.backend
 #
 # Options:
-#   --env <name>              Target environment: staging or production (default: staging).
+#   --env <name>              Target environment. Only staging is accepted: production is
+#                             refused (exit 2, no override). Omitting --env resolves to
+#                             production (the _ssh_opts.sh default), so pass --env staging.
+#                             If staging is not provisioned the test exits 3 (see
+#                             infra/hetzner/docs/runbooks/recreate-staging.md).
 #   --backend-env-file <path> Path to .env.backend file (for resolving server IP via terraform).
 #   --skip-cleanup            Leave dummy jobs running for manual inspection.
 #   --help                    Show this help message.
@@ -26,7 +30,8 @@
 #   - /etc/herobids/autoscale.env present on the server.
 #   - AUTOSCALE_DESTRUCTIVE=true (opt-in, since this creates real cloud resources).
 #
-# Exit code: 0 if scale-out triggered and verified, 1 if any check fails.
+# Exit code: 0 if scale-out triggered and verified, 1 if any check fails, 2 if the
+# target is production, 3 if the staging stack does not exist.
 
 set -euo pipefail
 
@@ -75,6 +80,8 @@ check() {
 
 parse_env_flag "$@"
 shift $((HEROBIDS_ENV_SHIFT)) 2>/dev/null || true
+# Production / missing-staging guard runs right after argument parsing (below).
+source "${SCRIPT_DIR}/_require-staging.sh"
 
 BACKEND_ENV_FILE="${BACKEND_ENV_FILE:-${ROOT}/infra/hetzner/.env.backend}"
 
@@ -105,6 +112,8 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+# Guard after parsing so --help is honoured only as a real flag (never as an option value).
+require_staging_target
 
 # Source backend env file if provided
 if [[ -n "${BACKEND_ENV_FILE}" ]]; then
@@ -119,6 +128,7 @@ if [[ -n "${BACKEND_ENV_FILE}" ]]; then
   fi
 fi
 
+refuse_production_target  # an env file may have exported HEROBIDS_ENV / API_BASE_URL
 # ─── Resolve server IP ───────────────────────────────────────────────────────
 
 SERVER_IP=""

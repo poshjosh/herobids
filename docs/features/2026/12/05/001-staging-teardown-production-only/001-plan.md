@@ -395,3 +395,12 @@ D1 to D6 are implemented and committed in traderton. The saved-plan flow was rev
 - **M3 (MEDIUM)** If `state list` shows leftovers after destroy, the script only warns and exits 0 with "Teardown complete". Exit non-zero and print the banner only when state is empty.
 - LOW: expected count of 5 is hard-coded (add an offline-guards check against `main.tf`); SIGINT is untested; `plan_matches_expectation` hides `terraform show` stderr; docs could mention manual recovery.
 - **Operator note for 4.2:** check `state list` is empty and that the Hetzner volume `traderton-staging-data` is gone after the run, whatever the script prints.
+
+### Item 7a (guardrails code + recreate-staging runbook) — DONE — review 5 and 6
+Review 5 found a HIGH denylist bypass (fixed: allowlist with host normalisation, 150 test assertions) plus MEDIUMs (`--help` substring skip, runbook claims, `--all` aborting when staging is missing; all fixed). Review 6 found no CRITICAL/HIGH. Remaining LOW:
+- `run-extra-tests.sh --dry-run` exits before the production guard (harmless: no services start).
+- `recreate-staging.md` hardcodes `/Users/chinomso.ikwuagwu/dev_ai/traderton/infra/hetzner`; use a repo-relative or placeholder path.
+- Known gap (documented in `_require-staging.sh`): standalone tier scripts (`agent-trade-test.sh`, `bot-trade-test.sh`, `connection-cycle-test.sh`, etc.) accept a production `API_BASE_URL` when run directly. `run-extra-tests.sh` guards the tiered path.
+- The autoscale scripts call `refuse_production_target` twice (redundant but cheap).
+- Pre-existing, not ours: `billing-webhook-smoke-test.sh` fails `bash -n` at HEAD; `run-extra-tests.sh` aborts with exit 2 when `~/.npmrc` has no `_authToken` line (grep under `set -e`/`pipefail`).
+- Still pending in Phase 7 (after the teardown): docs that say staging is not provisioned (README tables, `smoke-test-staging.md` banner, `useful-commands.md`, `production-notes.md` section 5, lessons-learnt #23, `.github/skills/*`), the optional explicit `--env` for `reset.sh`/`reset-and-run.sh`, and the traderton docs.

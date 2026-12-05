@@ -10,6 +10,12 @@
 # docs/bug-reports/2026/08/15/002-creem-cancel-upgrade-subscription-payload.md)
 # and unit tests only assert the request we send, not that Creem accepts it.
 #
+# Environment scope: staging-only and MANUAL. It needs a real creem_test_* key and
+# a live test-mode subscription, which exist only for staging (re-create staging
+# with infra/hetzner/docs/runbooks/recreate-staging.md first). It cannot run
+# against production (NODE_ENV=production refuses mock billing, and production
+# holds live keys). It is not part of any run-extra-tests.sh tier.
+#
 # Prerequisite (one-time, manual — Creem has no API-only way to create a
 # subscription; it requires a hosted checkout):
 #   1. Set CREEM_API_KEY to a real `creem_test_*` key from the Creem dashboard.

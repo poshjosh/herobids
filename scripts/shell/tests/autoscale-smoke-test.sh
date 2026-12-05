@@ -11,7 +11,14 @@
 #   scripts/shell/tests/autoscale-smoke-test.sh --env staging --destructive --backend-env-file infra/hetzner/.env.backend
 #
 # Options:
-#   --env <name>              Target environment: staging or production (default: staging).
+#   --env <name>              Target environment. Only staging is accepted: production is
+#                             refused (exit 2, no override), even though this test is
+#                             read-only. Omitting --env resolves to production (the
+#                             _ssh_opts.sh default), so pass --env staging. If staging is
+#                             not provisioned the test exits 3 (see
+#                             infra/hetzner/docs/runbooks/recreate-staging.md). For
+#                             read-only production checks use
+#                             infra/hetzner/scripts/smoke-test.sh --env production.
 #   --backend-env-file <path> Path to .env.backend file (for resolving server IP via terraform).
 #   --destructive             Also run a real scale-out + scale-in cycle (costs money, takes ~5 min).
 #   --help                    Show this help message.
@@ -21,7 +28,8 @@
 #   - SSH access to the control plane (herobids_deploy_key).
 #   - /etc/herobids/autoscale.env present on the server.
 #
-# Exit code: 0 if all checks pass, 1 if any check fails.
+# Exit code: 0 if all checks pass, 1 if any check fails, 2 if the target is
+# production, 3 if the staging stack does not exist.
 
 set -euo pipefail
 
@@ -68,6 +76,8 @@ check() {
 
 parse_env_flag "$@"
 shift $((HEROBIDS_ENV_SHIFT)) 2>/dev/null || true
+# Production / missing-staging guard runs right after argument parsing (below).
+source "${SCRIPT_DIR}/_require-staging.sh"
 
 DESTRUCTIVE=false
 BACKEND_ENV_FILE="${BACKEND_ENV_FILE:-${ROOT}/infra/hetzner/.env.backend}"
@@ -99,6 +109,8 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+# Guard after parsing so --help is honoured only as a real flag (never as an option value).
+require_staging_target
 
 # Source backend env file if provided (for terraform output to get server IP)
 if [[ -n "${BACKEND_ENV_FILE}" ]]; then
@@ -113,6 +125,7 @@ if [[ -n "${BACKEND_ENV_FILE}" ]]; then
   fi
 fi
 
+refuse_production_target  # an env file may have exported HEROBIDS_ENV / API_BASE_URL
 # ─── Resolve server IP ───────────────────────────────────────────────────────
 
 SERVER_IP=""
