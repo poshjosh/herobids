@@ -387,3 +387,11 @@ Wrong-env risk is contained by design (state key, workspace and `TF_DATA_DIR` al
 - **D5 (MEDIUM)** Tests never assert the `-var-file`/`-var` arguments that reach terraform, nor guard-evasion var files (nested key, comment) or `TF_VAR_environment` leakage. The wrong-var-file and missing-var-file cases do not assert zero terraform calls.
 - D6 (MEDIUM, optional) A token for the wrong Hetzner project can drop resources from state on refresh and leave them running orphaned. Add a post-destroy `state list` empty check.
 - LOW: offline-guards greps are string presence only; `--help` test checks exit code only; `TF_CLI_ARGS_plan/_destroy` unset is untested; SIGHUP not trapped.
+
+### Item 4.1b (destroy.sh hardening D1 to D6) — DONE — review 4 (no CRITICAL/HIGH)
+D1 to D6 are implemented and committed in traderton. The saved-plan flow was reviewed against real Terraform semantics (override present at plan time, `apply <plan>` takes no `-var`). The expected resource count of 5 matches `main.tf`. Not verified until the real run (4.2): real `terraform show -json` shape against a real destroy plan, and `state list` on the real backend. Remaining, all deferred:
+- **M1 (MEDIUM)** After a partially failed destroy (or a resource deleted by hand) the next run sees fewer than 5 deletions and aborts with "wrong state", so it cannot finish a teardown. Print the actual count and addresses and document manual recovery, or add an `--expect-count N` flag.
+- **M2 (MEDIUM)** The test stub does not fail `plan -destroy` when the override file is missing, and does not reject `-var` on `apply <plan>`. A regression that moves the override write after the plan would pass the tests.
+- **M3 (MEDIUM)** If `state list` shows leftovers after destroy, the script only warns and exits 0 with "Teardown complete". Exit non-zero and print the banner only when state is empty.
+- LOW: expected count of 5 is hard-coded (add an offline-guards check against `main.tf`); SIGINT is untested; `plan_matches_expectation` hides `terraform show` stderr; docs could mention manual recovery.
+- **Operator note for 4.2:** check `state list` is empty and that the Hetzner volume `traderton-staging-data` is gone after the run, whatever the script prints.
