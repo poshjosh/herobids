@@ -61,6 +61,7 @@ Run only production for both repos. Keep staging re-creatable later. Save about 
 Every destructive step needs explicit owner approval when it is executed. Each lists what can go wrong and whether it can be undone. Gates are hard stops.
 
 ### [PENDING] Phase 0. Fix, deploy and verify traderton production backups (prerequisite)
+Status 2026-12-05: 0.1 DONE (finding below), 0.2/0.3/0.2b DONE and committed in traderton (3ee5de8, fc66408; not pushed). 0.4 BLOCKED on owner input: a restic repository and credentials for `.env.backup.production`, plus approval to push and deploy to production.
 
 **0.1 Confirm the current state, read-only on the production host** (ssh with the production key, `~/.ssh/traderton_deploy_production_key`, via `_ssh_opts.sh` after `TRADERTON_ENV=production`; no changes):
 - `ls -la /opt/traderton/ /etc/traderton-*/` (is there a staging path or symlink on the prod host?)
@@ -157,6 +158,7 @@ Destroy herobids first. It depends on traderton staging, not the other way round
 - Failure modes: a stale state lock (wait, or ask for approval before force-unlock); partial destroy (rerun the same command, it is idempotent for what remains); a Hetzner network still attached (rerun).
 
 ### [PENDING] Phase 4. Add traderton `destroy.sh`, then destroy traderton staging
+Status 2026-12-05: 4.1 and 4.1b DONE and committed in traderton (95ca599, fa707ff; not pushed). 4.2 (the real destroy) PENDING, blocked on G0 and Phase 3, needs owner approval.
 **4.1 Code** (new `traderton: infra/hetzner/scripts/destroy.sh`, mirrors herobids):
 - `--env staging|production` is **required**, no default. Do not source `_ssh_opts.sh` (it defaults `TRADERTON_ENV` to staging). Validate against `^(staging|production)$`. `--help` always works.
 - Flags: `--var-file`, `--backend-env-file` (default `.env.terraform`), `--yes`, `--i-understand-this-is-production` (required for `--env production`).
@@ -205,6 +207,7 @@ Add `infra/hetzner/docs/runbooks/recreate-staging.md` (herobids) with this recip
 3. Re-register webhooks (Telegram `setWebhook`, Stripe test, Creem test) and OAuth redirect URIs. Follow `reprovision-runbook.md` for the ordered steps.
 
 ### [PENDING] Phase 7. Guardrails, code and docs after teardown
+Status 2026-12-05: 7a (guardrail code, tests, `recreate-staging.md`) DONE and committed in herobids (c0bf0056). 7b (docs that say staging is not provisioned, traderton docs, optional explicit `--env` for reset scripts) PENDING until the teardown has actually happened.
 Herobids code commits (they can land before Phase 3, nothing depends on teardown):
 - New helper `scripts/shell/tests/_require-staging.sh` with `require_staging_target`:
   - Fail closed (exit 2) when `HEROBIDS_ENV=production`, whether passed by `--env`, exported in the shell, or sourced from an env file such as `.env.ops.production`. No override flag.
