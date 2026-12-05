@@ -366,3 +366,14 @@ Items M1 to M4 are tracked as plan item **0.2b** below and must be fixed before 
 ### New plan items added by the coordinator
 - **[PENDING] 0.2b** Address M1 to M4 and, where cheap, L2, L3 and L4 in the traderton repo (offline, with tests). Then re-review.
 - **[PENDING] 0.4-pre** Production host needs `.env.backup.production` (restic repo URL ending in `/production`, `RESTIC_PASSWORD`, S3 keys, alert settings) and a mail path or an accepted syslog-only alert. The owner must supply the restic repository and credentials (see section 8). The 0.1 finding shows no such file exists on the host.
+
+### Item 0.2b (rework of M1 to M4, L2 to L5) — DONE — review 2 (no CRITICAL/HIGH)
+M1 to M4 and L2 to L5 from review 1 are fixed and committed in traderton. L1 (install backup units before the readiness gate) was deliberately skipped: it changes deploy ordering and failure semantics. Remaining:
+- **M-1 (MEDIUM)** `mount-data.sh` aborts on a transient `blkid`/`wipefs` failure and `traderton-data.service` is `Type=oneshot` with no retry, so Docker would stay down until an operator intervenes (safer than the old reformat-on-error). Consider a 3-try retry of the `blkid` probe. Otherwise it is a documented operator action.
+- **M-2 (MEDIUM)** `render_unit` is fail-safe (never truncates an installed unit when the template is missing or `sed` fails) but not crash-atomic, since `install` rewrites the destination. Either rename the comments and docs to "fail-safe render" or install to a temp name in `/etc/systemd/system` and `mv -f`.
+- **M-3 (MEDIUM)** `assert_repository_for_env` rejects only an exact other-env path segment, so a prefix like `s3:https://h/staging-backups/traderton/production` passes. The `/<env>` suffix is the real guard. Note the trade-off in the docs or add a substring warning.
+- L-1 Case-insensitive suffix match accepts `.../PRODUCTION` although S3 keys are case-sensitive.
+- L-2 The deploy-time subshell read ignores `set -e` inside `$(...) ||`, so it can disagree with the run-time read. It fails closed at run time.
+- L-3 A syntax error in `.env.backup` is hidden behind a generic "Could not read" message.
+- L-4 `blkid ... 2>/dev/null` hides the reason for a failure.
+- L-5 The tests mock `blkid`/`wipefs`. Do one manual check on a scratch volume. No test covers a `sed` failure inside `render_unit` or `blkid` exit 2 with output.
