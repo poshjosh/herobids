@@ -61,7 +61,7 @@ Run only production for both repos. Keep staging re-creatable later. Save about 
 Every destructive step needs explicit owner approval when it is executed. Each lists what can go wrong and whether it can be undone. Gates are hard stops.
 
 ### [PENDING] Phase 0. Fix, deploy and verify traderton production backups (prerequisite)
-Status 2026-12-05: 0.1 DONE (finding below), 0.2/0.3/0.2b DONE and committed in traderton (3ee5de8, fc66408; not pushed). 0.4 BLOCKED on owner input: a restic repository and credentials for `.env.backup.production`, plus approval to push and deploy to production.
+Status 2026-12-05: 0.1 DONE (finding below), 0.2/0.3/0.2b DONE and committed in traderton (3ee5de8, fc66408). **Owner decision 2026-12-05: backups use plain AWS S3 for both staging and production, no restic anywhere.** Implemented in traderton 4ec6d4c (S3 upload through a pinned `amazon/aws-cli` docker image, object-size verification before the success marker, retention by S3 lifecycle rule, `BACKUP_S3_URI` must be lowercase `s3://`, end in `/<env>`). Where this section below says "restic", read "S3 backup": `RESTIC_REPOSITORY` is now `BACKUP_S3_URI`, `restic snapshots` is `aws s3 ls`, and `traderton-<env>` snapshot tags are the `s3://bucket/.../<env>/` prefix. Commits are not pushed; the owner pushes and deploys traderton. 0.4 needs the owner to create the bucket, a backup-only IAM user, and `.env.backup.production` (see `infra/hetzner/docs/restore-backup.md`).
 
 **0.1 Confirm the current state, read-only on the production host** (ssh with the production key, `~/.ssh/traderton_deploy_production_key`, via `_ssh_opts.sh` after `TRADERTON_ENV=production`; no changes):
 - `ls -la /opt/traderton/ /etc/traderton-*/` (is there a staging path or symlink on the prod host?)
@@ -192,7 +192,7 @@ Hand-off items if there is no local access. Do these after Phases 3 and 4 so sta
 | Staging Telegram bot webhook | Telegram API `deleteWebhook` with the staging bot token (`OpenAIdomStagingBot`, `TELEGRAM_BOT_TOKEN` in `.env.staging`) | Optional: revoke the bot token in BotFather if the bot will not be reused. Keep the bot if staging will return, it just needs `setWebhook` again. |
 | Stripe test-mode and Creem test webhook endpoints that point at `staging.openaidom.com` | Stripe and Creem dashboards | Remove or disable. They would otherwise retry against a dead host. |
 | OAuth redirect URIs for staging | Google console for `GOOGLE_CLIENT_ID` (same client in both envs, per owner) | Cosmetic. Remove only the staging URIs. Do not touch production URIs. |
-| restic snapshots tagged `traderton-staging` | Backup bucket | Owner said no archive. If staging and production share one restic repo: list with `restic snapshots --tag traderton-staging`, confirm `traderton-production` snapshots exist (G0), then `restic forget --prune` the staging snapshot ids only. If each env has its own prefix: delete the staging prefix. Run only after G0. Destructive, cannot be undone. |
+| S3 backups under `s3://<bucket>/.../staging/` | Backup bucket | Owner said no archive. List the staging prefix with `aws s3 ls`, confirm the `.../production/` prefix has a verified backup (G0), then delete only the staging prefix (versioned bucket: also delete versions or let the lifecycle rule expire them). Run only after G0. Destructive, cannot be undone. |
 | Hetzner Primary IP quota | Console | Freed automatically (2 per server). Nothing to do, just note it. |
 | Any staging-only objects not in Terraform | SES verified identities, S3/object-storage buckets for uploads | Unknown, see section 8. List before closing the work. |
 
@@ -407,3 +407,11 @@ Review 5 found a HIGH denylist bypass (fixed: allowlist with host normalisation,
 - The autoscale scripts call `refuse_production_target` twice (redundant but cheap).
 - Pre-existing, not ours: `billing-webhook-smoke-test.sh` fails `bash -n` at HEAD; `run-extra-tests.sh` aborts with exit 2 when `~/.npmrc` has no `_authToken` line (grep under `set -e`/`pipefail`).
 - Still pending in Phase 7 (after the teardown): docs that say staging is not provisioned (README tables, `smoke-test-staging.md` banner, `useful-commands.md`, `production-notes.md` section 5, lessons-learnt #23, `.github/skills/*`), the optional explicit `--env` for `reset.sh`/`reset-and-run.sh`, and the traderton docs.
+
+### Item 0.2c (restic replaced by AWS S3) — DONE — review 7 (no CRITICAL/HIGH)
+Committed in traderton as 4ec6d4c. Review MEDIUMs were fixed in the same commit (uppercase `S3://`, multiple trailing slashes, restore doc step 1, `docker pull` of the aws-cli image in `deploy-on-host.sh` before any unit is installed). Remaining:
+- LOW: the aws-cli image is pinned by tag (`2.32.29`), not by digest.
+- LOW: `docker pull` runs before `mount-data.sh` and the docker data-root unit. On production the Docker root is still `/var/lib/docker`, so this is harmless; move the pull after `systemctl enable --now traderton-data.service` if that ever matters.
+- LOW: `cloud-init.sh.tftpl` still installs the unused `restic` package (left alone on purpose: editing it would force a VM replacement because `user_data` is immutable). Remove it the next time the VM is replaced.
+- Not verified until Phase 0.4 on the real host: a real S3 upload with the IAM policy, the `amazon/aws-cli` image pull from Docker Hub on the host, the bucket lifecycle rule, and a real restore.
+- Owner actions for 0.4: create the bucket (versioning and SSE-S3 on, lifecycle rule expiring objects under each env prefix after about 35 days and aborting incomplete multipart uploads), create a dedicated backup-only IAM user (policy JSON is in `docs/restore-backup.md`), write `.env.backup.production` with `BACKUP_S3_URI=s3://<bucket>/traderton/production`, the keys and region, and make sure Terraform-state credentials are not reused.

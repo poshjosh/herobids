@@ -48,7 +48,7 @@ or a leaked staging secret unlocks production too.
 - Traderton `.env.staging`: `BOUNDARY_SIGNING_SECRET` must equal herobids'
   `TRADERTON_BOUNDARY_HMAC_SECRET` (same key id `herobids-k1`, same consumer id). Generate
   one value and put it in both files. It must differ from the production value.
-- Traderton `.env.backup.staging`: its own `RESTIC_PASSWORD`; see step 2.
+- Traderton `.env.backup.staging`: its own backup-only AWS key; see step 2.
 - Staging test-mode keys: Stripe test and Creem `creem_test_*` keys, never the live keys.
 
 Templates: `infra/hetzner/.env.environment.example` (herobids) and, in the traderton repo,
@@ -66,9 +66,10 @@ bash plan-apply.sh --env staging --backend-env-file .env.terraform
 1. `plan-apply.sh --env staging` selects `staging.tfvars`, the existing `staging`
    workspace and key `traderton/staging/terraform.tfstate`. Read the plan, then confirm.
 2. Create `.env.backup.staging` from `.env.backup.environment.example`.
-   `RESTIC_REPOSITORY` must end with `/staging` (for example
-   `s3:https://<host>/<bucket>/traderton/staging`); the deploy refuses a repository for another environment.
-   Run `restic init` once for that repository.
+   `BACKUP_S3_URI` must be lowercase `s3://` and end with `/staging` (for example
+   `s3://<bucket>/traderton/staging`); the deploy refuses a URI for another environment.
+   Use the backup-only IAM user described in the traderton repo's `infra/hetzner/docs/restore-backup.md`
+   (not the Terraform-state credentials). The bucket lifecycle rule handles retention.
 3. DNS: point A records for `api.staging.traderton.com` and `staging.traderton.com` at the new
    server IP (`terraform output -raw public_ip` in the staging data dir, or the Hetzner console).
 4. Deploy:
