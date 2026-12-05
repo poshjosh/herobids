@@ -252,7 +252,12 @@ describe('failure messages', () => {
 
 describe('version labels', () => {
   it('shows the pinned tag', () => {
-    expect(formatImageVersion(OLD_REF, null)).toBe('sha-1a2b3c4');
+    expect(formatImageVersion(OLD_REF, null)).toBe('1a2b3c4');
+  });
+
+  it('shortens a full commit tag to its first 8 characters', () => {
+    const fullRef = 'ghcr.io/poshjosh/herobids-agent:sha-983ab197596dbef682ee2b1a9c7bdd605edc05c9';
+    expect(formatImageVersion(fullRef, null)).toBe('983ab197...');
   });
 
   it('shows a short digest when the ref has no useful tag', () => {

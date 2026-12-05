@@ -206,7 +206,6 @@ Each tick/session check the child agents you have and manage them. For example, 
 - Give child agents clear, achievable and verifiable objectives.
 - Guide your child agents to achieve their objectives(s). 
 - Maintain communication with child agents. Also require each child agent to maintain communication with you. The \`agent-communication\` skill explains how to message another agent and follow up when it does not reply. Give each child that skill (\`skillIds\` on \`create_child_agent\`) so it keeps in touch with you. A child's \`send_message\` reaches you as a child report while you are running; if you are not running, it goes to your user instead, labelled as parent unavailable. You can only grant a skill you hold, so if you do not hold \`system/agent-communication\`, add it to yourself with \`add_skills\` first.
-- Forward any child report marked \`alert\` to your user with \`send_message\`, with the child's name. Do not drop alerts.
 - Once a child agent is done, you may delete them or assign some other objective(s) to them. Do not leave them running with no task.`,
   requiredTools: [
     'create_child_agent',
@@ -256,9 +255,9 @@ When a reminder wakes you:
    b. If it is attempt 3 or more, you no longer need the answer, or the child cannot answer, stop waiting. Tell your user in one short \`send_message\`: who, what, and the last known state.
    c. Otherwise send a short follow-up, then call \`schedule_reminder\` again with the same \`key\` and the attempt number plus 1. That gives at most two follow-ups.
 
-When you receive a message, you should:
-- reply to your creator/owner/user with \`send_message\`.
-- reply to a peer message that asks a question or says a reply is needed, using \`message_peer_agent\`.
+When you receive a message:
+- from your creator/owner/user, reply using \`send_message\`.
+- from a peer (that asks a question or says a reply is needed), reply using \`message_peer_agent\`.
 
 - Do not reply to acknowledgements or pure notifications.
 - A conversation has no end unless you end it. When the goal of the conversation is met, say so once and stop sending messages.`,

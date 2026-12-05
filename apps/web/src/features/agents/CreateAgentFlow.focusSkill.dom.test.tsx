@@ -178,12 +178,6 @@ describe('CreateAgentFlow focus skill', () => {
     expect(optionLabels(focusSelect()!)).toEqual(['Searched capability']);
   });
 
-  it('shows the hint that the focus skill instructions are in the prompt and others are read on demand', () => {
-    toggle('cap-a');
-    const hint = screen.getByText(text('agents.focusSkill.hint'));
-    expect(focusSelect()!.getAttribute('aria-describedby')).toBe(hint.id);
-  });
-
   it('sends the pre-selected focus skill in the create payload', async () => {
     toggle('cap-a');
     toggle('cap-b');

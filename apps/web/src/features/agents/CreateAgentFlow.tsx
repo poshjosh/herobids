@@ -100,7 +100,7 @@ interface IntentState {
   subscribedSources: string[];
   pendingFiles: File[];
   permissionLevel: 'restricted' | 'standard' | 'full';
-  /** Only sent when the children skill is selected and the plan allows children. */
+  /** Only sent when the children skill is selected and the plan allows children. Skills default on, connections off. */
   grantAnySkillToChildren: boolean;
   grantAnyConnectionToChildren: boolean;
 }
@@ -208,7 +208,8 @@ export function CreateAgentFlow({
     subscribedSources: ['watch_threshold', 'discovery_delta', 'regime_change'],
     pendingFiles: [],
     permissionLevel: 'standard',
-    grantAnySkillToChildren: false,
+    // Skills start on: this is convenience, not reach (the agent can add any selectable skill to itself). Connections stay off.
+    grantAnySkillToChildren: true,
     grantAnyConnectionToChildren: false,
     };
   });

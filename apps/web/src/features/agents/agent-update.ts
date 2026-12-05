@@ -251,13 +251,23 @@ function parseImageRef(ref: string): { name: string; tag: string | null; digest:
   };
 }
 
+const COMMIT_TAG = /^sha-([0-9a-f]+)$/i;
+const SHORT_COMMIT_LENGTH = 8;
+
+/** A commit tag such as `sha-983ab197596d...` reads as `983ab197...`. Other tags are shown as they are. */
+function formatTag(tag: string): string {
+  const commit = COMMIT_TAG.exec(tag)?.[1];
+  if (commit === undefined) return tag;
+  return commit.length > SHORT_COMMIT_LENGTH ? `${commit.slice(0, SHORT_COMMIT_LENGTH)}...` : commit;
+}
+
 /**
- * Short, human label for a version: a pinned tag such as `sha-1a2b3c4`, else a short digest, else the
- * image name. Null when nothing is recorded, which the UI shows as "version unknown".
+ * Short, human label for a version: a pinned tag (a commit tag such as `sha-983ab197596d` shows as `983ab197...`),
+ * else a short digest, else the image name. Null when nothing is recorded, which the UI shows as "version unknown".
  */
 export function formatImageVersion(ref: string | null, digest: string | null): string | null {
   const parsed = ref ? parseImageRef(ref) : null;
-  if (parsed?.tag && parsed.tag !== 'latest') return parsed.tag;
+  if (parsed?.tag && parsed.tag !== 'latest') return formatTag(parsed.tag);
   const knownDigest = digest ?? parsed?.digest ?? null;
   if (knownDigest) return shortDigest(knownDigest);
   if (parsed?.tag) return parsed.tag;

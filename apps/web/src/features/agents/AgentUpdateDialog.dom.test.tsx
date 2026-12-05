@@ -91,8 +91,8 @@ describe('AgentUpdateDialog confirmation', () => {
     const dialog = await screen.findByRole('dialog', { name: text('agents.update.title') });
     await within(dialog).findByText(text('agents.update.idleNote'));
 
-    expect(within(dialog).getByText('sha-1a2b3c4')).toBeTruthy();
-    expect(within(dialog).getByText('sha-9f8e7d6')).toBeTruthy();
+    expect(within(dialog).getByText('1a2b3c4')).toBeTruthy();
+    expect(within(dialog).getByText('9f8e7d6')).toBeTruthy();
     expect(within(dialog).getByText(
       'If your agent is working on a task, wait until it finishes before updating. An update while it is busy may fail and need to be repeated.',
     )).toBeTruthy();

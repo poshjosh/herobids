@@ -14,15 +14,14 @@ interface FocusSkillSelectProps {
 export function FocusSkillSelect({ candidates, value, onChange }: FocusSkillSelectProps) {
   const intl = useIntl();
   const selectId = useId();
-  const hintId = `${selectId}-hint`;
   if (candidates.length === 0) return null;
 
   return (
-    <div data-field="focusSkillId" style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '12px' }}>
+    // Same rhythm as the other fields: 20px between field groups, and FieldLabel supplies the label-to-input gap.
+    <div data-field="focusSkillId" style={{ marginTop: '20px' }}>
       <FieldLabel htmlFor={selectId}>{intl.formatMessage({ id: 'agents.focusSkill.label' })}</FieldLabel>
       <select
         id={selectId}
-        aria-describedby={hintId}
         style={{ ...inputStyle, cursor: 'pointer' }}
         value={value ?? ''}
         onChange={(event) => onChange(event.target.value)}
@@ -31,9 +30,6 @@ export function FocusSkillSelect({ candidates, value, onChange }: FocusSkillSele
           <option key={candidate.id} value={candidate.id}>{candidate.name}</option>
         ))}
       </select>
-      <div id={hintId} style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', lineHeight: '1.5' }}>
-        {intl.formatMessage({ id: 'agents.focusSkill.hint' })}
-      </div>
     </div>
   );
 }

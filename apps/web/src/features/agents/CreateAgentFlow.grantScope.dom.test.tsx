@@ -129,6 +129,7 @@ describe('CreateAgentFlow child grant scope', () => {
     await pickSkill('pick children skill');
 
     fireEvent.click(await screen.findByLabelText(CONNECTIONS_LABEL));
+    fireEvent.click(screen.getByLabelText(SKILLS_LABEL));
     const body = await createAndGetBody();
 
     expect(body).toMatchObject({
@@ -136,6 +137,18 @@ describe('CreateAgentFlow child grant scope', () => {
       grantAnySkillToChildren: false,
       grantAnyConnectionToChildren: true,
     });
+  });
+
+  it('starts with the skills option on and the connections option off', async () => {
+    mockMe(3);
+    renderFlow();
+    await pickSkill('pick children skill');
+
+    expect((await screen.findByLabelText(SKILLS_LABEL) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(CONNECTIONS_LABEL) as HTMLInputElement).checked).toBe(false);
+
+    const body = await createAndGetBody();
+    expect(body).toMatchObject({ grantAnySkillToChildren: true, grantAnyConnectionToChildren: false });
   });
 
   it('omits the flags when the children skill is not selected, even if they were ticked before', async () => {

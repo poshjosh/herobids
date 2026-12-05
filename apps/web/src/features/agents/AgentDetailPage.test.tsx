@@ -513,7 +513,7 @@ describe('AgentDetailPage software update', () => {
 
     expect(html).toContain('>Update</button>');
     expect(html).not.toContain('Check for updates');
-    expect(html).toContain('sha-1a2b3c4');
+    expect(html).toContain('>1a2b3c4<');
     expect(html).toContain(messages['agents.update.available']!);
   });
 
@@ -521,7 +521,7 @@ describe('AgentDetailPage software update', () => {
     const html = renderRunning(makeUpdateStatus({ currentImageRef: 'ghcr.io/poshjosh/herobids-agent:sha-9f8e7d6', updateAvailable: false }));
 
     expect(html).toContain('>Check for updates</button>');
-    expect(html).toContain('sha-9f8e7d6');
+    expect(html).toContain('>9f8e7d6<');
     expect(html).not.toContain(messages['agents.update.available']!);
   });
 
