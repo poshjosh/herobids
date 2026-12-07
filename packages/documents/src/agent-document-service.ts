@@ -39,7 +39,7 @@ export interface UploadDocumentResult {
 // ── Constants ───────────────────────────────────────────────────────────────
 
 // TODO: Move to operator config (agentDocumentUploads.maxUploadBytes).
-const MAX_UPLOAD_BYTES = 10 * 1_048_576; // 10 MiB
+export const DOCUMENT_UPLOAD_MAX_BYTES = 10 * 1_048_576; // 10 MiB
 
 /**
  * MIME types accepted for upload. Must be a subset of what we can handle.
@@ -85,11 +85,11 @@ export function checkUploadable(params: { mimeType: string; sizeBytes: number; f
       context: { mimeType: params.mimeType, filename: params.filename },
     };
   }
-  if (params.sizeBytes > MAX_UPLOAD_BYTES) {
+  if (params.sizeBytes > DOCUMENT_UPLOAD_MAX_BYTES) {
     return {
       code: 'agent_document.too_large',
-      message: `File size ${params.sizeBytes} exceeds the ${MAX_UPLOAD_BYTES} byte limit.`,
-      context: { size: params.sizeBytes, maxSize: MAX_UPLOAD_BYTES },
+      message: `File size ${params.sizeBytes} exceeds the ${DOCUMENT_UPLOAD_MAX_BYTES} byte limit.`,
+      context: { size: params.sizeBytes, maxSize: DOCUMENT_UPLOAD_MAX_BYTES },
     };
   }
   return null;

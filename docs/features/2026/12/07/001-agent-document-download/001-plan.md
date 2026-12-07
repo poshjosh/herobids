@@ -91,7 +91,7 @@ The notice is parsed for display by `parseDocumentNoticeText`, and stored histor
   - Add one line to its instructions: "To work with the original file of a document you received (for example to edit a .docx or run code on a PDF), call `download_agent_document` with its document id. It saves the file under `docs/original/`."
 - `src/ports/runtime-document-materializer.ts`: update the doc comment. On Nomad, agents get the original file with `download_agent_document`.
 
-### 2. Documents package (`packages/documents`) — PENDING
+### 2. Documents package (`packages/documents`) — DONE
 
 - `src/agent-document-read.ts`: add `readAgentDocumentOriginal({ lookup, store, agentId, documentId, maxBytes })`. It returns `Result<{ documentId, filename, mimeType, body }, AgentDocumentReadError>`.
   - Same ownership rule as `readAgentDocumentPage`.
@@ -213,3 +213,11 @@ Run it once on the stub backend locally and once on a Nomad target, following `d
 - MEDIUM: the catalog description of `list_agent_documents` no longer says "materialized only", but the worker tool description and the `/available` route still do until items 3 and 5 land. Same release.
 - LOW: one comment line in `runtime-document-materializer.ts` is 107 characters; wording "therefore" could be "so".
 - LOW: once item 3 lands, consider saying that failed and deleted documents are excluded from `list_agent_documents`.
+
+### Item 2 (Documents package)
+
+- LOW: no test for the `read_failed` path where `getMetadata` succeeds but `read` fails (the `readFails` helper option covers it).
+- LOW: no test that a blob exactly at `maxBytes` is accepted.
+- LOW: the "returns the original bytes" test asserts `store.read` was called with the original key (mild implementation coupling).
+- LOW: `AgentDocumentOriginal` is declared mid-file; move it next to `AgentDocumentTextPage`.
+- LOW (for item 3): the route should set `Content-Length` from `body.length`.

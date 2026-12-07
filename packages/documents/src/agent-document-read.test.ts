@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { DocumentStore } from '@herobids/domain';
 import { ok, err } from '@herobids/domain';
-import { readAgentDocumentPage, type AgentDocumentRow } from './agent-document-read.js';
+import { readAgentDocumentOriginal, readAgentDocumentPage, type AgentDocumentRow } from './agent-document-read.js';
 
 const AGENT_ID = 'agent-a';
 const DOC_ID = '11111111-1111-4111-8111-111111111111';
@@ -159,5 +159,48 @@ describe('readAgentDocumentPage', () => {
     });
 
     expect(result).toMatchObject({ ok: true, data: { text: '', offset: 5, nextOffset: null } });
+  });
+});
+
+describe('readAgentDocumentOriginal', () => {
+  const MAX_BYTES = 1024;
+
+  it('returns the original bytes, filename and MIME type for the owner', async () => {
+    const store = storeWith({ 'original-key': 'original bytes' });
+    const result = await readAgentDocumentOriginal({
+      lookup: lookupReturning(row()), store, agentId: AGENT_ID, documentId: DOC_ID, maxBytes: MAX_BYTES,
+    });
+    expect(store.read).toHaveBeenCalledWith('original-key');
+    expect(result).toEqual({
+      ok: true,
+      data: { documentId: DOC_ID, filename: 'report.pdf', mimeType: 'application/pdf', body: Buffer.from('original bytes') },
+    });
+  });
+
+  it('reports a document of another agent as not found, without reading the store', async () => {
+    const store = storeWith({ 'original-key': 'secret' });
+    const result = await readAgentDocumentOriginal({
+      lookup: lookupReturning(row({ agentId: 'agent-b' })), store, agentId: AGENT_ID, documentId: DOC_ID, maxBytes: MAX_BYTES,
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: 'document.not_found' } });
+    expect(store.getMetadata).not.toHaveBeenCalled();
+    expect(store.read).not.toHaveBeenCalled();
+  });
+
+  it('refuses a blob over the limit without reading it', async () => {
+    const store = storeWith({ 'original-key': 'x' }, { sizeBytes: MAX_BYTES + 1 });
+    const result = await readAgentDocumentOriginal({
+      lookup: lookupReturning(row()), store, agentId: AGENT_ID, documentId: DOC_ID, maxBytes: MAX_BYTES,
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: 'document.too_large' } });
+    expect(store.read).not.toHaveBeenCalled();
+  });
+
+  it('reports a missing blob as read_failed', async () => {
+    const store = storeWith({});
+    const result = await readAgentDocumentOriginal({
+      lookup: lookupReturning(row()), store, agentId: AGENT_ID, documentId: DOC_ID, maxBytes: MAX_BYTES,
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: 'document.read_failed' } });
   });
 });

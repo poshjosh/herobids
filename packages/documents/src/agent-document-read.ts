@@ -56,6 +56,44 @@ function fail(code: AgentDocumentReadError['code'], message: string, documentId:
   return err({ code, message, context: { documentId } });
 }
 
+export interface AgentDocumentOriginal {
+  documentId: string;
+  filename: string;
+  mimeType: string;
+  body: Buffer;
+}
+
+/**
+ * Reads the original file of a document for the agent that owns it. Same ownership rule as
+ * `readAgentDocumentPage`. A blob over `maxBytes` is refused before it is read.
+ */
+export async function readAgentDocumentOriginal(params: {
+  lookup: AgentDocumentLookup;
+  store: DocumentStore;
+  agentId: string;
+  documentId: string;
+  maxBytes: number;
+}): Promise<Result<AgentDocumentOriginal, AgentDocumentReadError>> {
+  const document = await params.lookup.getById(params.documentId);
+  if (!document || document.agentId !== params.agentId) {
+    return fail('document.not_found', 'Document not found.', params.documentId);
+  }
+
+  const meta = await params.store.getMetadata(document.originalStoreKey);
+  if (!meta.ok) {
+    return fail('document.read_failed', 'Document could not be read.', document.id);
+  }
+  if (meta.data.sizeBytes > params.maxBytes) {
+    return fail('document.too_large', `Document is larger than ${params.maxBytes} bytes.`, document.id);
+  }
+
+  const read = await params.store.read(document.originalStoreKey);
+  if (!read.ok) {
+    return fail('document.read_failed', 'Document could not be read.', document.id);
+  }
+  return ok({ documentId: document.id, filename: document.originalFilename, mimeType: document.mimeType, body: read.data });
+}
+
 /**
  * Reads one page of a document's text for the agent that owns it.
  *

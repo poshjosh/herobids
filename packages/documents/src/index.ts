@@ -1,11 +1,11 @@
 export { LocalDocumentStore } from './local-document-store.js';
 export { createDocumentTextExtractor, PlainTextExtractor, PdfTextExtractor, WordTextExtractor } from './document-text-extractors.js';
 export type { AgentDocumentError, UploadDocumentParams, UploadDocumentResult } from './agent-document-service.js';
-export { AgentDocumentService, sanitizeFilename, checkUploadable } from './agent-document-service.js';
+export { AgentDocumentService, DOCUMENT_UPLOAD_MAX_BYTES, sanitizeFilename, checkUploadable } from './agent-document-service.js';
 export { buildDocumentNoticeText, parseDocumentNoticeText } from './agent-document-notice.js';
 export type { DocumentNoticeParams, ParsedDocumentNotice } from './agent-document-notice.js';
-export { readAgentDocumentPage, selectTextStoreKey, DOCUMENT_TEXT_PAGE_CHARS, DOCUMENT_TEXT_MAX_BYTES } from './agent-document-read.js';
-export type { AgentDocumentRow, AgentDocumentLookup, AgentDocumentTextPage, AgentDocumentReadError } from './agent-document-read.js';
+export { readAgentDocumentOriginal, readAgentDocumentPage, selectTextStoreKey, DOCUMENT_TEXT_PAGE_CHARS, DOCUMENT_TEXT_MAX_BYTES } from './agent-document-read.js';
+export type { AgentDocumentOriginal, AgentDocumentRow, AgentDocumentLookup, AgentDocumentTextPage, AgentDocumentReadError } from './agent-document-read.js';
 export { OutboundAttachmentResolver } from './outbound-attachment-resolver.js';
 export type { AttachmentResolveError, CopiedDocument, OutboundDocumentRepository, OutboundDocumentRow, ResolvedAttachment } from './outbound-attachment-resolver.js';
 export { OutboundAttachmentService } from './outbound-attachment-service.js';
