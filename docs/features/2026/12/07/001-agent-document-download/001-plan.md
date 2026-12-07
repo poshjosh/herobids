@@ -183,7 +183,9 @@ Behaviour-focused, next to the existing tests.
 
 Then run `pnpm lint`, `pnpm build`, `pnpm test`, and `scripts/shell/tests/run-all-tests.sh --e2e`.
 
-### End-to-end check — PENDING
+### End-to-end check — DONE
+
+> Implementation note: `scripts/shell/tests/agent-document-download-test.sh` (Tier 4 in `run-extra-tests.sh`). It sends the .docx as a chat attachment after the agent starts, expects `author|paragraph count|first paragraph` (the author is a docx core property, not in the extracted text), and checks the activity feed for successful `download_agent_document` and `execute_code` results. Not yet run: no local stack was up, and the Nomad run follows the rollout guide.
 
 Extend `scripts/shell/tests/agent-document-handling-test.sh`, or add a sibling script, so that an agent:
 
@@ -256,3 +258,13 @@ Run it once on the stub backend locally and once on a Nomad target, following `d
 
 - LOW: the changelog Added entry does not mention the same-size `alreadyPresent` behaviour (see item 5 MEDIUM).
 - LOW: the bug-report follow-up says Option A's goal is "met"; strictly, Nomad gets the file on request, not at launch.
+
+### End-to-end check
+
+- MEDIUM: the activity-feed check reads the newest 200 events; a long run could push the early `download_agent_document` result out (false failure). Page back with `before=` or print the feed on failure.
+- MEDIUM: the notice says "call `read_agent_document`", which a small model may follow despite the prompt (flaky failure, not a false pass).
+- LOW: the header's "about 60 s" `execute_code` timeout is unverified (code default is 30 s from policy); pass an explicit `timeoutMs` or reword.
+- LOW: the tool checks are not tied to the same document id (the author fingerprint ties them in practice).
+- LOW: the available-list warning prints the whole response; the timeout dump of the activity feed could be a compact tool list.
+- LOW: `tool-schemas.ts` describes `execute_code.dependencies` as npm only.
+- Not run yet: locally (no stack) or on a Nomad target.
