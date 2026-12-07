@@ -99,7 +99,9 @@ The notice is parsed for display by `parseDocumentNoticeText`, and stored histor
   - Reuses the existing error codes (`document.not_found`, `document.too_large`, `document.read_failed`). No new code is needed.
 - `src/agent-document-service.ts`: export `MAX_UPLOAD_BYTES` (renamed `DOCUMENT_UPLOAD_MAX_BYTES` to match `DOCUMENT_TEXT_MAX_BYTES`), and export both from `src/index.ts`.
 
-### 3. API (`apps/api/src/routes/agent-documents.ts`) — PENDING
+### 3. API (`apps/api/src/routes/agent-documents.ts`) — DONE
+
+> Implementation note (deviation): `sanitizeFilename` keeps non-ASCII characters, which Node refuses in header values. `Content-Disposition` is therefore `attachment; filename="<ASCII fallback>"; filename*=UTF-8''<percent-encoded sanitized name>`.
 
 - New route `GET /agents/:id/documents/:documentId/original`, next to `/text`, with the same `config` and `preHandler`, uuid check and owner check.
   - Calls `readAgentDocumentOriginal` with `maxBytes: DOCUMENT_UPLOAD_MAX_BYTES`.
@@ -221,3 +223,12 @@ Run it once on the stub backend locally and once on a Nomad target, following `d
 - LOW: the "returns the original bytes" test asserts `store.read` was called with the original key (mild implementation coupling).
 - LOW: `AgentDocumentOriginal` is declared mid-file; move it next to `AgentDocumentTextPage`.
 - LOW (for item 3): the route should set `Content-Length` from `body.length`.
+
+### Item 3 (API)
+
+- LOW: add `X-Content-Type-Options: nosniff` to the `/original` response (stored `text/html` is served with `attachment` and agent-key access only, so not exploitable today).
+- LOW: `encodeURIComponent` throws `URIError` on lone surrogates in a filename (500); use `toWellFormed()` first.
+- LOW: `filename*` leaves `' ( )` unencoded, which RFC 8187 `attr-char` excludes.
+- LOW: test gaps: a `failed` lifecycle document is served; invalid stored MIME type; `Content-Type` of a stored `text/html`; body code `agent_not_found` for a non-owned agent.
+- LOW: not verified that every insertion path (web chat, Telegram, copies) validates the MIME type through `checkUploadable`.
+- Not run: `agent-documents-available.integration.test.ts` (needs Postgres).

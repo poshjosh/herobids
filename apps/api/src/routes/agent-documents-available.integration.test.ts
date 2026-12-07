@@ -116,7 +116,7 @@ interface SeedDocument {
   agentId: string;
   userId: string;
   filename?: string;
-  lifecycleState?: 'staged' | 'materialized' | 'deleted';
+  lifecycleState?: 'staged' | 'materialized' | 'failed' | 'deleted';
   deletedAt?: Date | null;
 }
 
@@ -211,11 +211,12 @@ describe.skipIf(SKIP)('agent document list for the agent itself (integration)', 
     expect(Object.keys(documents[0]!).sort()).toEqual(PROJECTED_KEYS);
   });
 
-  it('excludes staged, deleted-state and soft-deleted documents', async () => {
+  it('lists staged and materialized documents; excludes failed, deleted-state and soft-deleted documents', async () => {
     const userId = await seedUser(db);
     const caller = await seedAgent(db, userId);
     const materialized = await seedDocument(db, { agentId: caller.agentId, userId });
-    await seedDocument(db, { agentId: caller.agentId, userId, lifecycleState: 'staged' });
+    const staged = await seedDocument(db, { agentId: caller.agentId, userId, lifecycleState: 'staged' });
+    await seedDocument(db, { agentId: caller.agentId, userId, lifecycleState: 'failed' });
     await seedDocument(db, { agentId: caller.agentId, userId, lifecycleState: 'deleted', deletedAt: new Date() });
     await seedDocument(db, { agentId: caller.agentId, userId, lifecycleState: 'materialized', deletedAt: new Date() });
     const app = await appWith();
@@ -228,7 +229,7 @@ describe.skipIf(SKIP)('agent document list for the agent itself (integration)', 
 
     expect(res.statusCode).toBe(200);
     const documents = res.json().documents as Array<{ documentId: string }>;
-    expect(documents.map((d) => d.documentId)).toEqual([materialized]);
+    expect(documents.map((d) => d.documentId).sort()).toEqual([materialized, staged].sort());
   });
 
   it('never includes storage keys in the response body', async () => {

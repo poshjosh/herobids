@@ -5,7 +5,10 @@ import { eq, and } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Database } from '@herobids/db';
 import { agents, AgentDocumentsRepository } from '@herobids/db';
-import { AgentDocumentService, buildDocumentNoticeText, readAgentDocumentPage } from '@herobids/documents';
+import {
+  AgentDocumentService, DOCUMENT_UPLOAD_MAX_BYTES, buildDocumentNoticeText, readAgentDocumentOriginal,
+  readAgentDocumentPage, sanitizeFilename,
+} from '@herobids/documents';
 import { LocalDocumentStore } from '@herobids/documents/local-document-store';
 import { createDocumentTextExtractor } from '@herobids/documents/document-text-extractors';
 import { errorPayload } from '../error-payload.js';
@@ -229,10 +232,55 @@ export async function agentDocumentRoutes(
     },
   );
 
+  // ── GET /agents/:id/documents/:documentId/original ──────────────────────
+  // The original file bytes, for the agent itself (its own key) to save into its workspace. Same access
+  // rules as /text: another agent's, deleted and malformed ids all read as not found.
+
+  app.get<{ Params: { id: string; documentId: string } }>(
+    '/agents/:id/documents/:documentId/original',
+    { config: { agentAccess: 'self' }, preHandler: requireSelfAgentOrUser },
+    async (request, reply) => {
+      const { id: agentId, documentId } = request.params;
+      if (!z.string().uuid().safeParse(documentId).success) {
+        return reply.status(404).send(errorPayload('agent_document.not_found', 'Document not found.'));
+      }
+
+      const [agent] = await db.select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.userId, request.userId)))
+        .limit(1);
+      if (!agent) {
+        return reply.status(404).send(errorPayload('agent_not_found', 'Agent not found.'));
+      }
+
+      const result = await readAgentDocumentOriginal({
+        lookup: repo, store, agentId, documentId, maxBytes: DOCUMENT_UPLOAD_MAX_BYTES,
+      });
+      if (!result.ok) {
+        const statusCode = result.error.code === 'document.not_found' ? 404
+          : result.error.code === 'document.too_large' ? 413
+          : 500;
+        return reply.status(statusCode).send(errorPayload(result.error.code, result.error.message));
+      }
+
+      const { body, filename, mimeType } = result.data;
+      const safeName = sanitizeFilename(filename);
+      // Header values must be latin1-safe: sanitizeFilename already drops quotes and control characters
+      // (so no CR/LF injection), the ASCII fallback covers the rest, and filename* carries the full name.
+      const asciiName = safeName.replace(/[^\x20-\x7e]/g, '_');
+      return reply
+        .header('Content-Type', mimeType)
+        .header('Content-Length', body.length)
+        .header('Content-Disposition', `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`)
+        .header('X-Document-Filename', encodeURIComponent(filename))
+        .send(body);
+    },
+  );
+
   // ── GET /agents/:id/documents/available ─────────────────────────────────
-  // Agent-facing list (own key only) of the documents it can read now: materialized rows only, so
-  // staged and deleted rows are excluded. Projected to model-safe fields (no storage keys). Capped
-  // at 100 rows with no paging.
+  // Agent-facing list (own key only) of the documents it can read now: staged and materialized rows
+  // (on Nomad nothing is ever materialized), so failed and deleted rows are excluded. Projected to
+  // model-safe fields (no storage keys). Capped at 100 rows with no paging.
 
   app.get<{ Params: { id: string } }>(
     '/agents/:id/documents/available',
@@ -248,7 +296,7 @@ export async function agentDocumentRoutes(
         return reply.status(404).send(errorPayload('agent_not_found', 'Agent not found.'));
       }
 
-      const docs = await repo.listByAgent(agentId, { lifecycleState: 'materialized', limit: 100 });
+      const docs = await repo.listByAgent(agentId, { lifecycleState: ['staged', 'materialized'], limit: 100 });
       return reply.send({
         documents: docs.map((doc) => ({
           documentId: doc.id,
