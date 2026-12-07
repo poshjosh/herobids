@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { ToolContext } from '@herobids/domain';
+import { DOCUMENT_UPLOAD_MAX_BYTES } from '@herobids/documents';
 import { createAgentPlatformClient, createAgentPlatformClientFromEnv } from './agent-platform-client.js';
 import { agentCreationTools } from '../tools/agent-creation.js';
 
@@ -252,6 +253,86 @@ describe('agent platform client', () => {
     if (result.ok) return;
     expect(result.error.code).toBe('agent.platform.timeout');
     expect(result.error.retryable).toBe(true);
+  });
+
+  describe('downloadAgentDocument', () => {
+    const DOC_ID = 'doc-1';
+    const bytesResponse = (body: Uint8Array, headers: Record<string, string> = {}) => new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'X-Document-Filename': encodeURIComponent('Helen Ikwuagwu CV é.docx'),
+        ...headers,
+      },
+    });
+
+    it('returns the bytes with the decoded filename and mime type, sending the key to the original path', async () => {
+      const fetchImpl = fetchReturning(bytesResponse(new Uint8Array([1, 2, 3])));
+
+      const result = await makeClient(fetchImpl).downloadAgentDocument(DOC_ID);
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect([...result.data.body]).toEqual([1, 2, 3]);
+      expect(result.data).toMatchObject({
+        documentId: DOC_ID,
+        filename: 'Helen Ikwuagwu CV é.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      });
+      const [url, init] = fetchImpl.mock.calls[0]!;
+      expect(String(url)).toBe(`${BASE_URL}/agents/${AGENT_ID}/documents/${DOC_ID}/original`);
+      expect(init?.headers).toMatchObject({ Authorization: `Bearer ${API_KEY}`, Accept: 'application/octet-stream' });
+    });
+
+    it('passes the API error code of a 404 through', async () => {
+      const fetchImpl = fetchReturning(jsonResponse(404, { error: 'agent.document.not_found', message: 'No such document' }));
+
+      const result = await makeClient(fetchImpl).downloadAgentDocument(DOC_ID);
+
+      expect(result).toMatchObject({ ok: false, error: { code: 'agent.document.not_found', retryable: false } });
+    });
+
+    it('refuses an oversized Content-Length without reading the body', async () => {
+      const response = bytesResponse(new Uint8Array([1]), { 'Content-Length': String(DOCUMENT_UPLOAD_MAX_BYTES + 1) });
+      const result = await makeClient(fetchReturning(response)).downloadAgentDocument(DOC_ID);
+
+      expect(result).toMatchObject({ ok: false, error: { code: 'agent.platform.invalid_response', retryable: false } });
+    });
+
+    it('refuses a body larger than the limit when Content-Length understates it', async () => {
+      const big = new Uint8Array(DOCUMENT_UPLOAD_MAX_BYTES + 1);
+      const result = await makeClient(fetchReturning(bytesResponse(big, { 'Content-Length': '10' }))).downloadAgentDocument(DOC_ID);
+
+      expect(result).toMatchObject({ ok: false, error: { code: 'agent.platform.invalid_response', retryable: false } });
+    });
+
+    it('accepts a body exactly at the limit', async () => {
+      const exact = new Uint8Array(DOCUMENT_UPLOAD_MAX_BYTES);
+      const result = await makeClient(fetchReturning(bytesResponse(exact))).downloadAgentDocument(DOC_ID);
+
+      expect(result.ok && result.data.body.length).toBe(DOCUMENT_UPLOAD_MAX_BYTES);
+    });
+
+    it('rejects a response without the filename header or with a malformed one', async () => {
+      const missing = new Response(new Uint8Array([1]), { status: 200, headers: { 'Content-Type': 'application/pdf' } });
+      const malformed = bytesResponse(new Uint8Array([1]), { 'X-Document-Filename': '%E0%A4%A' });
+
+      for (const response of [missing, malformed]) {
+        const result = await makeClient(fetchReturning(response)).downloadAgentDocument(DOC_ID);
+        expect(result).toMatchObject({ ok: false, error: { code: 'agent.platform.invalid_response' } });
+      }
+    });
+
+    it('maps a stalled download to a retryable timeout error', async () => {
+      const fetchImpl = vi.fn((_url: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        }));
+
+      const result = await makeClient(fetchImpl, makeLogger(), 100).downloadAgentDocument(DOC_ID);
+
+      expect(result).toMatchObject({ ok: false, error: { code: 'agent.platform.timeout', retryable: true } });
+    });
   });
 
   it('a network failure maps to a retryable unreachable error', async () => {

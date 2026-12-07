@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import { ok, err } from '@herobids/domain';
+import { DOCUMENT_UPLOAD_MAX_BYTES } from '@herobids/documents';
 import type {
   AgentAllowance,
+  AgentDocumentOriginal,
   AgentDocumentSummary,
   AgentDocumentTextPage,
   AgentPlatformError,
@@ -198,29 +200,37 @@ export function createAgentPlatformClient(options: AgentPlatformClientOptions): 
   const fetchImpl = options.fetchImpl ?? fetch;
   const agentPath = `/agents/${encodeURIComponent(agentId)}`;
 
-  async function request<T>(
+  /**
+   * Sends one request and reads its 2xx body with `readBody`, all under one deadline so a
+   * stalled response cannot hang the tool. Unreachable, timeout and non-2xx outcomes are mapped
+   * here; non-2xx bodies are always JSON text.
+   */
+  async function send<B>(
     method: 'GET' | 'POST' | 'DELETE',
     path: string,
-    schema: z.ZodType<T, z.ZodTypeDef, unknown>,
-    body?: Record<string, unknown>,
-  ): Promise<Result<T, AgentPlatformError>> {
-    // One deadline covers the request and the body read, so a stalled response cannot hang the tool.
+    accept: string,
+    body: Record<string, unknown> | undefined,
+    readBody: (response: Response) => Promise<B>,
+  ): Promise<Result<{ response: Response; payload: B }, AgentPlatformError>> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let response: Response;
-    let text: string;
     try {
-      response = await fetchImpl(new URL(path, baseUrl), {
+      const response = await fetchImpl(new URL(path, baseUrl), {
         method,
         headers: {
-          Accept: 'application/json',
+          Accept: accept,
           Authorization: `Bearer ${apiKey}`,
           ...(body ? { 'Content-Type': 'application/json' } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
-      text = await response.text();
+      if (!response.ok) {
+        const failure = mapStatusError(response.status, extractApiErrorBody(await response.text()));
+        logger?.warn({ code: failure.code, status: response.status, method, path }, 'Agent platform call rejected');
+        return err(failure);
+      }
+      return ok({ response, payload: await readBody(response) });
     } catch {
       const failure = controller.signal.aborted
         ? platformError('agent.platform.timeout', `The platform did not answer within ${timeoutMs} ms.`, true)
@@ -230,12 +240,27 @@ export function createAgentPlatformClient(options: AgentPlatformClientOptions): 
     } finally {
       clearTimeout(timer);
     }
+  }
 
-    if (!response.ok) {
-      const failure = mapStatusError(response.status, extractApiErrorBody(text));
-      logger?.warn({ code: failure.code, status: response.status, method, path }, 'Agent platform call rejected');
-      return err(failure);
+  /** GET raw bytes. A body over `maxBytes` is refused as invalid_response, never buffered past the limit. */
+  async function requestBytes(path: string, maxBytes: number): Promise<Result<{ response: Response; bytes: Buffer }, AgentPlatformError>> {
+    const sent = await send('GET', path, 'application/octet-stream', undefined, (response) => readBounded(response, maxBytes));
+    if (!sent.ok) return sent;
+    if (sent.data.payload === null) {
+      return err(platformError('agent.platform.invalid_response', `The platform response is larger than the ${maxBytes} byte limit.`, false));
     }
+    return ok({ response: sent.data.response, bytes: sent.data.payload });
+  }
+
+  async function request<T>(
+    method: 'GET' | 'POST' | 'DELETE',
+    path: string,
+    schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+    body?: Record<string, unknown>,
+  ): Promise<Result<T, AgentPlatformError>> {
+    const sent = await send(method, path, 'application/json', body, (response) => response.text());
+    if (!sent.ok) return sent;
+    const text = sent.data.payload;
 
     let json: unknown;
     try {
@@ -263,6 +288,22 @@ export function createAgentPlatformClient(options: AgentPlatformClientOptions): 
 
     async readAgentDocument(documentId: string, offset: number): Promise<Result<AgentDocumentTextPage, AgentPlatformError>> {
       return request('GET', `${agentPath}/documents/${encodeURIComponent(documentId)}/text?offset=${offset}`, DocumentTextResponseSchema);
+    },
+
+    async downloadAgentDocument(documentId: string): Promise<Result<AgentDocumentOriginal, AgentPlatformError>> {
+      const downloaded = await requestBytes(`${agentPath}/documents/${encodeURIComponent(documentId)}/original`, DOCUMENT_UPLOAD_MAX_BYTES);
+      if (!downloaded.ok) return downloaded;
+      const { response, bytes } = downloaded.data;
+      const encodedFilename = response.headers.get('X-Document-Filename');
+      const mimeType = response.headers.get('Content-Type')?.trim();
+      if (!encodedFilename || !mimeType) return invalidResponse('The platform response is missing the document filename or type.');
+      let filename: string;
+      try {
+        filename = decodeURIComponent(encodedFilename);
+      } catch {
+        return invalidResponse('The platform returned a malformed document filename.');
+      }
+      return ok({ documentId, filename, mimeType, body: bytes });
     },
 
     async listAgentDocuments(): Promise<Result<AgentDocumentSummary[], AgentPlatformError>> {
@@ -316,6 +357,34 @@ export function createAgentPlatformClient(options: AgentPlatformClientOptions): 
       return request('DELETE', `${agentPath}/children/${encodeURIComponent(childId)}?stopFirst=${stopFirst ? 'true' : 'false'}`, DeletedResponseSchema);
     },
   };
+}
+
+/** Reads a body up to `maxBytes`; returns null (and cancels the stream) as soon as it is over the limit. */
+async function readBounded(response: Response, maxBytes: number): Promise<Buffer | null> {
+  const declared = Number(response.headers.get('Content-Length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel();
+    return null;
+  }
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function invalidResponse(message: string): Result<never, AgentPlatformError> {
+  return err(platformError('agent.platform.invalid_response', message, false));
 }
 
 function extractApiErrorBody(text: string): ApiErrorBody | null {

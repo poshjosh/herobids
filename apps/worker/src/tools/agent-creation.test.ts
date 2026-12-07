@@ -38,6 +38,7 @@ function fakePlatform(overrides: Partial<AgentPlatformPort> = {}): AgentPlatform
     listChildAgents: vi.fn(async () => ok([])),
     deleteChildAgent: vi.fn(async () => ok({ deleted: true as const, stopped: false })),
     readAgentDocument: vi.fn(async () => err(platformError('agent.platform.not_found', false))),
+    downloadAgentDocument: vi.fn(async () => err(platformError('agent.platform.not_found', false))),
     listOwnerConnections: vi.fn(async () => ok([])),
     ...overrides,
   };

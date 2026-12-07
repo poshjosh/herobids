@@ -95,6 +95,14 @@ export interface AgentDocumentTextPage {
   totalChars: number;
 }
 
+/** The original bytes of a document the agent holds, as the platform serves them. */
+export interface AgentDocumentOriginal {
+  documentId: string;
+  filename: string;
+  mimeType: string;
+  body: Buffer;
+}
+
 /** A document the agent holds, as listed for model use. No storage keys. */
 export interface AgentDocumentSummary {
   documentId: string;
@@ -111,6 +119,7 @@ export interface AgentDocumentSummary {
 export interface AgentPlatformPort {
   getOwnAllowance(): Promise<Result<AgentAllowance, AgentPlatformError>>;
   readAgentDocument(documentId: string, offset: number): Promise<Result<AgentDocumentTextPage, AgentPlatformError>>;
+  downloadAgentDocument(documentId: string): Promise<Result<AgentDocumentOriginal, AgentPlatformError>>;
   listAgentDocuments(): Promise<Result<AgentDocumentSummary[], AgentPlatformError>>;
   listOwnerConnections(): Promise<Result<OwnerConnectionSummary[], AgentPlatformError>>;
   createChildAgent(input: CreateChildAgentInput): Promise<Result<ChildAgentCreated, AgentPlatformError>>;

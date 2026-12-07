@@ -113,7 +113,7 @@ The notice is parsed for display by `parseDocumentNoticeText`, and stored histor
     - `X-Document-Filename`: the original filename, percent-encoded, so the tool can report the real name.
 - `GET /agents/:id/documents/available`: `lifecycleState: ['staged', 'materialized']` (`listByAgent` already accepts an array). Update the route comment.
 
-### 4. Worker client (`apps/worker/src/agents/agent-platform-client.ts`) — PENDING
+### 4. Worker client (`apps/worker/src/agents/agent-platform-client.ts`) — DONE
 
 - Moved from item 1: `AgentDocumentOriginal` and `AgentPlatformPort.downloadAgentDocument` in `packages/domain/src/ports/agent-platform.ts`, plus the `fakePlatform()` in `apps/worker/src/tools/agent-creation.test.ts`.
 
@@ -232,3 +232,13 @@ Run it once on the stub backend locally and once on a Nomad target, following `d
 - LOW: test gaps: a `failed` lifecycle document is served; invalid stored MIME type; `Content-Type` of a stored `text/html`; body code `agent_not_found` for a non-owned agent.
 - LOW: not verified that every insertion path (web chat, Telegram, copies) validates the MIME type through `checkUploadable`.
 - Not run: `agent-documents-available.integration.test.ts` (needs Postgres).
+
+### Item 4 (Worker client)
+
+- MEDIUM: no test for a body that stalls after the headers arrive (the shared deadline must cover the body read; expect retryable `agent.platform.timeout`).
+- LOW: oversize tests do not prove the stream is cancelled (no `cancel` spy).
+- LOW: the client imports the whole `@herobids/documents` barrel for one constant (already loaded by `agent.ts`; extractors load lazily).
+- LOW: missing tests for a 413 `document.too_large` passthrough and a missing `Content-Type`.
+- LOW: `mimeType` keeps `Content-Type` parameters; the tool must sanitize `filename` before using it as a path.
+- LOW: `AgentDocumentOriginal` exists in both `@herobids/domain` and `@herobids/documents` with different shapes.
+- LOW: open question 2 (is `AGENT_PLATFORM_TIMEOUT_MS` enough for 10 MiB) not yet resolved.
