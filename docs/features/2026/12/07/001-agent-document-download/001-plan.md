@@ -1,6 +1,6 @@
 # Plan: Agents Download the Original Documents Users Send Them
 
-**Status:** in progress
+**Status:** implemented; end-to-end check not yet run
 **Created:** 2026-12-07
 
 ## Problem
@@ -54,7 +54,7 @@ When a regular file already exists at that path with the document's size (the Do
 ### D3: The same access rules as `/text`
 
 - Agent key only for itself (`agentAccess: 'self'`, `requireSelfAgentOrUser`), plus the existing owner check on `agents.userId`.
-- A document of another agent, a soft-deleted document, or a malformed id reads as `document.not_found` (404), so ids cannot be probed across agents. `AgentDocumentsRepository.getById` already excludes deleted rows by default.
+- A document of another agent or a soft-deleted document reads as `document.not_found` (404), so ids cannot be probed across agents. A malformed id is 404 `agent_document.not_found` and an agent the user does not own is 404 `agent_not_found`, the same as `/text`. `AgentDocumentsRepository.getById` already excludes deleted rows by default.
 - Any lifecycle state other than deleted is served. A `failed` row whose blob is gone ends as `document.read_failed`.
 
 ### D4: Size limits
@@ -183,7 +183,7 @@ Behaviour-focused, next to the existing tests.
 
 Then run `pnpm lint`, `pnpm build`, `pnpm test`, and `scripts/shell/tests/run-all-tests.sh --e2e`.
 
-### End-to-end check — DONE
+### End-to-end check — DONE (implemented, not yet run)
 
 > Implementation note: `scripts/shell/tests/agent-document-download-test.sh` (Tier 4 in `run-extra-tests.sh`). It sends the .docx as a chat attachment after the agent starts, expects `author|paragraph count|first paragraph` (the author is a docx core property, not in the extracted text), and checks the activity feed for successful `download_agent_document` and `execute_code` results. Not yet run: no local stack was up, and the Nomad run follows the rollout guide.
 
@@ -191,8 +191,8 @@ Extend `scripts/shell/tests/agent-document-handling-test.sh`, or add a sibling s
 
 1. receives a .docx;
 2. calls `download_agent_document`;
-3. runs `execute_code` (Python) that opens `../docs/original/<file>` with `python-docx` and prints the first paragraph;
-4. publishes that paragraph as an artifact.
+3. runs `execute_code` (Python) that opens `../docs/original/<file>` with `python-docx` and prints `author|paragraph count|first paragraph` (the author is a core property, absent from the extracted text);
+4. publishes that value as an artifact. The script also checks the activity feed for successful `download_agent_document` and `execute_code` results.
 
 Run it once on the stub backend locally and once on a Nomad target, following `docs/tech/agents/agent-runtime-rollout-guide.md` (verify on one target first).
 
@@ -268,3 +268,13 @@ Run it once on the stub backend locally and once on a Nomad target, following `d
 - LOW: the available-list warning prints the whole response; the timeout dump of the activity feed could be a compact tool list.
 - LOW: `tool-schemas.ts` describes `execute_code.dependencies` as npm only.
 - Not run yet: locally (no stack) or on a Nomad target.
+
+### Final gap review
+
+- Closed: `docs/tech/agents/tools/file-tools.md` documents the tool; the tool description says to edit a copy; a domain test pins the tool in the `file-management` skill; plan wording for D3 and the end-to-end check corrected.
+- MEDIUM: the end-to-end check has not been run (no local stack), neither on stub nor on a Nomad target; open question 2 (timeout for 10 MiB) is still open.
+- MEDIUM: "readable by sandboxed code" in `file-tools.md` relies on the default umask and directory mode (root-owned 0644/0755); not verified by tests. The e2e check confirms it for `execute_code` (root).
+- LOW: the tool is offered only with `file-management`; an agent without it can read text but not get the file (accepted under D5, documented in `file-tools.md`).
+- LOW: `file-tools.md`: "edit a copy" appears twice; the Visibility table and "Known gaps" do not mention the new tool; the "Not in this version: download_file" line may confuse next to it; error codes for over-limit and missing documents are not named.
+- LOW: the `skills.test.ts` assertion is thin (only `requiredTools`).
+- LOW: `WORKSPACE_CONTEXT_TOOL_NAMES` and `FILE_TOOL_PARAMS` do not include the new tool (harmless while the skill bundles the other file tools).

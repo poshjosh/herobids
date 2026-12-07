@@ -73,7 +73,7 @@ const DownloadAgentDocumentParamsSchema = z.object({
 
 const downloadAgentDocumentTool: AgentTool = {
   name: 'download_agent_document',
-  description: 'Save the original file of a document you hold (from a "User sent document" notice or list_agent_documents) into your workspace under docs/original/, so you can open it with file or code tools, for example to edit a .docx or parse a PDF. Use read_agent_document instead when you only need the text. Returns the workspace path.',
+  description: 'Save the original file of a document you hold (from a "User sent document" notice or list_agent_documents) into your workspace under docs/original/, so you can open it with file or code tools, for example to edit a .docx or parse a PDF. Use read_agent_document instead when you only need the text. Returns the workspace path. Edit a copy, not the saved original.',
   parametersSchema: DownloadAgentDocumentParamsSchema,
   parameters: convertZodToJsonSchema(DownloadAgentDocumentParamsSchema),
   category: 'write-filesystem',

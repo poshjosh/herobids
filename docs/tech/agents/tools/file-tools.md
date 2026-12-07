@@ -28,6 +28,17 @@ All paths are relative to the workspace root. Counts of characters are Unicode c
 | `browse_url` | `url`, optional `limit` (inline page size, default 50,000, max 500,000) | Fetches a page. Returns the first page inline. A longer page is saved in full under `web-cache/`. |
 | `make_http_request` | `method`, `url`, optional `headers`, `body`, `timeoutMs`, `limit` (inline page size, default 50,000, max 500,000) | Calls an API. Returns the first page of the body inline. A longer body is saved in full under `web-cache/` (JSON is saved indented). |
 
+## Saving a received document (`download_agent_document`)
+
+Input: `documentId`. It saves the original file of a document the agent holds (from a "User sent document" notice or `list_agent_documents`) into the workspace, so file and code tools can open it, for example to edit a `.docx` or parse a PDF. Use `read_agent_document` when only the text is needed. Code: [agent-documents.ts](../../../../apps/worker/src/tools/agent-documents.ts).
+
+- Destination: `docs/original/<documentId>-<sanitized name>`. This is the same path the Docker materializer uses, so a document has one path on every backend.
+- Result: `ok, path, filename, mimeType, sizeBytes, alreadyPresent`.
+- `alreadyPresent: true`: a regular file of the same size already exists at that path, and it is returned without rewriting. Edit a copy, not the original, because a changed original of a different size is overwritten on the next call.
+- Limits: the file is capped at 10 MiB. The write also goes through the workspace quota and `files.maxFileBytes` checks, so a full workspace returns `file.quota_exceeded`.
+- The file is written by the root runtime and is readable by sandboxed code. Copy it before editing.
+- Known limit: the tool belongs to the `file-management` skill only. An agent without that skill can read text with `read_agent_document` but cannot get the file.
+
 ## Results and paging
 
 Metadata keys come first and the big text key (`content`, `matches`) comes last, so a result cut by stale truncation still shows the path and the next position.

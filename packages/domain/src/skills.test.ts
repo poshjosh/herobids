@@ -247,6 +247,12 @@ describe('buildToolOwnershipMap', () => {
   });
 });
 
+describe('FILE_MANAGEMENT_SKILL', () => {
+  it('file-management skill offers download_agent_document', () => {
+    expect(FILE_MANAGEMENT_SKILL.requiredTools).toContain('download_agent_document');
+  });
+});
+
 // ── inferDependsOn ──────────────────────────────────────────────────────────
 
 describe('inferDependsOn', () => {
