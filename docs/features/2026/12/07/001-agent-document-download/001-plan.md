@@ -143,7 +143,7 @@ The download step does not need to download first and check the size afterwards.
 
 Also update the `list_agent_documents` description here to match the catalog, and export the tool in `agentDocumentTools`.
 
-### 6. Docs — PENDING
+### 6. Docs — DONE
 
 - `CHANGELOG.md` under Unreleased:
   - Added: `download_agent_document` and `GET /agents/:id/documents/:documentId/original`.
@@ -251,3 +251,8 @@ Run it once on the stub backend locally and once on a Nomad target, following `d
 - LOW: a planted symlink `docs/original -> ../sandbox` can route a write into the reserved sandbox dir (affects all file-write tools).
 - LOW: the file is `root:root` 0644, so sandboxed `agent` code can read but not edit it in place; say "copy before editing" in the description.
 - LOW: the document notice still mentions only `read_agent_document` (deferred by D5).
+
+### Item 6 (Docs)
+
+- LOW: the changelog Added entry does not mention the same-size `alreadyPresent` behaviour (see item 5 MEDIUM).
+- LOW: the bug-report follow-up says Option A's goal is "met"; strictly, Nomad gets the file on request, not at launch.

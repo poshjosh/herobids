@@ -196,7 +196,7 @@ Each tool description adds one sentence: `documentIds` takes up to 3 documents y
 
 File: `apps/worker/src/tools/agent-documents.ts`, next to `read_agent_document`. No parameters. The worker has no database handle, so the tool calls a new platform endpoint, `GET /agents/:id/documents/available` (in `apps/api/src/routes/agent-documents.ts`). The endpoint is self-only: an agent key may read only its own agent, and the owner session may read the agent's documents. It does not open the existing `GET /agents/:id/documents` to agent keys.
 
-Returns up to 100 documents, no paging, with only these fields: `documentId`, `filename`, `mimeType`, `sizeBytes`, `lifecycleState`, `sourceDocumentId` (set for copies), `source`, `extractionStatus`. No storage keys. Staged and deleted documents are excluded, so only materialized documents are listed.
+Returns up to 100 documents, no paging, with only these fields: `documentId`, `filename`, `mimeType`, `sizeBytes`, `lifecycleState`, `sourceDocumentId` (set for copies), `source`, `extractionStatus`. No storage keys. Staged and deleted documents are excluded, so only materialized documents are listed. (Superseded 2026-12-07: staged documents are listed too; see M1.)
 
 ## Delivery Adapters
 
@@ -391,7 +391,7 @@ _Recorded by the coordinator after each item's review. Grouped by rollout item._
 
 ### Item 4: `list_agent_documents`
 
-- Decided by the user: a new self-only endpoint (`GET /agents/:id/documents/available`), projected fields, staged and deleted rows excluded, cap 100 with no paging.
+- Decided by the user: a new self-only endpoint (`GET /agents/:id/documents/available`), projected fields, staged and deleted rows excluded, cap 100 with no paging. (Superseded 2026-12-07: staged rows are listed too; see M1.)
 - MEDIUM: a copy delivered to a running agent is staged until the next launch, so `list_agent_documents` will not show it during that session. The delivered message still lists the copy ids, so `read_agent_document` works. Item 7 must rely on the message, not the list, for the current session.
 - Corrected: a stale-result hint for `list_agent_documents` exists in `HINTS_BY_TOOL` (`apps/worker/src/stale-result-hints.ts`, ~line 34). The earlier entry was wrong. Whether the tool belongs in `DURABLE_TOOL_NAMES` (`structured-tool-loop.ts`) is still open; see Item 4.
 - MEDIUM (open): confirm the judge cannot call `list_agent_documents`. If it can, its result is cut to 16,000 characters in carried history and IDs past that point are lost. Exclude the tool from the judge surface, or accept the loss in writing.
@@ -514,7 +514,7 @@ _Recorded by the coordinator after each item's review. Grouped by rollout item._
 - H2 (resolves Open Question 1): Telegram caption on the first document when it fits, otherwise text first, then uncaptioned documents. The text is sent once in either case.
 - Audit settle paths cover thrown errors (final gap review HIGH 2 and 3). If `prepareForHuman` throws after recording rows, every inserted row is settled `failed` with `audit_failed`, and the call returns an error Result. If `recordAgentMessage` throws, the readable rows (`send_message`) or copy rows (child report) are settled `failed` with `not_recorded`, and the error then propagates. On the child-report path the staged copies are also rolled back, so no orphan copy remains in the parent's store.
 - Telegram caption fallback (final gap review HIGH 1): if the captioned send fails for any reason, the text is sent separately and the rest uncaptioned. A network timeout can still deliver the caption, so the text may appear twice. Accepted: the owner chose text delivery over a rare duplicate (D3).
-- M1 (open decision, no code change): the resolver accepts `staged` and `failed` rows, while `list_agent_documents` shows only materialized rows. A document a sender can attach may not appear in that sender's list. This needs a decision: list the statuses the resolver accepts, or narrow the resolver.
+- M1 (open decision, no code change): the resolver accepts `staged` and `failed` rows, while `list_agent_documents` shows only materialized rows. A document a sender can attach may not appear in that sender's list. This needs a decision: list the statuses the resolver accepts, or narrow the resolver. Decision (2026-12-07): the list now shows `staged` and `materialized` rows (D6 of `docs/features/2026/12/07/001-agent-document-download/001-plan.md`). Narrowing the resolver to exclude `failed` rows remains open (Open Question 3 of that plan).
 
 ## Open Questions
 

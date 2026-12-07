@@ -59,3 +59,5 @@ A document sent in web chat is available to the agent on every runtime backend, 
 - Staging: send a `.md` file from web chat to a running Nomad agent; the agent calls `read_agent_document` and its reply includes the file contents.
 - Staging: a PDF whose extraction failed returns `document.no_text` (HTTP 422) and the agent reports it.
 - Docker backend: local attachment flow still passes its tests.
+## Follow-up (2026-12-07)
+- Option A's goal, the original file on Nomad, is now met by agent pull: `download_agent_document` saves it under `docs/original/` through `GET /agents/:id/documents/:documentId/original`. Plan: `docs/features/2026/12/07/001-agent-document-download/001-plan.md`.
