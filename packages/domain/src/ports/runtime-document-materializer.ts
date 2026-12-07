@@ -17,8 +17,9 @@ export interface RuntimeDocumentMaterializerError extends DomainError {
  *   - `docs/extracted/<document-id>.txt` — extracted plain text
  *
  * This copy is secondary. Only the Docker backend implements it. Nomad does not materialize
- * documents, and agents read document text with `read_agent_document`, which the API serves.
- * The workspace copy is still useful for file tools on Docker.
+ * documents. Agents read document text with `read_agent_document`, which the API serves, and on
+ * any backend (Nomad included) they save the original file to the same `docs/original/` path
+ * with `download_agent_document`. The pre-copied workspace copy is therefore only a convenience on Docker.
  */
 export interface RuntimeDocumentMaterializer {
   /**
