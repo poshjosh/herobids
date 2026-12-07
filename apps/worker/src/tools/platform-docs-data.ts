@@ -1803,7 +1803,7 @@ Instructions:
     content: `
 File Management skill (id: file-management) — manage a per-agent workspace for intermediate files and outputs.
 
-Required tools: write_file, append_file, edit_file, read_file, read_file_lines, search_files, list_files, delete_file, stat_file.
+Required tools: write_file, append_file, edit_file, read_file, read_file_lines, search_files, list_files, delete_file, stat_file, download_agent_document.
 
 Capability families: none.
 
@@ -1819,6 +1819,7 @@ Instructions:
 - You can inspect folders with list_files(path?, offset?, limit?).
 - You can remove files with delete_file(path, recursive?).
 - You can check a path with stat_file(path).
+- You can save the original file of a document you received under docs/original/ with download_agent_document(documentId), then open it with file or code tools.
 - Long web pages that browse_url cuts are saved in web-cache/; read them with read_file.
 - Files up to 16 MiB can be opened; reads and searches return pieces, never the whole file at once. See the file tools reference (docs/tech/agents/tools/file-tools.md).
 

@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import os from 'node:os';
+import { join } from 'node:path';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { ok, err } from '@herobids/domain';
 import type { AgentPlatformError, AgentPlatformPort, ToolContext } from '@herobids/domain';
 import { agentDocumentTools } from './agent-documents.js';
@@ -137,5 +140,143 @@ describe('list_agent_documents', () => {
     expect(readTool.parametersSchema.safeParse({ documentId: listedId }).success).toBe(true);
     await readTool.execute({ documentId: listedId }, ctx);
     expect(readAgentDocument).toHaveBeenCalledWith(DOC_ID, 0);
+  });
+});
+
+describe('download_agent_document', () => {
+  const downloadTool = agentDocumentTools.find((t) => t.name === 'download_agent_document')!;
+  const MIB = 1024 * 1024;
+  const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x10, 0x80]);
+  const saved = {
+    root: process.env['AGENT_WORKSPACE_ROOT'],
+    config: process.env['AGENT_RUNTIME_CONFIG_JSON'],
+    quota: process.env['AGENT_WORKSPACE_QUOTA_MB'],
+  };
+  let root: string;
+
+  function original(filename: string, body: Buffer = bytes) {
+    return { documentId: DOC_ID, filename, mimeType: 'application/octet-stream', body };
+  }
+
+  function ctxWith(downloadAgentDocument: AgentPlatformPort['downloadAgentDocument']): ToolContext {
+    return { agentId: 'download-agent', agentPlatform: { downloadAgentDocument } as Partial<AgentPlatformPort> } as ToolContext;
+  }
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(os.tmpdir(), 'herobids-download-doc-'));
+    process.env['AGENT_WORKSPACE_ROOT'] = root;
+    delete process.env['AGENT_RUNTIME_CONFIG_JSON'];
+    delete process.env['AGENT_WORKSPACE_QUOTA_MB'];
+  });
+
+  afterEach(async () => {
+    for (const [name, value] of [
+      ['AGENT_WORKSPACE_ROOT', saved.root],
+      ['AGENT_RUNTIME_CONFIG_JSON', saved.config],
+      ['AGENT_WORKSPACE_QUOTA_MB', saved.quota],
+    ] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('is a write-filesystem tool that takes a uuid document id', () => {
+    expect(downloadTool.category).toBe('write-filesystem');
+    expect(downloadTool.parametersSchema.safeParse({ documentId: 'not-a-uuid' }).success).toBe(false);
+    expect(downloadTool.parametersSchema.safeParse({ documentId: DOC_ID }).success).toBe(true);
+  });
+
+  it('reports the platform as unavailable when no platform client is configured', async () => {
+    const result = await downloadTool.execute({ documentId: DOC_ID }, { agentId: 'download-agent' } as ToolContext);
+
+    expect(result).toEqual({
+      success: false,
+      error: 'document download unavailable: platform not configured',
+      errorCode: 'precondition.not_ready',
+      fault: false,
+    });
+  });
+
+  it('writes the exact bytes to docs/original/<id>-<filename>', async () => {
+    const downloadAgentDocument = vi.fn(async () => ok(original('cv.docx')));
+
+    const result = await downloadTool.execute({ documentId: DOC_ID }, ctxWith(downloadAgentDocument));
+
+    const path = `docs/original/${DOC_ID}-cv.docx`;
+    expect(downloadAgentDocument).toHaveBeenCalledWith(DOC_ID);
+    expect(result).toEqual({
+      success: true,
+      data: { ok: true, path, filename: 'cv.docx', mimeType: 'application/octet-stream', sizeBytes: bytes.length, alreadyPresent: false },
+    });
+    expect(await readFile(join(root, path))).toEqual(bytes);
+    expect(await readdir(join(root, 'docs/original'))).toEqual([`${DOC_ID}-cv.docx`]);
+  });
+
+  it('returns alreadyPresent without rewriting when the file exists with the same size', async () => {
+    const path = join(root, `docs/original/${DOC_ID}-cv.docx`);
+    await mkdir(join(root, 'docs/original'), { recursive: true });
+    const existing = Buffer.alloc(bytes.length, 7);
+    await writeFile(path, existing);
+
+    const result = await downloadTool.execute({ documentId: DOC_ID }, ctxWith(vi.fn(async () => ok(original('cv.docx')))));
+
+    expect(result).toMatchObject({ success: true, data: { alreadyPresent: true, sizeBytes: bytes.length } });
+    expect(await readFile(path)).toEqual(existing);
+  });
+
+  it('overwrites a file that has a different size', async () => {
+    const path = join(root, `docs/original/${DOC_ID}-cv.docx`);
+    await mkdir(join(root, 'docs/original'), { recursive: true });
+    await writeFile(path, Buffer.from('stale'));
+
+    const result = await downloadTool.execute({ documentId: DOC_ID }, ctxWith(vi.fn(async () => ok(original('cv.docx')))));
+
+    expect(result).toMatchObject({ success: true, data: { alreadyPresent: false } });
+    expect(await readFile(path)).toEqual(bytes);
+  });
+
+  it('refuses to write when the workspace quota would be passed', async () => {
+    process.env['AGENT_WORKSPACE_QUOTA_MB'] = '1';
+    await writeFile(join(root, 'pad.bin'), Buffer.alloc(MIB - 4, 1));
+
+    const result = await downloadTool.execute({ documentId: DOC_ID }, ctxWith(vi.fn(async () => ok(original('cv.docx')))));
+
+    expect(result).toMatchObject({ success: false, errorCode: 'file.quota_exceeded', fault: false });
+    await expect(readFile(join(root, `docs/original/${DOC_ID}-cv.docx`))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps a hostile filename inside docs/original', async () => {
+    const result = await downloadTool.execute({ documentId: DOC_ID }, ctxWith(vi.fn(async () => ok(original('../../etc/x')))));
+
+    expect(result.success).toBe(true);
+    const path = (result.data as { path: string }).path;
+    expect(path.startsWith(`docs/original/${DOC_ID}-`)).toBe(true);
+    expect(path.slice('docs/original/'.length)).not.toMatch(/[/\\]/);
+    expect(path).not.toContain('..');
+    expect(await readFile(join(root, path))).toEqual(bytes);
+    expect(await readdir(join(root, 'docs'))).toEqual(['original']);
+    expect((await readdir(root)).sort()).not.toContain('etc');
+  });
+
+  it('passes a non-retryable platform error through', async () => {
+    const downloadAgentDocument = vi.fn(async () => err(platformError('agent.platform.not_found', false)));
+
+    const result = await downloadTool.execute({ documentId: DOC_ID }, ctxWith(downloadAgentDocument));
+
+    expect(result).toEqual({
+      success: false,
+      error: 'agent.platform.not_found message',
+      errorCode: 'agent.platform.not_found',
+      fault: false,
+    });
+  });
+
+  it('marks a retryable platform error as a fault', async () => {
+    const downloadAgentDocument = vi.fn(async () => err(platformError('agent.platform.unavailable', true)));
+
+    const result = await downloadTool.execute({ documentId: DOC_ID }, ctxWith(downloadAgentDocument));
+
+    expect(result).toMatchObject({ success: false, errorCode: 'agent.platform.unavailable', fault: true });
   });
 });

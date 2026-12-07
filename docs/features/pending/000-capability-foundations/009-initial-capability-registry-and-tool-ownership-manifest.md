@@ -163,6 +163,7 @@ ToolOwnershipEntry>` rather than deriving it from skills or categories.
 | `delete_memory` | `core` | Generic agent memory operation. |
 | `discover_tokens` | `external:trading` | Trading market discovery. |
 | `edit_file` | `core` | Agent workspace operation. |
+| `download_agent_document` | `core` | Saves the original file of a document the agent holds into its workspace (`docs/original/`). Fetched through the agent's own platform API key. |
 | `execute_code` | `general` | Reusable sandboxed programming expertise. |
 | `execute_shell` | `core` | Agent workspace operation. |
 | `find_instrument` | `external:trading` | Tradable-instrument resolution. |

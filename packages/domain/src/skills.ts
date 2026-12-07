@@ -311,8 +311,9 @@ export const FILE_MANAGEMENT_SKILL: SkillDefinition = {
 Workspace rules:
 - Workspace files persist across ticks in the same runtime.
 - Workspace files do not persist across runtime restarts.
-- For data that must survive runtime restarts, memory tools from the base skill are the durable storage path.`,
-  requiredTools: ['write_file', 'append_file', 'edit_file', 'read_file', 'read_file_lines', 'search_files', 'list_files', 'delete_file', 'stat_file'],
+- For data that must survive runtime restarts, memory tools from the base skill are the durable storage path.
+- To work with the original file of a document you received (for example to edit a .docx or run code on a PDF), call \`download_agent_document\` with its document id. It saves the file under \`docs/original/\`.`,
+  requiredTools: ['write_file', 'append_file', 'edit_file', 'read_file', 'read_file_lines', 'search_files', 'list_files', 'delete_file', 'stat_file', 'download_agent_document'],
   capabilityFamilies: [],
   bindingRequirements: {},
   contextRequirements: ['costs', 'session_elapsed'],

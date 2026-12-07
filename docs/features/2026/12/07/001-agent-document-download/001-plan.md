@@ -124,7 +124,7 @@ The notice is parsed for display by `parseDocumentNoticeText`, and stored histor
 - Add `downloadAgentDocument(documentId)`: `GET ${agentPath}/documents/${id}/original`. It reads the filename from `X-Document-Filename` and the MIME type from `Content-Type`. A missing header is `agent.platform.invalid_response`.
 - Timeout: it uses `AGENT_PLATFORM_TIMEOUT_MS`, like every other call. 10 MiB inside the cluster should fit. Check the configured value during implementation, and raise it only if measured downloads come close to the limit (see Open Questions).
 
-### 5. Worker tool (`apps/worker/src/tools/agent-documents.ts`) — PENDING
+### 5. Worker tool (`apps/worker/src/tools/agent-documents.ts`) — DONE
 
 - Moved from item 1: `'download_agent_document'` in `KNOWN_AGENT_TOOL_NAMES`, its `TOOL_CATALOG` entry, the `FILE_MANAGEMENT_SKILL` tool and instruction line, and the row in the capability manifest doc checked by `apps/api/src/routes/providers.test.ts`.
 
@@ -242,3 +242,12 @@ Run it once on the stub backend locally and once on a Nomad target, following `d
 - LOW: `mimeType` keeps `Content-Type` parameters; the tool must sanitize `filename` before using it as a path.
 - LOW: `AgentDocumentOriginal` exists in both `@herobids/domain` and `@herobids/documents` with different shapes.
 - LOW: open question 2 (is `AGENT_PLATFORM_TIMEOUT_MS` enough for 10 MiB) not yet resolved.
+
+### Item 5 (Worker tool)
+
+- MEDIUM: `<id>-<sanitized name>` can exceed NAME_MAX (255 bytes) for long or non-ASCII names, so the write fails with ENAMETOOLONG and the agent cannot fix it (no path parameter). Same limit exists in the Docker materializer. Truncate by bytes, keeping the extension.
+- MEDIUM: `alreadyPresent` is decided on size only, after downloading. An agent that edited the file in place with the same size never gets the original back. Compare content (body is at most 10 MiB) or tell the agent to edit a copy; fix the D2 wording ("without downloading again") either way.
+- MEDIUM: test gaps on the root-runtime write path: symlinked `docs/original` or final path (including dangling), `maxFileBytes` over limit, file mode, no temp file left after a failed write; `alreadyPresent` when the existing path is a directory or FIFO.
+- LOW: a planted symlink `docs/original -> ../sandbox` can route a write into the reserved sandbox dir (affects all file-write tools).
+- LOW: the file is `root:root` 0644, so sandboxed `agent` code can read but not edit it in place; say "copy before editing" in the description.
+- LOW: the document notice still mentions only `read_agent_document` (deferred by D5).

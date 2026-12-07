@@ -171,6 +171,7 @@ export const KNOWN_AGENT_TOOL_NAMES = [
   'delete_file',
   'delete_memory',
   'discover_tokens',
+  'download_agent_document',
   'edit_file',
   'execute_code',
   'execute_shell',
@@ -370,6 +371,7 @@ export const TOOL_CATALOG: Record<string, ToolCatalogEntry> = {
   append_file:         { category: 'write-filesystem',    description: 'Append text to the end of a file in the agent workspace, creating it if missing. Appending twice writes twice.' },
   edit_file:           { category: 'write-filesystem',    description: 'Replace exact text in a file in the agent workspace without rewriting the whole file.' },
   delete_file:         { category: 'write-filesystem',    description: 'Delete a file from the agent workspace, or a folder and its contents with recursive: true.' },
+  download_agent_document: { category: 'write-filesystem', description: 'Save the original file of a document you hold into your workspace under docs/original/, so file and code tools can open it. Use read_agent_document when you only need the text.' },
 
   // execute-filesystem
   execute_code:        { category: 'execute-filesystem',  description: 'Execute JavaScript (Node.js) or Python code in a workspace-backed environment. Supports optional package installation.' },
