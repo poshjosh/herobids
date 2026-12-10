@@ -95,7 +95,7 @@ Status: DONE
 Outstanding Issues (step 4):
 - MEDIUM: A linked cell with an empty or `—` value gives the link no accessible name. Add `aria-label` from the item title.
 - MEDIUM: The empty-message fallback does not handle `emptyMessage: ''`. Use `trim() ||` to fall back to the default line.
-- MEDIUM: Plan deviation. The link wraps the first cell, not the whole row. Record the decision here, or make the whole row clickable with one focusable link.
+- Decision (user, final review): the link wraps the first cell, not the whole row. This is approved as the design. Keep it.
 - MEDIUM: Test gaps: list layout links, one-link-per-row, timestamp and `—` cell branches, and the empty-string fallback.
 - LOW: `CapabilityPresentation.test.tsx` `renderFeeds` has no router, so a future linked fixture would crash. Add a note or shared helper.
 - LOW: `capability-href.test.ts` lacks cases for query and hash, and for `\n`, `\r`, `\0`.
@@ -239,4 +239,11 @@ Step 8 (docs) is done. Changes:
 
 Commits for steps 1 to 7: `a227fb98` (optional href on feed items), `09ac2545` (Bots feed), `832599db` (Child agents feed), `664f677e` (feed link rendering and empty state), `824cebc9` (bot detail page), `3b20fec5` (localized copy), `d11007cd` (tests).
 
-Open items are not repeated here. They are in the Outstanding Issues block of each step (1 to 7). The browser pass is still open (see the step 7 block).
+Open items are not repeated here. They are in the Outstanding Issues block of each step (1 to 7). The browser pass is not run (user decision). Follow-up: run the visual pass later.
+
+### Final review decisions (user)
+
+- **Profit or loss is out of scope for this release.** The summary card and Trades P&L column stay "—". Requirement removed from this feature. A per-currency server field is a follow-up (see step 5 Risks).
+- **Row link:** the link wraps the first cell only. Approved.
+- **Client-side labels:** the web may map known enum codes (status, side) and build the journal and fee sentences from raw payload fields. Server-computed strings remain the rule for everything else. This amends the "server-computed meaning" constraint.
+- **Visual browser pass:** skipped for this run.
