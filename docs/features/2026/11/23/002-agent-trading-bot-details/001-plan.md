@@ -47,7 +47,20 @@ Outstanding Issues (step 1):
 
 ### 2. Backend: Bots feed
 
-Status: PENDING
+Status: DONE
+
+Outstanding Issues (step 2):
+- MEDIUM: Rows from `list_owner_bots` are cast, not validated. Add a narrowing function (missing or non-string `id`, `status`, `createdAt` should be rejected). Decide whether one bad row drops the whole feed or only that row.
+- MEDIUM: Add `emptyMessage?: string` to the web `CapabilityFeed` mirror in `apps/web/src/lib/api-client.ts`. Required before step 4.
+- MEDIUM: The venue label is cast without a `typeof` check. Use a string check for `label` and `venue`.
+- MEDIUM (plan step 6): i18n keys for bots feed labels and status values are not in the catalog yet.
+- MEDIUM: Every presentation poll makes a `list_owner_bots` call plus venue lookups. Caching decision not yet recorded.
+- MEDIUM: `list_owner_bots` returns all owner bots; the agent filter runs in memory. Check whether Traderton can filter at source.
+- LOW: Use `Object.hasOwn` (or a Map) for the status emphasis lookup to avoid prototype keys.
+- LOW: Test gaps: failed `get_venue_account` for one venue, a row missing `id`/`createdAt`, and log assertions for the warn path.
+- LOW: Redundant `title`/`detail`/`cells.bot` values. Decide which the web renders in step 4.
+- LOW: `userReadBoundary` is built outside the `try`. Harmless today.
+- LOW: Status `valueKey` is built from raw status text. Validate before use.
 
 - [trading.ts](/Users/chinomso.ikwuagwu/dev_ai/herobids/apps/api/src/routes/capabilities/trading.ts): add `botsFeed` (key `bots`), built from `list_owner_bots` with the `loadAgentEvidence` helper and the owner boundary (`userBoundary(userId)`, as in [dashboard.ts](/Users/chinomso.ikwuagwu/dev_ai/herobids/apps/api/src/routes/dashboard.ts)).
 - Filter: `creatorType === 'agent' && creatorId === agentId`. Do not filter by venue.

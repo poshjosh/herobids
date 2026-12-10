@@ -714,4 +714,195 @@ describe('trading capability presentation', () => {
     expect(positionsCall).toBeDefined();
     expect((positionsCall![0] as { payload: unknown }).payload).toEqual({ includeMarks: true });
   });
+
+  /**
+   * Client for the bots feed: `list_owner_bots` returns the supplied bots (or the
+   * supplied failure), `get_venue_account` labels the venue by account id, and
+   * every other tool delegates to the default success client.
+   */
+  type ClientRequest = Parameters<ExternalBackendClient['invoke']>[0];
+
+  function makeBotsClient(input: {
+    bots?: unknown[];
+    botsResult?: ExternalBackendClientResult;
+    botsError?: Error;
+  }) {
+    const { invoke: baseInvoke } = makeDefaultClient();
+    const invoke = vi.fn((request: ClientRequest): Promise<ExternalBackendClientResult> => {
+      if (request.toolName === 'list_owner_bots') {
+        if (input.botsError) return Promise.reject(input.botsError);
+        return Promise.resolve(input.botsResult ?? {
+          kind: 'success', requestId: 'r', correlationId: 'c', payload: { bots: input.bots ?? [] },
+        });
+      }
+      if (request.toolName === 'get_venue_account') {
+        const venueAccountId = (request.payload as { venueAccountId: string }).venueAccountId;
+        const venue = venueAccountId === 'va-other' ? 'bybit' : 'hyperliquid';
+        return Promise.resolve({
+          kind: 'success', requestId: 'r', correlationId: 'c',
+          payload: { venue, label: `${venue} label`, venueAccountRef: 'ref' },
+        });
+      }
+      return baseInvoke(request);
+    });
+    // Cast needed: ExternalBackendClient is a class with private members, so a plain stub cannot satisfy it.
+    return { client: { invoke } as unknown as ExternalBackendClient, invoke };
+  }
+
+  function ownedBot(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 'bot-hl',
+      status: 'running',
+      symbol: 'BTC-PERP',
+      strategyPreset: 'momentum',
+      createdAt: NOW_ISO,
+      startedAt: NOW_ISO,
+      venueAccountId: 'va-1',
+      creatorType: 'agent',
+      creatorId: TEST_AGENT_ID,
+      ...overrides,
+    };
+  }
+
+  type FeedItemShape = { id: string; href?: string; cells?: Record<string, { value: string }> };
+  type FeedShape = { key: string; items: FeedItemShape[]; emptyMessage?: string };
+
+  it('bots feed lists only this agent\'s bots on any venue and comes first', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]]);
+    const { client } = makeBotsClient({
+      bots: [
+        ownedBot({ id: 'bot-hl' }),
+        ownedBot({ id: 'bot-other-venue', venueAccountId: 'va-other' }),
+        ownedBot({ id: 'bot-user', creatorType: 'user', creatorId: TEST_USER_ID }),
+        ownedBot({ id: 'bot-sibling', creatorId: 'agent-2' }),
+      ],
+    });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    expect(feeds[0].key).toBe('bots');
+
+    const items = feeds[0].items;
+    expect(items.map((i) => i.id).sort()).toEqual(['bot-hl', 'bot-other-venue']);
+    const venueById = Object.fromEntries(items.map((i) => [i.id, i.cells?.['venue']?.value]));
+    expect(venueById['bot-hl']).toBe('hyperliquid label');
+    expect(venueById['bot-other-venue']).toBe('bybit label');
+  });
+
+  it('bots feed item href points at the bot detail page', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]]);
+    const { client } = makeBotsClient({ bots: [ownedBot({ id: 'bot-hl' })] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    const item = feeds[0].items.find((i) => i.id === 'bot-hl');
+    expect(item?.href).toBe(`/agents/${TEST_AGENT_ID}/capabilities/trading/bots/bot-hl`);
+  });
+
+  it('percent-encodes agent and bot ids in the bot href', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]]);
+    const { client } = makeBotsClient({ bots: [ownedBot({ id: 'bot/x?y' })] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    const item = feeds[0].items.find((i) => i.id === 'bot/x?y');
+    expect(item?.href).toBe(`/agents/${TEST_AGENT_ID}/capabilities/trading/bots/bot%2Fx%3Fy`);
+  });
+
+  it('omits the bots feed when list_owner_bots fails and still returns the other feeds', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]]);
+    const { client } = makeBotsClient({
+      botsResult: { kind: 'transport_error', requestId: 'r', retryable: true, message: 'boom' },
+    });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    expect(feeds.map((f) => f.key)).toEqual(['trades', 'decisions', 'fills']);
+  });
+
+  it('bots feed with no bots carries the plain-language empty message', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]]);
+    const { client } = makeBotsClient({ bots: [ownedBot({ creatorId: 'agent-2' })] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    expect(feeds[0].key).toBe('bots');
+    expect(feeds[0].items).toEqual([]);
+    expect(feeds[0].emptyMessage).toBe('This agent has not created any bots yet.');
+  });
+
+  it('lists owner bots as the signed-in user, not the agent', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]]);
+    const { client, invoke } = makeBotsClient({ bots: [ownedBot()] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const botsCall = invoke.mock.calls.find(([request]) => request.toolName === 'list_owner_bots');
+    expect(botsCall).toBeDefined();
+    expect(botsCall![0].subject).toEqual({ ownerId: TEST_USER_ID, actor: { type: 'user', id: TEST_USER_ID } });
+  });
+
+  it('omits the bots feed when the list_owner_bots call rejects and still returns the other feeds', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]]);
+    const { client } = makeBotsClient({ botsError: new Error('socket hang up') });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    expect(feeds.map((f) => f.key)).toEqual(['trades', 'decisions', 'fills']);
+  });
+
+  it('a malformed bot row omits only the bots feed and still returns the other feeds', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]]);
+    const { client } = makeBotsClient({ bots: [ownedBot(), null] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    expect(feeds.map((f) => f.key)).toEqual(['trades', 'decisions', 'fills']);
+  });
+
+  it('bots feed with bots has no emptyMessage', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]]);
+    const { client } = makeBotsClient({ bots: [ownedBot()] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    expect(feeds[0].key).toBe('bots');
+    expect(feeds[0].items).toHaveLength(1);
+    expect(feeds[0]).not.toHaveProperty('emptyMessage');
+  });
 });

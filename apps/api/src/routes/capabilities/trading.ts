@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { FastifyBaseLogger, FastifyInstance, FastifyReply } from 'fastify';
 import crypto from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { eq, and, inArray } from 'drizzle-orm';
@@ -174,6 +174,32 @@ const PresentationQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(MAX_PRESENTATION_LIMIT).default(DEFAULT_PRESENTATION_LIMIT),
 });
 
+/** A `list_owner_bots` row (subset the bots feed needs). */
+interface OwnerBotRow {
+  id: string;
+  status: string;
+  symbol?: string | null;
+  strategyPreset?: string | null;
+  createdAt: string;
+  startedAt?: string | null;
+  venueAccountId?: string | null;
+  creatorType?: string | null;
+  creatorId?: string | null;
+}
+
+/** Turn an id such as `mean_reversion` or `running` into plain words ("Mean reversion", "Running"). */
+function humanizeLabel(id: string | null | undefined): string | undefined {
+  if (!id) return undefined;
+  const words = id.replace(/[_-]+/g, ' ').trim().toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+const BOT_STATUS_EMPHASIS: Record<string, CapabilityCell['emphasis']> = {
+  running: 'positive',
+  crashed: 'negative',
+  stopping: 'warning',
+};
+
 /** A `get_agent_decisions` row (subset the presentation needs; `createdAt` rehydrated to Date). */
 interface DecisionRow {
   id: string;
@@ -270,6 +296,95 @@ export async function tradingCapabilityRoutes(
     if (!tradertonReadClient) return null;
     const subject: ExternalBackendSubject = { ownerId: userId, actor: { type: 'agent', id: agentId } };
     return createTradertonReadBoundary(tradertonReadClient, subject, readDeadlineMs);
+  };
+
+  /** Owner-scoped boundary (`list_owner_bots`, venue lookups) — the user is the actor, not the agent. */
+  const userReadBoundary = (userId: string) => {
+    if (!tradertonReadClient) return null;
+    const subject: ExternalBackendSubject = { ownerId: userId, actor: { type: 'user', id: userId } };
+    return createTradertonReadBoundary(tradertonReadClient, subject, readDeadlineMs);
+  };
+
+  /**
+   * The bots this agent created, across every venue. Returns null (feed omitted)
+   * when the owner-scoped read or any row processing fails, so the other feeds still
+   * render. The whole body is guarded because it runs inside the same Promise.all.
+   */
+  const loadBotsFeed = async (
+    userId: string,
+    agentId: string,
+    log: FastifyBaseLogger,
+  ): Promise<CapabilityFeed | null> => {
+    const boundary = userReadBoundary(userId);
+    if (!boundary) return null;
+
+    try {
+      const listed = await loadAgentEvidence<OwnerBotRow>(boundary, 'list_owner_bots', {}, 'bots', (r) => r as OwnerBotRow);
+      if (!listed.ok) {
+        log.warn({ agentId, code: listed.error.code }, 'bots feed omitted: list_owner_bots failed');
+        return null;
+      }
+
+      const bots = listed.rows.filter((b) => b.creatorType === 'agent' && b.creatorId === agentId);
+
+      // A failed venue lookup blanks only that venue cell; it must not hide the bot list.
+      const venueIds = [...new Set(bots.map((b) => b.venueAccountId).filter((v): v is string => !!v))];
+      const venueLabels = new Map<string, string>();
+      await Promise.all(venueIds.map(async (venueAccountId) => {
+        try {
+          const va = await loadBoundaryObject(boundary, 'get_venue_account', { venueAccountId });
+          if (!va.ok) {
+            log.warn({ agentId, venueAccountId, code: va.error.code }, 'bots feed: venue lookup failed');
+            return;
+          }
+          const label = (va.data['label'] as string | undefined) || (va.data['venue'] as string | undefined);
+          if (label) venueLabels.set(venueAccountId, label);
+        } catch (err) {
+          log.warn({ err, agentId, venueAccountId }, 'bots feed: venue lookup threw');
+        }
+      }));
+
+      const items: CapabilityFeedItem[] = bots.map((bot) => {
+        const symbol = bot.symbol || '—';
+        const strategy = humanizeLabel(bot.strategyPreset) ?? 'Custom strategy';
+        return {
+          id: bot.id,
+          title: symbol,
+          detail: strategy,
+          occurredAt: bot.startedAt ?? bot.createdAt,
+          href: `/agents/${encodeURIComponent(agentId)}/capabilities/trading/bots/${encodeURIComponent(bot.id)}`,
+          cells: {
+            bot: { value: `${symbol} · ${strategy}`, emphasis: 'neutral' },
+            status: {
+              value: humanizeLabel(bot.status) ?? bot.status,
+              valueKey: `capability.trading.botStatus.${bot.status}`,
+              emphasis: BOT_STATUS_EMPHASIS[bot.status] ?? 'neutral',
+            },
+            venue: { value: venueLabels.get(bot.venueAccountId ?? '') ?? '—', emphasis: 'neutral' },
+            // Omitted rather than '' when the bot never started; the web renders a missing timestamp as "—".
+            ...(bot.startedAt ? { started: { value: bot.startedAt, emphasis: 'neutral' as const } } : {}),
+          },
+        };
+      });
+
+      return {
+        key: 'bots',
+        label: 'Bots',
+        labelKey: 'capability.trading.feed.bots',
+        prominence: 'primary',
+        columns: [
+          { key: 'bot', label: 'Bot', labelKey: 'capability.trading.col.bot', align: 'start', format: 'text' },
+          { key: 'status', label: 'Status', labelKey: 'capability.trading.col.botStatus', align: 'start', format: 'text' },
+          { key: 'venue', label: 'Venue', labelKey: 'capability.trading.col.venue', align: 'start', format: 'text' },
+          { key: 'started', label: 'Started', labelKey: 'capability.trading.col.started', align: 'start', format: 'timestamp' },
+        ],
+        items,
+        ...(items.length === 0 ? { emptyMessage: 'This agent has not created any bots yet.' } : {}),
+      };
+    } catch (err) {
+      log.warn({ err, agentId }, 'bots feed omitted: list_owner_bots read or row processing threw');
+      return null;
+    }
   };
 
   const boundaryUnconfiguredError: ReadBoundaryError = {
@@ -513,11 +628,12 @@ export async function tradingCapabilityRoutes(
       // `includeMarks: true` positions read adds, but check `.ok` in a DETERMINISTIC
       // order (summary → positions → decisions → fills) so the surfaced error — and
       // the 503/404 status mapping — is identical to the previous sequential reads.
-      const [summaryLoaded, positionsLoaded, decisionsLoaded, fillsLoaded] = await Promise.all([
+      const [summaryLoaded, positionsLoaded, decisionsLoaded, fillsLoaded, botsFeed] = await Promise.all([
         loadBoundaryObject(boundary, 'get_account_summary', { venueAccountId: resolvedVenueAccountId }),
         loadAgentEvidence<ReadPositionRow>(boundary, 'get_agent_positions', { includeMarks: true }, 'positions', toPositionRow),
         loadAgentEvidence<DecisionRow>(boundary, 'get_agent_decisions', { limit }, 'decisions', toDecisionRow),
         loadAgentEvidence<ReadFillRow>(boundary, 'get_agent_fills', {}, 'fills', toFillRow),
+        loadBotsFeed(request.userId, agentId, request.log),
       ]);
       if (!summaryLoaded.ok) {
         return reply.status(summaryLoaded.error.status).send(
@@ -867,7 +983,7 @@ export async function tradingCapabilityRoutes(
         family: 'trading',
         connection: { id: assignment.connectionId, label: assignment.label, state: 'ready' as const },
         attributes,
-        feeds: [tradesFeed, decisionsFeed, fillsFeed],
+        feeds: [...(botsFeed ? [botsFeed] : []), tradesFeed, decisionsFeed, fillsFeed],
       } satisfies CapabilityPresentation);
     },
   );
