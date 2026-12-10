@@ -34,11 +34,20 @@ Let a user see the bots their agent created, and what each bot is doing, from th
 
 ### 1. Contract: optional link on feed items
 
+Status: DONE
+
+Outstanding Issues (step 1):
+- MEDIUM: `href` is an unvalidated string. Before step 4 renders links, add an app-relative check (single leading `/`, no `//`, no scheme) and fall back to a non-link row when it fails. Add unit tests for `javascript:`, `//host`, `https://`, and a valid `/agents/...` path.
+- LOW: Reword the `href` doc comment once the guard exists so it describes a real constraint.
+- LOW: The type is duplicated in the API and web files with no drift check. Acceptable for now.
+
 - [presentation.ts](/Users/chinomso.ikwuagwu/dev_ai/herobids/apps/api/src/routes/capabilities/presentation.ts): add optional `href?: string` to `CapabilityFeedItem`. The server builds an app-relative path. The web follows it and does not build it.
 - Mirror the type in the web's presentation types.
 - Additive and optional, so existing feeds are unaffected.
 
 ### 2. Backend: Bots feed
+
+Status: PENDING
 
 - [trading.ts](/Users/chinomso.ikwuagwu/dev_ai/herobids/apps/api/src/routes/capabilities/trading.ts): add `botsFeed` (key `bots`), built from `list_owner_bots` with the `loadAgentEvidence` helper and the owner boundary (`userBoundary(userId)`, as in [dashboard.ts](/Users/chinomso.ikwuagwu/dev_ai/herobids/apps/api/src/routes/dashboard.ts)).
 - Filter: `creatorType === 'agent' && creatorId === agentId`. Do not filter by venue.
@@ -47,6 +56,8 @@ Let a user see the bots their agent created, and what each bot is doing, from th
 - If `list_owner_bots` fails, omit this feed and keep the others. Log the failure.
 
 ### 3. Backend: Child agents feed
+
+Status: PENDING
 
 - Same endpoint. Add `childBotsFeed` (key `childBots`).
 - Find direct children with `parentAgentId === agentId`. Count each child's bots from the same `list_owner_bots` result, where `creatorType === 'agent'` and `creatorId` is that child's id.
@@ -57,11 +68,15 @@ Let a user see the bots their agent created, and what each bot is doing, from th
 
 ### 4. Web: feed rendering
 
+Status: PENDING
+
 - [TradingCapabilityPresentation.tsx](/Users/chinomso.ikwuagwu/dev_ai/herobids/apps/web/src/features/agents/TradingCapabilityPresentation.tsx) renders the feeds through the existing feed component. When an item has `href`, render the row as a link. Rendering is unchanged when `href` is absent.
 - The Bots and Child agents feeds appear above Trades, because a novice's first question is "what is my agent running?" Order is decided by the server, so the web only renders the array order it receives.
 - Empty state: when the agent has no bots, show one plain line ("This agent has not created any bots yet.") instead of an empty table. The server sends it as an attribute or a feed-level label.
 
 ### 5. Web: bot detail page
+
+Status: PENDING
 
 - Route: add `/agents/:agentId/capabilities/trading/bots/:botId` in [router.tsx](/Users/chinomso.ikwuagwu/dev_ai/herobids/apps/web/src/app/router.tsx). Confirm it does not clash with `/agents/:agentId/capabilities/:family`.
 - Component: new `TradingBotDetailPage.tsx` in `features/agents/`, rendered inside the capability layout.
@@ -80,10 +95,14 @@ Let a user see the bots their agent created, and what each bot is doing, from th
 
 ### 6. Copy
 
+Status: PENDING
+
 - Add labels using the existing `capability.trading.*` key pattern. Update the text inventory in `docs/features/2026/10/02/002-frontend-trading-text-inventory.md` if it is kept current.
 - Keep all user-facing words plain. Avoid terms like "reconciliation", "ledger", or "frontier".
 
 ### 7. Tests
+
+Status: PENDING
 
 Write each case once, in existing test files.
 
@@ -99,6 +118,8 @@ Write each case once, in existing test files.
 - Visual check: one browser pass on the Trading tab, a child agent link, and the detail page, using a novice-style walkthrough.
 
 ### 8. Docs
+
+Status: PENDING
 
 - [CHANGELOG.md](/Users/chinomso.ikwuagwu/dev_ai/herobids/CHANGELOG.md): add an entry.
 - [user-acceptance-tests.md](/Users/chinomso.ikwuagwu/dev_ai/herobids/docs/tech/user-acceptance-tests.md): the Bots and Bot Detail sections are marked retired. Add cases for the new surface.

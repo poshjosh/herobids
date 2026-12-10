@@ -55,6 +55,8 @@ export type CapabilityFeedItem = {
   cells?: Record<string, CapabilityCell>;
   titleKey?: string;
   badge?: CapabilityCell;
+  /** App-relative path the row links to. Built by the server; the web follows it as-is. */
+  href?: string;
 };
 
 export type CapabilityFeed = {
