@@ -834,8 +834,8 @@ describe('trading capability presentation', () => {
     };
   }
 
-  type FeedItemShape = { id: string; href?: string; cells?: Record<string, { value: string }> };
-  type FeedShape = { key: string; items: FeedItemShape[]; emptyMessage?: string };
+  type FeedItemShape = { id: string; href?: string; detail?: string; cells?: Record<string, { value: string }> };
+  type FeedShape = { key: string; items: FeedItemShape[]; emptyMessage?: string; emptyMessageKey?: string };
 
   it('bots feed lists only this agent\'s bots on any venue and comes first', async () => {
     const app = Fastify();
@@ -919,6 +919,7 @@ describe('trading capability presentation', () => {
     expect(feeds[0].key).toBe('bots');
     expect(feeds[0].items).toEqual([]);
     expect(feeds[0].emptyMessage).toBe('This agent has not created any bots yet.');
+    expect(feeds[0].emptyMessageKey).toBe('capability.trading.feed.botsEmpty');
   });
 
   it('lists owner bots as the signed-in user, not the agent', async () => {
@@ -974,6 +975,22 @@ describe('trading capability presentation', () => {
     expect(feeds[0].key).toBe('bots');
     expect(feeds[0].items).toHaveLength(1);
     expect(feeds[0]).not.toHaveProperty('emptyMessage');
+    expect(feeds[0]).not.toHaveProperty('emptyMessageKey');
+  });
+
+  it('a bot with no strategy preset shows only the symbol in its bot cell and no detail line', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]]);
+    const { client } = makeBotsClient({ bots: [ownedBot({ id: 'bot-bare', strategyPreset: null })] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    const item = feeds[0].items.find((i) => i.id === 'bot-bare');
+    expect(item?.cells?.['bot']?.value).toBe('BTC-PERP');
+    expect(item?.detail).toBeUndefined();
   });
 
   type ChildFeedShape = { key: string; items: Array<{ id: string; title: string; href?: string }> };

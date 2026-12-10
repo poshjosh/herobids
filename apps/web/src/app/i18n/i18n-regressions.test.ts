@@ -311,4 +311,14 @@ describe('trading capability presentation — server-emitted i18n keys', () => {
       expect(enMessages[key], `Empty en key: ${key}`).toBeTruthy();
     }
   });
+
+  it('every server-emitted trading key resolves in the ar and hi catalogs', () => {
+    const otherLocales: Record<string, Record<string, string>> = { ar: arMessages, hi: hiMessages };
+    for (const [lang, messages] of Object.entries(otherLocales)) {
+      for (const key of SERVER_EMITTED_TRADING_KEYS) {
+        expect(messages, `Missing ${lang} key: ${key}`).toHaveProperty(key);
+        expect(messages[key], `Empty ${lang} key: ${key}`).toBeTruthy();
+      }
+    }
+  });
 });

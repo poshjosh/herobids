@@ -382,4 +382,22 @@ describe('feed empty state', () => {
     expect(html).toContain('This agent has not created any bots yet.');
     expect(html).not.toContain('<table');
   });
+
+  it('falls back to the localized generic empty line when emptyMessageKey is unknown and emptyMessage is absent', () => {
+    const html = renderFeeds(
+      [
+        {
+          key: 'bots',
+          label: 'Bots',
+          prominence: 'primary',
+          columns: [{ key: 'bot', label: 'Bot', align: 'start', format: 'text' }],
+          items: [],
+          emptyMessageKey: 'capability.trading.feed.notInCatalog',
+        },
+      ],
+      { 'capability.feed.empty': 'Nothing here yet.' },
+    );
+
+    expect(html).toContain('Nothing here yet.');
+  });
 });

@@ -284,10 +284,9 @@ function CapabilityFeedBody({ feed, label }: { feed: CapabilityFeed; label: stri
   const intl = useIntl();
 
   if (feed.items.length === 0) {
-    // Prefer the localized emptyMessageKey; the server's English emptyMessage is the fallback for unknown keys.
-    const message = feed.emptyMessageKey
-      ? localizeText(intl, feed.emptyMessageKey, feed.emptyMessage ?? '')
-      : feed.emptyMessage ?? localizeText(intl, 'capability.feed.empty', 'No items yet.');
+    // Prefer the localized emptyMessageKey; the server's English emptyMessage, then the generic empty line, are the fallbacks.
+    const fallback = feed.emptyMessage ?? localizeText(intl, 'capability.feed.empty', 'No items yet.');
+    const message = feed.emptyMessageKey ? localizeText(intl, feed.emptyMessageKey, fallback) : fallback;
     return <p style={{ color: 'var(--color-text-muted)', fontSize: '0.8125rem', margin: 0 }}>{message}</p>;
   }
 

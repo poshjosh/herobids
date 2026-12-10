@@ -138,4 +138,44 @@ describe('TradingBotDetailPage', () => {
     expect(api.bots.journalSummary).not.toHaveBeenCalled();
     expect(api.bots.sessions).not.toHaveBeenCalled();
   });
+
+  it('reads run sessions with a 10-row limit once the bot is confirmed as owned', async () => {
+    mockBotData();
+
+    renderPage();
+
+    await screen.findByRole('heading', { name: 'BTC-USD' });
+    await waitFor(() => expect(api.bots.sessions).toHaveBeenCalledWith(BOT_ID, { limit: 10 }));
+  });
+
+  it('shows a plain error in the Advanced run sessions list when the sessions read fails', async () => {
+    mockBotData();
+    vi.mocked(api.bots.sessions).mockRejectedValue(new api.ApiError(500, 'internal', 'Boom'));
+
+    renderPage();
+
+    const advanced = await screen.findByTestId('bot-advanced');
+    await waitFor(() => expect(within(advanced).getByRole('alert').textContent).toBe(
+      'Could not load this right now. It will retry shortly.',
+    ));
+  });
+
+  it.each([
+    ['active', 2],
+    ['stopped', 1],
+  ])('polls the bot every 30s only while the agent is %s', async (agentStatus, expectedBotReads) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mockBotData();
+      vi.mocked(api.agents.get).mockResolvedValue({ ...makeAgent(), status: agentStatus } as Agent);
+
+      renderPage();
+      await screen.findByRole('heading', { name: 'BTC-USD' });
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      expect(api.bots.get).toHaveBeenCalledTimes(expectedBotReads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

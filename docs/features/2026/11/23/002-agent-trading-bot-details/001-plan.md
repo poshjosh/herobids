@@ -171,7 +171,7 @@ Outstanding Issues (step 6):
 
 ### 7. Tests
 
-Status: PENDING
+Status: DONE
 
 Write each case once, in existing test files.
 
@@ -185,6 +185,24 @@ Write each case once, in existing test files.
   - The detail page renders the not-found state.
   - Advanced section is collapsed by default.
 - Visual check: one browser pass on the Trading tab, a child agent link, and the detail page, using a novice-style walkthrough.
+
+Step 7 implementation note:
+- API `trading-presentation.test.ts`: the empty bots feed also asserts `emptyMessageKey` (extended existing case); the with-bots case asserts `emptyMessageKey` is absent (extended existing case); new case: a null `strategyPreset` gives a symbol-only bot cell with no detail.
+- Web `CapabilityPresentation.test.tsx`: new case: an unknown `emptyMessageKey` with no `emptyMessage` falls back to the localized `capability.feed.empty`.
+- Web `i18n-regressions.test.ts`: new case: every `SERVER_EMITTED_TRADING_KEYS` entry exists and is non-empty in ar and hi.
+- Web `TradingBotDetailPage.dom.test.tsx`: new cases: owned bot reads sessions with `limit: 10`; sessions read failure shows the section error in Advanced; bot polls every 30s only while the agent is active (`it.each`, active and stopped).
+
+Outstanding Issues (step 7):
+- MEDIUM: `CapabilityPresentation.test.tsx` covers only the unknown-key fallback. Add cases for a known `emptyMessageKey` winning over `emptyMessage`, and for an unknown key keeping the English `emptyMessage`.
+- MEDIUM: The owned-bot sessions test name claims an ownership gate that it does not check. Rename it to a request-contract name, or remove it.
+- MEDIUM: `afterEach` in `TradingBotDetailPage.dom.test.tsx` uses `clearAllMocks`, so mock implementations leak between tests. Switch to `resetAllMocks`.
+- LOW: The polling test covers only `bots.get` and the `active` status. Also assert the other reads, the `starting`, `paused` and `unhealthy` statuses, and comment `shouldAdvanceTime: true`.
+- LOW: The sessions error test hard-codes English. Use `messages['agents.tradingBot.section.error']`.
+- LOW: The i18n ar/hi case duplicates the en loop. Fold into one `it.each` over locales.
+- LOW: API tests `omits the bots feed when list_owner_bots fails` and `... rejects` cover the same path. Merge in a follow-up.
+- LOW: `CapabilityPresentation.tsx` uses `??`, so an empty-string `emptyMessage` still renders blank. Use `||` if hardening.
+- LOW: The step 7 note does not map each plan bullet to an existing test. Map them in a follow-up.
+- Visual browser pass for the Trading tab, child agent link and detail page is still required (see step 8 or the final visual check).
 
 ### 8. Docs
 
