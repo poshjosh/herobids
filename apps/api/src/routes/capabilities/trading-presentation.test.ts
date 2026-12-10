@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import Fastify from 'fastify';
 import { tradingCapabilityRoutes as registerTradingCapabilityRoutesImpl } from './trading.js';
 import type { ExternalBackendClient, ExternalBackendClientResult } from '@herobids/domain/external-backend';
+import { agents } from '@herobids/db';
 
 const TEST_USER_ID = 'user-1';
 const TEST_AGENT_ID = 'agent-1';
@@ -40,7 +41,7 @@ function decorateWithAuth(app: ReturnType<typeof Fastify>, userId = TEST_USER_ID
 }
 
 vi.mock('drizzle-orm', () => ({
-  eq: vi.fn((_col, val) => ({ _eq: val })),
+  eq: vi.fn((col, val) => ({ _eq: val, _col: col })),
   and: vi.fn((...args) => ({ _and: args })),
   or: vi.fn((...args) => ({ _or: args })),
   asc: vi.fn((col) => ({ _asc: col })),
@@ -95,24 +96,93 @@ function assignmentRow(overrides: Record<string, unknown> = {}) {
   return { ...ACTIVE_ASSIGNMENT, ...overrides };
 }
 
-function buildDb(selectSequence: unknown[][] = []) {
+type AgentFixtureRow = { id: string; userId: string; parentAgentId: string | null; name: string; createdAt: Date };
+type Predicate = { _eq: unknown; _col: unknown } | { _and: Predicate[] };
+type OrderTerm = { _asc: unknown };
+
+/** The agents columns the child lookup filters and orders on, mapped to their fixture keys. */
+const AGENT_COLUMN_KEYS = new Map<unknown, keyof AgentFixtureRow>([
+  [agents.id, 'id'],
+  [agents.userId, 'userId'],
+  [agents.parentAgentId, 'parentAgentId'],
+  [agents.name, 'name'],
+  [agents.createdAt, 'createdAt'],
+]);
+
+function agentColumnKey(col: unknown): keyof AgentFixtureRow {
+  const key = AGENT_COLUMN_KEYS.get(col);
+  if (!key) throw new Error('test evaluator: predicate or order references an unmapped agents column');
+  return key;
+}
+
+function referencesColumn(pred: Predicate, col: unknown): boolean {
+  return '_and' in pred ? pred._and.some((p) => referencesColumn(p, col)) : pred._col === col;
+}
+
+/** Evaluates the captured predicate tree as SQL would filter: an AND of column equalities. */
+function matchesPredicate(pred: Predicate, row: AgentFixtureRow): boolean {
+  if ('_and' in pred) return pred._and.every((p) => matchesPredicate(p, row));
+  return row[agentColumnKey(pred._col)] === pred._eq;
+}
+
+function sortRows(rows: AgentFixtureRow[], terms: OrderTerm[]): AgentFixtureRow[] {
+  const compare = (x: unknown, y: unknown): number => {
+    if (x instanceof Date && y instanceof Date) return x.getTime() - y.getTime();
+    const xs = String(x);
+    const ys = String(y);
+    return xs < ys ? -1 : xs > ys ? 1 : 0;
+  };
+  return [...rows].sort((a, b) => {
+    for (const term of terms) {
+      const key = agentColumnKey(term._asc);
+      const diff = compare(a[key], b[key]);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  });
+}
+
+/**
+ * `agentRows` backs the child lookup: a select whose `where` references `agents.parentAgentId`
+ * is evaluated against these rows using the captured predicate and order, instead of consuming
+ * `selectSequence`. `childLookupError` makes that same select reject.
+ */
+function buildDb(
+  selectSequence: unknown[][] = [],
+  options: { agentRows?: AgentFixtureRow[]; childLookupError?: Error } = {},
+) {
   let callIdx = 0;
 
   const makeResultChain = () => {
     const chain: Record<string, unknown> = {};
+    let wherePredicate: Predicate | undefined;
+    let orderTerms: OrderTerm[] = [];
     chain.innerJoin = vi.fn(() => chain);
-    chain.orderBy = vi.fn(() => chain);
-    chain.where = vi.fn(() => chain);
+    chain.orderBy = vi.fn((...terms: OrderTerm[]) => {
+      orderTerms = terms;
+      return chain;
+    });
+    chain.where = vi.fn((pred: Predicate) => {
+      wherePredicate = pred;
+      return chain;
+    });
     chain.limit = vi.fn(() => chain);
     chain.offset = vi.fn(() => chain);
     chain.groupBy = vi.fn(() => chain);
+    const settle = (): Promise<unknown> => {
+      const pred = wherePredicate;
+      if (pred && referencesColumn(pred, agents.parentAgentId)) {
+        if (options.childLookupError) return Promise.reject(options.childLookupError);
+        return Promise.resolve(sortRows((options.agentRows ?? []).filter((row) => matchesPredicate(pred, row)), orderTerms));
+      }
+      const result = selectSequence[callIdx] ?? [];
+      callIdx++;
+      return Promise.resolve(result);
+    };
     (chain as { then: unknown }).then = (
       resolve: (v: unknown) => unknown,
       reject?: (v: unknown) => unknown,
-    ) => Promise.resolve(selectSequence[callIdx] ?? []).then((result) => {
-      callIdx++;
-      return resolve(result);
-    }, reject);
+    ) => settle().then(resolve, reject);
     return chain;
   };
 
@@ -904,5 +974,150 @@ describe('trading capability presentation', () => {
     expect(feeds[0].key).toBe('bots');
     expect(feeds[0].items).toHaveLength(1);
     expect(feeds[0]).not.toHaveProperty('emptyMessage');
+  });
+
+  type ChildFeedShape = { key: string; items: Array<{ id: string; title: string; href?: string }> };
+
+  /**
+   * Agents fixture for the child lookup. Besides the signed-in user's direct children, it holds
+   * a direct child owned by another user, a grandchild, and a child of a different agent. Each
+   * of the non-matching rows owns a bot in the mocked list, so the feed only omits them if the
+   * predicate really excludes them.
+   */
+  const CHILD_FIXTURE_AGENTS: AgentFixtureRow[] = [
+    { id: TEST_AGENT_ID, userId: TEST_USER_ID, parentAgentId: null, name: 'Test Agent', createdAt: new Date('2026-01-01') },
+    { id: 'child-1', userId: TEST_USER_ID, parentAgentId: TEST_AGENT_ID, name: 'my-first-child', createdAt: new Date('2026-01-02T00:00:00.000Z') },
+    { id: 'child-2', userId: TEST_USER_ID, parentAgentId: TEST_AGENT_ID, name: 'second-child', createdAt: new Date('2026-01-03T00:00:00.000Z') },
+    { id: 'child-idle', userId: TEST_USER_ID, parentAgentId: TEST_AGENT_ID, name: 'idle-child', createdAt: new Date('2026-01-04T00:00:00.000Z') },
+    { id: 'child-other-user', userId: 'user-2', parentAgentId: TEST_AGENT_ID, name: 'stranger-child', createdAt: new Date('2026-01-05T00:00:00.000Z') },
+    { id: 'grandchild', userId: TEST_USER_ID, parentAgentId: 'child-1', name: 'grand-child', createdAt: new Date('2026-01-06T00:00:00.000Z') },
+    { id: 'other-agent-child', userId: TEST_USER_ID, parentAgentId: 'agent-2', name: 'elsewhere-child', createdAt: new Date('2026-01-07T00:00:00.000Z') },
+  ];
+
+  it('child agents feed counts only the signed-in user\'s direct children, pluralises, and omits children with no bots', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]], { agentRows: CHILD_FIXTURE_AGENTS });
+    const { client } = makeBotsClient({
+      bots: [
+        ownedBot({ id: 'bot-a', creatorId: 'child-1' }),
+        ownedBot({ id: 'bot-b', creatorId: 'child-1' }),
+        ownedBot({ id: 'bot-c', creatorId: 'child-2' }),
+        ownedBot({ id: 'bot-user', creatorType: 'user', creatorId: 'child-2' }),
+        ownedBot({ id: 'bot-stranger', creatorId: 'agent-9' }),
+        ownedBot({ id: 'bot-own' }),
+        ownedBot({ id: 'bot-other-user-child', creatorId: 'child-other-user' }),
+        ownedBot({ id: 'bot-grandchild', creatorId: 'grandchild' }),
+        ownedBot({ id: 'bot-elsewhere', creatorId: 'other-agent-child' }),
+      ],
+    });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as Array<FeedShape & ChildFeedShape>;
+    expect(feeds.map((f) => f.key)).toEqual(['bots', 'childBots', 'trades', 'decisions', 'fills']);
+    const childFeed = feeds.find((f) => f.key === 'childBots');
+    expect(childFeed?.items.map((i) => [i.id, i.title])).toEqual([
+      ['child-1', '2 bots by my-first-child'],
+      ['child-2', '1 bot by second-child'],
+    ]);
+  });
+
+  it('child agents feed item href points at that child\'s Trading tab', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]], { agentRows: CHILD_FIXTURE_AGENTS });
+    const { client } = makeBotsClient({ bots: [ownedBot({ creatorId: 'child-1' })] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as Array<ChildFeedShape>;
+    const childFeed = feeds.find((f) => f.key === 'childBots');
+    expect(childFeed?.items).toHaveLength(1);
+    expect(childFeed?.items[0].href).toBe('/agents/child-1/capabilities/trading');
+  });
+
+  it('orders child items by creation time, then by id, so equal timestamps stay stable', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const sameTime = new Date('2026-01-02T00:00:00.000Z');
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]], {
+      agentRows: [
+        { id: 'child-b', userId: TEST_USER_ID, parentAgentId: TEST_AGENT_ID, name: 'bravo', createdAt: sameTime },
+        { id: 'child-a', userId: TEST_USER_ID, parentAgentId: TEST_AGENT_ID, name: 'alpha', createdAt: sameTime },
+      ],
+    });
+    const { client } = makeBotsClient({
+      bots: [ownedBot({ creatorId: 'child-b' }), ownedBot({ creatorId: 'child-a' })],
+    });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as Array<ChildFeedShape>;
+    expect(feeds.find((f) => f.key === 'childBots')?.items.map((i) => i.id)).toEqual(['child-a', 'child-b']);
+  });
+
+  it('omits the child agents feed when the agent has no direct children', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]], { agentRows: [] });
+    const { client } = makeBotsClient({ bots: [ownedBot()] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    expect(feeds.map((f) => f.key)).toEqual(['bots', 'trades', 'decisions', 'fills']);
+    expect(feeds.find((f) => f.key === 'childBots')).toBeUndefined();
+  });
+
+  it('omits the child agents feed when direct children exist but none owns a bot', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]], {
+      agentRows: CHILD_FIXTURE_AGENTS.filter((r) => r.id === 'child-idle'),
+    });
+    const { client } = makeBotsClient({ bots: [ownedBot()] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    expect(feeds.map((f) => f.key)).toEqual(['bots', 'trades', 'decisions', 'fills']);
+  });
+
+  it('omits only the child agents feed when the child lookup rejects, and still returns the other feeds', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]], {
+      agentRows: CHILD_FIXTURE_AGENTS,
+      childLookupError: new Error('connection reset'),
+    });
+    const { client } = makeBotsClient({ bots: [ownedBot({ id: 'bot-own' }), ownedBot({ id: 'bot-child', creatorId: 'child-1' })] });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    expect(feeds.map((f) => f.key)).toEqual(['bots', 'trades', 'decisions', 'fills']);
+    expect(feeds[0].items.map((i) => i.id)).toEqual(['bot-own']);
+  });
+
+  it('omits the child agents feed when list_owner_bots fails and still returns the other feeds', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildDb([[AGENT_ROW], [ACTIVE_ASSIGNMENT]], { agentRows: CHILD_FIXTURE_AGENTS });
+    const { client } = makeBotsClient({
+      botsResult: { kind: 'transport_error', requestId: 'r', retryable: true, message: 'boom' },
+    });
+    await tradingCapabilityRoutes(app, db, client);
+
+    const res = await app.inject({ method: 'GET', url: `/agents/${TEST_AGENT_ID}/capabilities/trading/presentation` });
+    expect(res.statusCode).toBe(200);
+    const feeds = res.json().feeds as FeedShape[];
+    expect(feeds.map((f) => f.key)).toEqual(['trades', 'decisions', 'fills']);
   });
 });

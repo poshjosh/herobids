@@ -1,7 +1,7 @@
 import type { FastifyBaseLogger, FastifyInstance, FastifyReply } from 'fastify';
 import crypto from 'node:crypto';
 import type { Redis } from 'ioredis';
-import { eq, and, inArray } from 'drizzle-orm';
+import { eq, and, asc, inArray } from 'drizzle-orm';
 import type { Database } from '@herobids/db';
 import { deriveReadiness } from '@herobids/db';
 import type { RuntimeAssignmentRow } from '@herobids/db';
@@ -306,23 +306,74 @@ export async function tradingCapabilityRoutes(
   };
 
   /**
-   * The bots this agent created, across every venue. Returns null (feed omitted)
-   * when the owner-scoped read or any row processing fails, so the other feeds still
-   * render. The whole body is guarded because it runs inside the same Promise.all.
+   * Direct child agents that own bots, one item per child with its bot count. Null
+   * (feed omitted) when the child lookup fails or no child owns a bot, so it never
+   * hides the bots feeds and no empty "Child agents" section appears.
    */
-  const loadBotsFeed = async (
+  const buildChildBotsFeed = async (
+    userId: string,
+    agentId: string,
+    ownerBots: OwnerBotRow[],
+    log: FastifyBaseLogger,
+  ): Promise<CapabilityFeed | null> => {
+    try {
+      const children = await db
+        .select({ id: agents.id, name: agents.name, createdAt: agents.createdAt })
+        .from(agents)
+        .where(and(eq(agents.parentAgentId, agentId), eq(agents.userId, userId)))
+        .orderBy(asc(agents.createdAt), asc(agents.id));
+
+      const items: CapabilityFeedItem[] = [];
+      for (const child of children) {
+        const botCount = ownerBots.filter((b) => b.creatorType === 'agent' && b.creatorId === child.id).length;
+        if (botCount === 0) continue;
+        items.push({
+          id: child.id,
+          title: `${botCount} ${botCount === 1 ? 'bot' : 'bots'} by ${child.name}`,
+          occurredAt: child.createdAt.toISOString(),
+          href: `/agents/${encodeURIComponent(child.id)}/capabilities/trading`,
+          cells: { child: { value: child.name, emphasis: 'neutral' } },
+        });
+      }
+
+      if (items.length === 0) return null;
+
+      return {
+        key: 'childBots',
+        label: 'Child agents',
+        labelKey: 'capability.trading.feed.childBots',
+        prominence: 'primary',
+        columns: [
+          { key: 'child', label: 'Child agent', labelKey: 'capability.trading.col.childAgent', align: 'start', format: 'text' },
+        ],
+        items,
+      };
+    } catch (err) {
+      log.warn({ err, agentId }, 'child bots feed omitted: child agent lookup or row processing threw');
+      return null;
+    }
+  };
+
+  /**
+   * The bots this agent created (across every venue) and the bots its direct child agents
+   * created. Both come from one owner-scoped `list_owner_bots` read, so a failure of that
+   * read or of the bots processing omits both feeds. The child feed's own lookup failure
+   * omits only the child feed. Either way the other capability feeds still render. The whole
+   * body is guarded because it runs inside the same Promise.all.
+   */
+  const loadOwnerBotFeeds = async (
     userId: string,
     agentId: string,
     log: FastifyBaseLogger,
-  ): Promise<CapabilityFeed | null> => {
+  ): Promise<{ botsFeed: CapabilityFeed | null; childBotsFeed: CapabilityFeed | null }> => {
     const boundary = userReadBoundary(userId);
-    if (!boundary) return null;
+    if (!boundary) return { botsFeed: null, childBotsFeed: null };
 
     try {
       const listed = await loadAgentEvidence<OwnerBotRow>(boundary, 'list_owner_bots', {}, 'bots', (r) => r as OwnerBotRow);
       if (!listed.ok) {
         log.warn({ agentId, code: listed.error.code }, 'bots feed omitted: list_owner_bots failed');
-        return null;
+        return { botsFeed: null, childBotsFeed: null };
       }
 
       const bots = listed.rows.filter((b) => b.creatorType === 'agent' && b.creatorId === agentId);
@@ -367,7 +418,7 @@ export async function tradingCapabilityRoutes(
         };
       });
 
-      return {
+      const botsFeed: CapabilityFeed = {
         key: 'bots',
         label: 'Bots',
         labelKey: 'capability.trading.feed.bots',
@@ -381,9 +432,12 @@ export async function tradingCapabilityRoutes(
         items,
         ...(items.length === 0 ? { emptyMessage: 'This agent has not created any bots yet.' } : {}),
       };
+
+      const childBotsFeed = await buildChildBotsFeed(userId, agentId, listed.rows, log);
+      return { botsFeed, childBotsFeed };
     } catch (err) {
       log.warn({ err, agentId }, 'bots feed omitted: list_owner_bots read or row processing threw');
-      return null;
+      return { botsFeed: null, childBotsFeed: null };
     }
   };
 
@@ -628,12 +682,12 @@ export async function tradingCapabilityRoutes(
       // `includeMarks: true` positions read adds, but check `.ok` in a DETERMINISTIC
       // order (summary → positions → decisions → fills) so the surfaced error — and
       // the 503/404 status mapping — is identical to the previous sequential reads.
-      const [summaryLoaded, positionsLoaded, decisionsLoaded, fillsLoaded, botsFeed] = await Promise.all([
+      const [summaryLoaded, positionsLoaded, decisionsLoaded, fillsLoaded, { botsFeed, childBotsFeed }] = await Promise.all([
         loadBoundaryObject(boundary, 'get_account_summary', { venueAccountId: resolvedVenueAccountId }),
         loadAgentEvidence<ReadPositionRow>(boundary, 'get_agent_positions', { includeMarks: true }, 'positions', toPositionRow),
         loadAgentEvidence<DecisionRow>(boundary, 'get_agent_decisions', { limit }, 'decisions', toDecisionRow),
         loadAgentEvidence<ReadFillRow>(boundary, 'get_agent_fills', {}, 'fills', toFillRow),
-        loadBotsFeed(request.userId, agentId, request.log),
+        loadOwnerBotFeeds(request.userId, agentId, request.log),
       ]);
       if (!summaryLoaded.ok) {
         return reply.status(summaryLoaded.error.status).send(
@@ -983,7 +1037,13 @@ export async function tradingCapabilityRoutes(
         family: 'trading',
         connection: { id: assignment.connectionId, label: assignment.label, state: 'ready' as const },
         attributes,
-        feeds: [...(botsFeed ? [botsFeed] : []), tradesFeed, decisionsFeed, fillsFeed],
+        feeds: [
+          ...(botsFeed ? [botsFeed] : []),
+          ...(childBotsFeed ? [childBotsFeed] : []),
+          tradesFeed,
+          decisionsFeed,
+          fillsFeed,
+        ],
       } satisfies CapabilityPresentation);
     },
   );

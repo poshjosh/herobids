@@ -70,7 +70,16 @@ Outstanding Issues (step 2):
 
 ### 3. Backend: Child agents feed
 
-Status: PENDING
+Status: DONE
+
+Outstanding Issues (step 3):
+- LOW: The test evaluator throws no error on unsupported predicates (`or`, `inArray`). Add a clear error if the query is rewritten.
+- LOW: Assert the `log.warn` call on the child-lookup failure path.
+- LOW: The child section disappears silently on lookup failure. Acceptable for v1.
+- LOW: The child query runs serially after the bot read. Could join `Promise.all`.
+- LOW: `occurredAt` is set from the child's `createdAt`, not a bot-activity time.
+- LOW: Title and `cells.child` repeat the child name.
+- Carry-over from step 2 still open: row validation, web `emptyMessage` mirror, i18n keys, caching decision.
 
 - Same endpoint. Add `childBotsFeed` (key `childBots`).
 - Find direct children with `parentAgentId === agentId`. Count each child's bots from the same `list_owner_bots` result, where `creatorType === 'agent'` and `creatorId` is that child's id.
