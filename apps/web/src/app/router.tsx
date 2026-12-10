@@ -15,6 +15,7 @@ import { OnboardingPage } from '../features/onboarding/OnboardingPage.js';
 import { AgentSettingsPage, AgentDetailsRedirect } from '../features/agents/AgentSettingsPage.js';
 import { MarketplacePage } from '../features/marketplace/MarketplacePage.js';
 import { AgentCapabilityPage } from '../features/agents/AgentCapabilityPage.js';
+import { TradingBotDetailPage } from '../features/agents/TradingBotDetailPage.js';
 import { SkillsPage } from '../features/skills/SkillsPage.js';
 import { TryPage } from '../features/try/TryPage.js';
 import { SettingsPage } from '../features/settings/SettingsPage.js';
@@ -53,6 +54,7 @@ export const router = createBrowserRouter([
       { path: '/onboarding', element: <OnboardingPage /> },
       { path: '/agents/:id', element: <AgentSettingsPage /> },
       { path: '/agents/:id/details', element: <AgentDetailsRedirect /> },
+      { path: '/agents/:agentId/capabilities/trading/bots/:botId', element: <TradingBotDetailPage /> },
       { path: '/agents/:agentId/capabilities/:family', element: <AgentCapabilityPage /> },
       { path: '/marketplace', element: <MarketplacePage /> },
       { path: '/skills', element: <SkillsPage /> },

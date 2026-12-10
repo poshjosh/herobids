@@ -109,7 +109,7 @@ Outstanding Issues (step 4):
 
 ### 5. Web: bot detail page
 
-Status: PENDING
+Status: DONE
 
 - Route: add `/agents/:agentId/capabilities/trading/bots/:botId` in [router.tsx](/Users/chinomso.ikwuagwu/dev_ai/herobids/apps/web/src/app/router.tsx). Confirm it does not clash with `/agents/:agentId/capabilities/:family`.
 - Component: new `TradingBotDetailPage.tsx` in `features/agents/`, rendered inside the capability layout.
@@ -125,6 +125,28 @@ Status: PENDING
 - Not found: if the bot is missing or not owned, show a plain "We could not find this bot" state.
 - Refresh: poll on the same condition as the Trading tab (every 30s while the agent is active), so the status stays current.
 - Dependencies: steps 2 and 4 (the links that lead here).
+
+Outstanding Issues (step 5):
+- **Profit or loss is not computed yet.** The web no longer sums realized P&L. The summary card and the Trades table P&L column show "—". Per-currency realized P&L needs a server-computed field, but positions carry no quote currency (`PositionRow` in `exports-traderton.ts`), and deriving it from `symbol` would be a guess. Follow-up: have the Traderton boundary or the journal summary return `realizedPnlByCurrency` as decimal strings, then render it as-is.
+- **Fees are not summed on the client.** The fees card lists the server's `feesByCurrency` as-is. `bots.costs` was removed: it returned the same `feesByCurrency` as the journal summary, and nothing used it. The Advanced "Cost breakdown" block is gone for that reason.
+- **Page is not nested under the capability layout.** It is a sibling route under `RootLayout`, next to `/agents/:agentId/capabilities/:family`. The reason is that the repo has no nested `Outlet` layout for capabilities, and adding one would restructure routes. Revisit if a capability layout with an `Outlet` is added.
+- **Advanced config is not raw JSON.** Bot create accepts an unvalidated `config` record, so the page shows only `symbol`, `venue`, and `venueType` when they are scalars.
+- **Run sessions list is a guess at the item shape.** `GET /bots/:id/sessions` exists and is wired through `bots.sessions`, but no contract documents the session item fields. The page reads only `startedAt` and `stoppedAt` when they are strings, and shows a dash otherwise. Confirm the shape against the Traderton boundary.
+- **Journal payload keys.** The web reads `symbol`, `side`, `quantity`, `price`, which match the `order.filled` publisher in `apps/worker/src/user-event-publisher.ts`. The Traderton journal row payload lives outside this repo, so this is not fully confirmed.
+- **Arabic and Hindi copy is English.** The `agents.tradingBot.*` keys in `ar.ts` and `hi.ts` use the English text because no translator was available. Step 6 owns the final copy.
+- **Typed `Agent` fixture not added.** The DOM test still uses `as unknown as Agent` for `makeAgent`, because `Agent` has about 60 required fields and a full fixture is not simple.
+- **creatorType/creatorId test.** Covered by a pass-through case in `bots.test.ts` (`GET /bots/:id passes creatorType and creatorId through`).
+- LOW: `ACTIVE_AGENT_STATUSES` is duplicated in four web files: `TradingBotDetailPage.tsx`, `AgentDetailPage.tsx`, `AgentConversation.tsx` (as `RUNNING_STATUSES`), and `AgentCapabilityPage.tsx` (inline). Move it to one shared constant. Not fixed in this pass.
+- LOW: The breadcrumb "Capabilities" is plain text, not a link. Not fixed in this pass.
+- LOW: The run sessions list uses array index keys. Use a stable session id once the item shape is confirmed. Not fixed in this pass.
+- LOW: The holding rule assumes the server never returns a flat zero-size position. Open positions are counted by `closedAt === null` only, so a zero-size open row would still count as holding. Not fixed in this pass.
+- LOW: Page-level DOM coverage is thin. Holdings, trades, journal sentences, and the non-404 error state have no page test. The api-client URL tests for `bots.journal` and `bots.sessions` are also missing. Not fixed in this pass.
+- MEDIUM: `agentQuery` has no `refetchInterval`, so a stop or start while the page is open does not start or stop polling until another refetch. Add a slow refetch (for example 60s) or document it.
+- MEDIUM: No test covers the 30s polling gate, the sessions error state, or the owned-bot path that calls `sessions`. Add one case each.
+- MEDIUM (open question): The journal is sorted newest first on the client after a `limit: 20` server read. Confirm the boundary orders before limiting. If it does not, change the server query.
+- LOW: A not-owned bot keeps polling while the agent is active. Gate `botQuery.refetchInterval` on `botOwned`.
+- LOW: The sessions list keys by index. Use a stable id once the item shape is confirmed.
+- LOW: The summary test uses `nextElementSibling`. A test id on the value would be sturdier.
 
 ### 6. Copy
 

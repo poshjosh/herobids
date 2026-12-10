@@ -670,6 +670,24 @@ export interface Bot {
   stoppedAt: string | null;
 }
 
+export interface BotJournalEvent {
+  id: string;
+  actorId: string | null;
+  type: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface BotJournalSummary {
+  botId: string;
+  tradeCount: number;
+  feesByCurrency: Record<string, string>;
+}
+
+// Session item fields are not part of a documented contract yet, so they stay
+// untyped and the page reads them defensively.
+export type BotSession = Record<string, unknown>;
+
 export interface BotSummary {
   id: string;
   status: 'stopped' | 'running' | 'crashed';
@@ -710,6 +728,23 @@ export const bots = {
     request<{ status: string; botId: string }>(`/bots/${id}/start`, { method: 'POST' }),
   delete: (id: string) =>
     request<void>(`/bots/${id}`, { method: 'DELETE' }),
+  journal: (id: string, params: { type?: string; limit?: number; offset?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.type) qs.set('type', params.type);
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params.offset !== undefined) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ botId: string; events: BotJournalEvent[]; limit: number; offset: number }>(`/bots/${id}/journal${suffix}`);
+  },
+  journalSummary: (id: string) =>
+    request<BotJournalSummary>(`/bots/${id}/journal/summary`),
+  sessions: (id: string, params: { limit?: number; offset?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params.offset !== undefined) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ botId: string; sessions: BotSession[]; limit: number; offset: number }>(`/bots/${id}/sessions${suffix}`);
+  },
   /** Fetch strategy presets for a given style tier */
   getPresets: (style?: string) =>
     request<{ presets: PresetFromApi[] }>(

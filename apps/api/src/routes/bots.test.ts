@@ -589,6 +589,16 @@ describe('bot read + lifecycle routes route over the boundary (no local bots tab
     expect(res.statusCode).toBe(503);
   });
 
+  it('GET /bots/:id passes creatorType and creatorId through for an agent-owned bot', async () => {
+    const { client } = makeToolClient({
+      get_owner_bot_status: statusPayload({ creatorType: 'agent', creatorId: 'agent-9' }),
+    });
+    const app = await buildApp(client);
+    const res = await app.inject({ method: 'GET', url: '/bots/bot-1' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json<{ creatorType: string; creatorId: string }>()).toMatchObject({ creatorType: 'agent', creatorId: 'agent-9' });
+  });
+
   // ── GET /bots/:id/costs|sessions|events|journal|journal/summary ────────────
   it('GET read aggregations return 503 when the boundary is absent', async () => {
     const app = await buildApp(undefined);
