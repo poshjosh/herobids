@@ -397,7 +397,7 @@ export async function tradingCapabilityRoutes(
 
       const items: CapabilityFeedItem[] = bots.map((bot) => {
         const symbol = bot.symbol || '—';
-        const strategy = humanizeLabel(bot.strategyPreset) ?? 'Custom strategy';
+        const strategy = humanizeLabel(bot.strategyPreset);
         return {
           id: bot.id,
           title: symbol,
@@ -405,7 +405,7 @@ export async function tradingCapabilityRoutes(
           occurredAt: bot.startedAt ?? bot.createdAt,
           href: `/agents/${encodeURIComponent(agentId)}/capabilities/trading/bots/${encodeURIComponent(bot.id)}`,
           cells: {
-            bot: { value: `${symbol} · ${strategy}`, emphasis: 'neutral' },
+            bot: { value: strategy ? `${symbol} · ${strategy}` : symbol, emphasis: 'neutral' },
             status: {
               value: humanizeLabel(bot.status) ?? bot.status,
               valueKey: `capability.trading.botStatus.${bot.status}`,
@@ -425,12 +425,14 @@ export async function tradingCapabilityRoutes(
         prominence: 'primary',
         columns: [
           { key: 'bot', label: 'Bot', labelKey: 'capability.trading.col.bot', align: 'start', format: 'text' },
-          { key: 'status', label: 'Status', labelKey: 'capability.trading.col.botStatus', align: 'start', format: 'text' },
+          { key: 'status', label: 'Status', labelKey: 'capability.trading.col.status', align: 'start', format: 'text' },
           { key: 'venue', label: 'Venue', labelKey: 'capability.trading.col.venue', align: 'start', format: 'text' },
           { key: 'started', label: 'Started', labelKey: 'capability.trading.col.started', align: 'start', format: 'timestamp' },
         ],
         items,
-        ...(items.length === 0 ? { emptyMessage: 'This agent has not created any bots yet.' } : {}),
+        ...(items.length === 0
+          ? { emptyMessage: 'This agent has not created any bots yet.', emptyMessageKey: 'capability.trading.feed.botsEmpty' }
+          : {}),
       };
 
       const childBotsFeed = await buildChildBotsFeed(userId, agentId, listed.rows, log);

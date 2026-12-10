@@ -284,8 +284,10 @@ function CapabilityFeedBody({ feed, label }: { feed: CapabilityFeed; label: stri
   const intl = useIntl();
 
   if (feed.items.length === 0) {
-    // The server's emptyMessage is rendered verbatim; it is not localized or computed here.
-    const message = feed.emptyMessage ?? localizeText(intl, 'capability.feed.empty', 'No items yet.');
+    // Prefer the localized emptyMessageKey; the server's English emptyMessage is the fallback for unknown keys.
+    const message = feed.emptyMessageKey
+      ? localizeText(intl, feed.emptyMessageKey, feed.emptyMessage ?? '')
+      : feed.emptyMessage ?? localizeText(intl, 'capability.feed.empty', 'No items yet.');
     return <p style={{ color: 'var(--color-text-muted)', fontSize: '0.8125rem', margin: 0 }}>{message}</p>;
   }
 

@@ -244,6 +244,9 @@ describe('trading capability presentation — server-emitted i18n keys', () => {
     'capability.trading.feed.trades',
     'capability.trading.feed.decisions',
     'capability.trading.feed.fills',
+    'capability.trading.feed.bots',
+    'capability.trading.feed.childBots',
+    'capability.trading.feed.botsEmpty',
     // Columns.
     'capability.trading.col.when',
     'capability.trading.col.asset',
@@ -257,6 +260,16 @@ describe('trading capability presentation — server-emitted i18n keys', () => {
     'capability.trading.col.side',
     'capability.trading.col.quantity',
     'capability.trading.col.price',
+    'capability.trading.col.bot',
+    'capability.trading.col.venue',
+    'capability.trading.col.started',
+    'capability.trading.col.childAgent',
+    // Bot statuses.
+    'capability.trading.botStatus.running',
+    'capability.trading.botStatus.starting',
+    'capability.trading.botStatus.stopping',
+    'capability.trading.botStatus.stopped',
+    'capability.trading.botStatus.crashed',
     // Values.
     'capability.trading.value.long',
     'capability.trading.value.short',

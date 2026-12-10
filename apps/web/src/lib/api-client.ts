@@ -1815,6 +1815,8 @@ export interface CapabilityFeed {
   columns?: CapabilityFeedColumn[];
   /** Plain-language message the web shows in place of an empty table. */
   emptyMessage?: string;
+  /** Catalog key for `emptyMessage`; the web localizes it and falls back to `emptyMessage`. */
+  emptyMessageKey?: string;
 }
 
 export interface CapabilityConnection {

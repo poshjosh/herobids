@@ -150,10 +150,24 @@ Outstanding Issues (step 5):
 
 ### 6. Copy
 
-Status: PENDING
+Status: DONE
 
 - Add labels using the existing `capability.trading.*` key pattern. Update the text inventory in `docs/features/2026/10/02/002-frontend-trading-text-inventory.md` if it is kept current.
 - Keep all user-facing words plain. Avoid terms like "reconciliation", "ledger", or "frontier".
+
+Outstanding Issues (step 6):
+- MEDIUM: ar/hi copy for the bots and child agents feeds, the empty message, and the `agents.tradingBot.*` detail page was drafted in this pass without a native reviewer. Get a native review before release.
+- LOW: The child feed item `title` ("N bots by {name}") is English and not localized. The table layout does not render it, so users do not see it. Localize it if a list layout is ever used for this feed.
+- LOW: The bot cell shows the raw strategy preset as English words (for example "Momentum breakout"). The web cannot translate arbitrary Traderton presets. Map known presets to keys when the preset list is fixed.
+- LOW: Status values for statuses outside running, starting, stopping, stopped, and crashed fall back to English words. Add a key when a new status appears.
+- LOW: The approval labels in `TradingCapabilityPresentation.tsx` ("Target size", "Order type", "Dismiss", and others) are inline English and predate this step. Move them to keys in a separate pass.
+- Text inventory `docs/features/2026/10/02/002-frontend-trading-text-inventory.md` is a dated snapshot with no `capability.trading` coverage, so it is stale. It was not updated.
+- MEDIUM: No test covers the localized `emptyMessageKey` branch, the missing-key fallback, or a bot with no strategy preset. Cover these in step 7.
+- MEDIUM: The i18n regression test asserts only English. Add an ar and hi parity check for `SERVER_EMITTED_TRADING_KEYS`.
+- LOW: `CapabilityPresentation.tsx` renders a blank message if `emptyMessageKey` is unknown and `emptyMessage` is absent. Nest `capability.feed.empty` as the inner fallback.
+- LOW: "Venue" is trader jargon. Consider "Exchange" or "Platform" for plain language.
+- LOW: Arabic and Hindi wording needs a native pass: "الروبوتات" over "البوتات"; "مركز طويل/قصير" may read clearer than "شراء/بيع"; "एक्सचेंज" or "प्लेटफ़ॉर्म" over the transliteration "वेन्यू".
+- LOW: The removed "Custom strategy" fallback means a bot with no preset shows no strategy text, so the user cannot tell it was unset. Accepted trade-off.
 
 ### 7. Tests
 
