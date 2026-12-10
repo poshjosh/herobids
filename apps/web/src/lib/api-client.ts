@@ -1778,6 +1778,8 @@ export interface CapabilityFeed {
   labelKey?: string;
   prominence?: CapabilityProminence;
   columns?: CapabilityFeedColumn[];
+  /** Plain-language message the web shows in place of an empty table. */
+  emptyMessage?: string;
 }
 
 export interface CapabilityConnection {

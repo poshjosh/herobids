@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { IntlProvider } from 'react-intl';
+import { MemoryRouter } from 'react-router';
 import { describe, expect, it } from 'vitest';
 import {
   CapabilityAttributes,
@@ -329,5 +330,56 @@ describe('secondary feeds and list badges', () => {
     expect(html).toContain('New message');
     expect(html).not.toContain('trading');
     expect(html).not.toContain('Profit / loss');
+  });
+});
+
+function renderFeedsInRouter(feeds: CapabilityFeed[]): string {
+  return renderToStaticMarkup(
+    <MemoryRouter>
+      <IntlProvider locale="en" messages={{}}>
+        <CapabilityFeeds feeds={feeds} />
+      </IntlProvider>
+    </MemoryRouter>,
+  );
+}
+
+describe('feed item href', () => {
+  const linkableFeed = (href: string | undefined): CapabilityFeed => ({
+    key: 'bots',
+    label: 'Bots',
+    prominence: 'primary',
+    columns: [{ key: 'bot', label: 'Bot', align: 'start', format: 'text' }],
+    items: [{ id: 'bot-1', title: 'BTC', occurredAt: '2026-09-19T12:00:00.000Z', cells: { bot: { value: 'BTC' } }, href }],
+  });
+
+  it('renders a row as a link when href is a valid app-relative path', () => {
+    const html = renderFeedsInRouter([linkableFeed('/agents/a1/capabilities/trading')]);
+
+    expect(html).toContain('<a href="/agents/a1/capabilities/trading"');
+  });
+
+  it.each(['javascript:alert(1)', '//evil.example', 'https://example.com'])('renders a non-link row for unsafe href %s', (href) => {
+    const html = renderFeedsInRouter([linkableFeed(href)]);
+
+    expect(html).toContain('BTC');
+    expect(html).not.toContain('<a ');
+  });
+});
+
+describe('feed empty state', () => {
+  it('renders the server emptyMessage verbatim when a feed has no items', () => {
+    const html = renderFeeds([
+      {
+        key: 'bots',
+        label: 'Bots',
+        prominence: 'primary',
+        columns: [{ key: 'bot', label: 'Bot', align: 'start', format: 'text' }],
+        items: [],
+        emptyMessage: 'This agent has not created any bots yet.',
+      },
+    ]);
+
+    expect(html).toContain('This agent has not created any bots yet.');
+    expect(html).not.toContain('<table');
   });
 });

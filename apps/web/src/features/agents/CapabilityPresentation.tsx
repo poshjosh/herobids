@@ -1,5 +1,8 @@
+import type { ReactNode } from 'react';
 import { useIntl, type IntlShape } from 'react-intl';
+import { Link } from 'react-router';
 import { RelativeTime } from '../../lib/ui.js';
+import { isAppRelativePath } from './capability-href.js';
 import type {
   CapabilityAttribute,
   CapabilityCell,
@@ -147,6 +150,15 @@ export function CapabilityOverview({ attributes }: { attributes: CapabilityAttri
   );
 }
 
+// Only server hrefs that pass the app-relative check become links; anything else renders as plain content.
+function linkTarget(item: CapabilityFeedItem): string | undefined {
+  return item.href && isAppRelativePath(item.href) ? item.href : undefined;
+}
+
+function maybeLink(href: string | undefined, children: ReactNode): ReactNode {
+  return href ? <Link to={href}>{children}</Link> : children;
+}
+
 function CapabilityFeedTable({ feed, label }: { feed: CapabilityFeed; label: string }) {
   const intl = useIntl();
   const columns = feed.columns ?? [];
@@ -180,8 +192,15 @@ function CapabilityFeedTable({ feed, label }: { feed: CapabilityFeed; label: str
         <tbody>
           {feed.items.map((item) => (
             <tr key={item.id}>
-              {columns.map((column) => (
-                <CapabilityFeedTableCell key={column.key} intl={intl} column={column} item={item} />
+              {columns.map((column, index) => (
+                <CapabilityFeedTableCell
+                  key={column.key}
+                  intl={intl}
+                  column={column}
+                  item={item}
+                  // One link per row, on the first column, so keyboard users get a single stop.
+                  linkTo={index === 0 ? linkTarget(item) : undefined}
+                />
               ))}
             </tr>
           ))}
@@ -195,10 +214,12 @@ function CapabilityFeedTableCell({
   intl,
   column,
   item,
+  linkTo,
 }: {
   intl: IntlShape;
   column: CapabilityFeedColumn;
   item: CapabilityFeedItem;
+  linkTo?: string;
 }) {
   const alignEnd = column.align === 'end';
   const baseStyle: React.CSSProperties = {
@@ -215,18 +236,18 @@ function CapabilityFeedTableCell({
     const iso = cell?.value ?? null;
     return (
       <td style={baseStyle} title={iso ?? undefined}>
-        <RelativeTime timestamp={iso} />
+        {maybeLink(linkTo, <RelativeTime timestamp={iso} />)}
       </td>
     );
   }
 
   if (!cell) {
-    return <td style={baseStyle}>—</td>;
+    return <td style={baseStyle}>{maybeLink(linkTo, '—')}</td>;
   }
 
   const value = localizeText(intl, cell.valueKey, cell.value, cell.valueParams);
   return (
-    <td style={{ ...baseStyle, color: emphasisColor(cell.emphasis) }}>{value}</td>
+    <td style={{ ...baseStyle, color: emphasisColor(cell.emphasis) }}>{maybeLink(linkTo, value)}</td>
   );
 }
 
@@ -237,10 +258,11 @@ function CapabilityFeedList({ feed }: { feed: CapabilityFeed }) {
       {feed.items.map((item) => {
         const colors = emphasisStyle(item.emphasis);
         const title = localizeText(intl, item.titleKey, item.title);
+        const href = linkTarget(item);
         return (
           <article key={item.id} style={{ border: '1px solid var(--color-border)', borderRadius: '8px', padding: '10px 12px', background: colors.background }}>
             <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '12px' }}>
-              <strong style={{ color: colors.color, fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{title}</strong>
+              <strong style={{ color: colors.color, fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{maybeLink(href, title)}</strong>
               <span style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexShrink: 0 }}>
                 {item.badge && (
                   <span style={{ color: emphasisColor(item.badge.emphasis), fontSize: '0.6875rem', fontWeight: '600' }}>
@@ -262,7 +284,9 @@ function CapabilityFeedBody({ feed, label }: { feed: CapabilityFeed; label: stri
   const intl = useIntl();
 
   if (feed.items.length === 0) {
-    return <p style={{ color: 'var(--color-text-muted)', fontSize: '0.8125rem', margin: 0 }}>{localizeText(intl, 'capability.feed.empty', 'No items yet.')}</p>;
+    // The server's emptyMessage is rendered verbatim; it is not localized or computed here.
+    const message = feed.emptyMessage ?? localizeText(intl, 'capability.feed.empty', 'No items yet.');
+    return <p style={{ color: 'var(--color-text-muted)', fontSize: '0.8125rem', margin: 0 }}>{message}</p>;
   }
 
   if (feed.columns && feed.columns.length > 0) {

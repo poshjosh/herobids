@@ -90,7 +90,18 @@ Outstanding Issues (step 3):
 
 ### 4. Web: feed rendering
 
-Status: PENDING
+Status: DONE
+
+Outstanding Issues (step 4):
+- MEDIUM: A linked cell with an empty or `—` value gives the link no accessible name. Add `aria-label` from the item title.
+- MEDIUM: The empty-message fallback does not handle `emptyMessage: ''`. Use `trim() ||` to fall back to the default line.
+- MEDIUM: Plan deviation. The link wraps the first cell, not the whole row. Record the decision here, or make the whole row clickable with one focusable link.
+- MEDIUM: Test gaps: list layout links, one-link-per-row, timestamp and `—` cell branches, and the empty-string fallback.
+- LOW: `CapabilityPresentation.test.tsx` `renderFeeds` has no router, so a future linked fixture would crash. Add a note or shared helper.
+- LOW: `capability-href.test.ts` lacks cases for query and hash, and for `\n`, `\r`, `\0`.
+- LOW: The `toContain('<a href=...')` assertion depends on attribute order.
+- LOW: Check link styling and focus ring visually on the Trading tab.
+- LOW: Hoist `linkTarget(item)` out of the per-cell loop.
 
 - [TradingCapabilityPresentation.tsx](/Users/chinomso.ikwuagwu/dev_ai/herobids/apps/web/src/features/agents/TradingCapabilityPresentation.tsx) renders the feeds through the existing feed component. When an item has `href`, render the row as a link. Rendering is unchanged when `href` is absent.
 - The Bots and Child agents feeds appear above Trades, because a novice's first question is "what is my agent running?" Order is decided by the server, so the web only renders the array order it receives.
