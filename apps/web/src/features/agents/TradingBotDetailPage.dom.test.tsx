@@ -148,6 +148,22 @@ describe('TradingBotDetailPage', () => {
     await waitFor(() => expect(api.bots.sessions).toHaveBeenCalledWith(BOT_ID, { limit: 10 }));
   });
 
+  it('shows the session end time from endedAt in the Advanced run sessions list', async () => {
+    mockBotData();
+    vi.mocked(api.bots.sessions).mockResolvedValue({
+      botId: BOT_ID,
+      sessions: [{ startedAt: '2026-11-23T10:00:00.000Z', endedAt: '2026-11-23T11:00:00.000Z', durationMs: 3600000, startEventId: 'a', endEventId: 'b' }],
+      limit: 10,
+      offset: 0,
+    } as unknown as Awaited<ReturnType<typeof api.bots.sessions>>);
+
+    renderPage();
+
+    const advanced = await screen.findByTestId('bot-advanced');
+    await waitFor(() => expect(within(advanced).getByText('Stopped')).toBeTruthy());
+    expect(advanced.querySelector('span[title="2026-11-23T11:00:00.000Z"]')).not.toBeNull();
+  });
+
   it('shows a plain error in the Advanced run sessions list when the sessions read fails', async () => {
     mockBotData();
     vi.mocked(api.bots.sessions).mockRejectedValue(new api.ApiError(500, 'internal', 'Boom'));

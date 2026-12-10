@@ -38,8 +38,8 @@ export function botTitleFromConfig(config: Record<string, unknown> | null | unde
 export function journalLine(intl: IntlShape, event: BotJournalEvent): string {
   const { payload } = event;
   const symbol = typeof payload['symbol'] === 'string' ? payload['symbol'] : null;
-  const quantity = typeof payload['quantity'] === 'string' || typeof payload['quantity'] === 'number' ? String(payload['quantity']) : null;
-  const price = typeof payload['price'] === 'string' || typeof payload['price'] === 'number' ? String(payload['price']) : null;
+  const quantity = typeof payload['fillQuantity'] === 'string' || typeof payload['fillQuantity'] === 'number' ? String(payload['fillQuantity']) : null;
+  const price = typeof payload['fillPrice'] === 'string' || typeof payload['fillPrice'] === 'number' ? String(payload['fillPrice']) : null;
   const side = payload['side'];
 
   if (event.type === 'order.filled' && symbol && quantity && price && (side === 'buy' || side === 'sell')) {

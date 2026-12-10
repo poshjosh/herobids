@@ -95,8 +95,13 @@ describe('formatFees', () => {
 
 describe('journalLine', () => {
   it('describes a filled buy from its payload', () => {
-    const line = journalLine(intl, event('e1', '2026-11-23T10:00:00.000Z', { symbol: 'BTC-USD', side: 'buy', quantity: '0.5', price: '60000' }));
+    const line = journalLine(intl, event('e1', '2026-11-23T10:00:00.000Z', { symbol: 'BTC-USD', side: 'buy', fillQuantity: '0.5', fillPrice: '60000' }));
     expect(line).toBe('Bought 0.5 BTC-USD at 60000');
+  });
+
+  it('does not read the old quantity and price keys, which Traderton does not send', () => {
+    const line = journalLine(intl, event('e3', '2026-11-23T10:00:00.000Z', { symbol: 'BTC-USD', side: 'sell', quantity: '0.5', price: '60000' }));
+    expect(line).toBe('Bot activity recorded');
   });
 
   it('falls back to a generic line when the payload is incomplete', () => {

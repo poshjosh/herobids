@@ -253,7 +253,7 @@ export function TradingBotDetailPage() {
                     <span style={{ color: 'var(--color-text-muted)' }}>
                       {intl.formatMessage({ id: 'agents.tradingBot.advanced.sessionStopped', defaultMessage: 'Stopped' })}
                     </span>
-                    <RelativeTime timestamp={typeof session['stoppedAt'] === 'string' ? session['stoppedAt'] : null} />
+                    <RelativeTime timestamp={typeof session['endedAt'] === 'string' ? session['endedAt'] : null} />
                   </li>
                 ))}
               </ul>
