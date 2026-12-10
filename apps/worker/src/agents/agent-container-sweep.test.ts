@@ -2,8 +2,9 @@ import { describe, it, expect, vi } from 'vitest';
 import { recoverInterruptedUpdates, sweepAgentContainers } from './agent-container-sweep.js';
 
 const logError = vi.hoisted(() => vi.fn());
+const logWarn = vi.hoisted(() => vi.fn());
 vi.mock('../logger.js', () => ({
-  createLogger: () => ({ error: logError, warn: vi.fn(), info: vi.fn(), debug: vi.fn() }),
+  createLogger: () => ({ error: logError, warn: logWarn, info: vi.fn(), debug: vi.fn() }),
 }));
 const liveUpdates = vi.hoisted(() => new Set<string>());
 vi.mock('./agent-update-orchestrator.js', () => ({ isAgentUpdateLive: (id: string) => liveUpdates.has(id) }));
@@ -35,11 +36,11 @@ function makeRepository(options: {
   inFlightAgents?: string[];
   currentSessionByAgent?: Record<string, string>;
   retainedSessions?: string[];
-  updates?: Array<{ id: string; agentId: string; state: string; updatedAt: Date; sourceSessionId?: string | null; candidateSessionId?: string | null }>;
+  updates?: Array<{ id: string; agentId: string; state: string; updatedAt: Date; sourceSessionId?: string | null; candidateSessionId?: string | null; meta?: Record<string, unknown> }>;
   /** Result of every update transition. False means another replica moved the row first. */
   transitionResult?: boolean;
   markStandbyCrashedError?: Error;
-  promoteUnknown?: Array<{ id: string; agentId: string; state: string; updatedAt: Date; sourceSessionId: string | null; candidateSessionId?: string | null }>;
+  promoteUnknown?: Array<{ id: string; agentId: string; state: string; updatedAt: Date; sourceSessionId: string | null; candidateSessionId?: string | null; meta?: Record<string, unknown> }>;
   activeOverride?: Record<string, { id: string; agentId: string; state: string; updatedAt: Date }>;
   nonTerminalListing?: Array<{ id: string; agentId: string; state: string; updatedAt: Date }>;
 }) {
@@ -59,6 +60,8 @@ function makeRepository(options: {
       return id ? { id } : null;
     }),
     isSessionRetainedByUpdate: vi.fn(async (sessionId: string) => (options.retainedSessions ?? []).includes(sessionId)),
+    restoreSkillAssignments: vi.fn(async (_agentId: string, moves: readonly unknown[]) => [...moves]),
+    mergeAgentUpdateMeta: vi.fn(async (_id: string, _meta: Record<string, unknown>) => true),
   };
 }
 
@@ -530,5 +533,82 @@ describe('recoverInterruptedUpdates', () => {
     } finally {
       liveUpdates.delete('u-live');
     }
+  });
+});
+
+describe('recoverInterruptedUpdates system skill pins', () => {
+  const MOVE = { skillId: 'file-management', fromRevisionId: 'file-management:1', toRevisionId: 'file-management:2' };
+  it('restores the recorded pins of a crashed pre-promotion update before failing it', async () => {
+    const repository = makeRepository({
+      updates: [{ id: 'u-pins', agentId: 'agent-p', state: 'verifying', updatedAt: STALE, meta: { skillPinMoves: [MOVE] } }],
+    });
+    await recoverInterruptedUpdates(repository as never, NOW);
+    expect(repository.restoreSkillAssignments).toHaveBeenCalledExactlyOnceWith('agent-p', [MOVE]);
+    expect(repository.mergeAgentUpdateMeta).toHaveBeenCalledWith('u-pins', { skillPinsRestoredAt: expect.any(String) });
+    expect(repository.restoreSkillAssignments.mock.invocationCallOrder[0]!)
+      .toBeLessThan(repository.transitionAgentUpdate.mock.invocationCallOrder[0]!);
+  });
+  it('restores the recorded pins of a stale promoting update whose source is still current', async () => {
+    const repository = makeRepository({
+      updates: [{ id: 'u-pins', agentId: 'agent-p', state: 'promoting', updatedAt: STALE, sourceSessionId: 'sess-src', meta: { skillPinMoves: [MOVE] } }],
+      currentSessionByAgent: { 'agent-p': 'sess-src' },
+    });
+    await recoverInterruptedUpdates(repository as never, NOW);
+    expect(repository.restoreSkillAssignments).toHaveBeenCalledExactlyOnceWith('agent-p', [MOVE]);
+  });
+  it('restores the recorded pins of a promote_unknown update once the source is proven current', async () => {
+    const repository = makeRepository({
+      promoteUnknown: [{ id: 'u-pins', agentId: 'agent-p', state: 'update_failed', updatedAt: STALE, sourceSessionId: 'sess-src', meta: { skillPinMoves: [MOVE] } }],
+      currentSessionByAgent: { 'agent-p': 'sess-src' },
+      nonTerminalListing: [],
+    });
+    await recoverInterruptedUpdates(repository as never, NOW);
+    expect(repository.restoreSkillAssignments).toHaveBeenCalledExactlyOnceWith('agent-p', [MOVE]);
+  });
+  it('leaves the pins of a promote_unknown update while the source is not proven current', async () => {
+    const repository = makeRepository({
+      promoteUnknown: [{ id: 'u-pins', agentId: 'agent-p', state: 'update_failed', updatedAt: STALE, sourceSessionId: 'sess-src', meta: { skillPinMoves: [MOVE] } }],
+      currentSessionByAgent: { 'agent-p': 'sess-cand' },
+      nonTerminalListing: [],
+    });
+    await recoverInterruptedUpdates(repository as never, NOW);
+    expect(repository.restoreSkillAssignments).not.toHaveBeenCalled();
+  });
+  it('leaves the pins of a stale retiring update and records why', async () => {
+    const repository = makeRepository({
+      updates: [{ id: 'u-pins', agentId: 'agent-p', state: 'retiring', updatedAt: STALE, meta: { skillPinMoves: [MOVE] } }],
+    });
+    await recoverInterruptedUpdates(repository as never, NOW);
+    expect(repository.restoreSkillAssignments).not.toHaveBeenCalled();
+    expect(repository.mergeAgentUpdateMeta).toHaveBeenCalledWith('u-pins', { skillPinsLeftReason: 'crashed_after_promotion' });
+  });
+  it('does not restore pins that were already restored', async () => {
+    const repository = makeRepository({
+      updates: [{ id: 'u-pins', agentId: 'agent-p', state: 'verifying', updatedAt: STALE, meta: { skillPinMoves: [MOVE], skillPinsRestoredAt: NOW.toISOString() } }],
+    });
+    await recoverInterruptedUpdates(repository as never, NOW);
+    expect(repository.restoreSkillAssignments).not.toHaveBeenCalled();
+  });
+  it('ignores recorded pins in an invalid shape, warns, and still fails the update', async () => {
+    logWarn.mockClear();
+    const repository = makeRepository({
+      updates: [{ id: 'u-pins', agentId: 'agent-p', state: 'verifying', updatedAt: STALE, meta: { skillPinMoves: 'not-a-list' } }],
+    });
+    const recovered = await recoverInterruptedUpdates(repository as never, NOW);
+    expect(recovered).toBe(1);
+    expect(repository.restoreSkillAssignments).not.toHaveBeenCalled();
+    expect(logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ updateId: 'u-pins' }),
+      expect.stringContaining('malformed recorded skill pin moves'),
+    );
+  });
+  it('still fails the update when restoring the pins throws', async () => {
+    const repository = makeRepository({
+      updates: [{ id: 'u-pins', agentId: 'agent-p', state: 'verifying', updatedAt: STALE, meta: { skillPinMoves: [MOVE] } }],
+    });
+    repository.restoreSkillAssignments.mockRejectedValueOnce(new Error('db down'));
+    const recovered = await recoverInterruptedUpdates(repository as never, NOW);
+    expect(recovered).toBe(1);
+    expect(repository.transitionAgentUpdate).toHaveBeenCalledWith('u-pins', 'verifying', 'failed', { failureReason: 'interrupted' });
   });
 });

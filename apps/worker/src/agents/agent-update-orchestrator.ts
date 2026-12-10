@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { type AgentRepository, type AgentUpdateRow, type AgentUpdateState } from '@herobids/db';
+import { type AgentRepository, type AgentUpdateRow, type AgentUpdateState, type SkillPinMove } from '@herobids/db';
 import type { Result, RuntimeCandidateLaunchConfig } from '@herobids/domain';
-import { err, ok, RUNTIME_ERROR_CODES } from '@herobids/domain';
+import { err, ok, RUNTIME_ERROR_CODES, SYSTEM_SKILLS } from '@herobids/domain';
 import { createLogger } from '../logger.js';
 import { getWorkspaceQuotaBytes } from '../tools/file-limits.js';
+import { leaveRecordedPins, reapplyPins, restoreRecordedPins } from './agent-update-skill-pins.js';
 import { canonicalContainerName } from './docker-agent-manager.js';
 import { agentJobId } from './nomad-runtime-adapter.js';
 import {
@@ -60,6 +61,10 @@ type OrchestratorRepository = HandoverDeps['repository'] & Pick<
   | 'withAgentLock'
   | 'pauseAgentForUpdate'
   | 'resumeAgentAfterUpdate'
+  | 'repinSystemSkillAssignments'
+  | 'restoreSkillAssignments'
+  | 'recordSkillPinMoves'
+  | 'mergeAgentUpdateMeta'
 >;
 
 export interface AgentUpdateOrchestratorDeps {
@@ -191,7 +196,18 @@ export class AgentUpdateOrchestrator {
       return await this.run(row);
     } catch (cause) {
       logger.error({ updateId, agentId: row.agentId, error: errorKind(cause) }, 'agent update crashed');
-      return this.holdIfPastPromotion(row, cause);
+      // Awaited on purpose: `finally` clears the live flag, which the handler needs set.
+      try {
+        return await this.holdIfPastPromotion(row, cause);
+      } catch (handlerCause) {
+        // Its DB reads failed, so the update's outcome is unknown: leave the row for the sweep and tell the operator.
+        logger.error(
+          { alert: 'operator_action_required', updateId, agentId: row.agentId, error: errorKind(handlerCause) },
+          'agent update crash handler failed; update left for operator',
+        );
+        await this.logPinsLeft(row, 'crash_handler_failed');
+        return null;
+      }
     } finally {
       liveUpdateIds.delete(updateId);
     }
@@ -210,11 +226,14 @@ export class AgentUpdateOrchestrator {
     const sourceSessionId = current.sourceSessionId;
     const promoted = current.state === 'retiring'
       || (current.state === 'promoting' && currentSession !== null && currentSession.id !== sourceSessionId);
+    // A crash during a reverse handover may be classified as promoted here, so pins are then conservatively left (logged).
     if (!promoted) {
       // A terminal row already settled the pause (the agent is resumed before the terminal transition).
       if (PRE_PROMOTION_STATES.has(current.state)) {
         // 'promoting' without the source as current session means the promotion outcome cannot be proven.
         const sourceCurrent = current.state !== 'promoting' || currentSession?.id === sourceSessionId;
+        if (sourceCurrent) await this.restorePinsIfMoved(row, 'crashed_before_promotion');
+        else await this.logPinsLeft(row, 'promotion_outcome_unknown');
         await this.settlePause(row, sourceCurrent, sourceCurrent ? 'crashed_before_promotion' : 'promotion_outcome_unknown');
       }
       return current;
@@ -223,6 +242,7 @@ export class AgentUpdateOrchestrator {
       { alert: 'operator_action_required', updateId: row.id, agentId: row.agentId, state: current.state, error: errorKind(cause) },
       'agent update crashed after promotion; held for operator',
     );
+    await this.logPinsLeft(row, 'crashed_after_promotion');
     return this.recordTerminal(row.id, current, 'update_failed', 'crashed_after_promotion');
   }
 
@@ -269,6 +289,8 @@ export class AgentUpdateOrchestrator {
         { workspaceBytes: totalBytes, workspaceLimitBytes: quota },
       );
     }
+
+    await this.repinSystemSkills(id, row.agentId);
 
     const handover = await handoverAgentRuntime({
       runtime: this.deps.runtime,
@@ -321,6 +343,7 @@ export class AgentUpdateOrchestrator {
     const current = await repository.getAgentUpdate(id);
     if (failure.stage === 'promote_unknown') {
       // Outcome unproven: either runtime may be the current one.
+      await this.logPinsLeft(row, 'promote_unknown', { final: false });
       await this.settlePause(row, false, 'promote_unknown');
       return this.recordTerminal(id, current, 'update_failed', 'promote_unknown');
     }
@@ -331,6 +354,7 @@ export class AgentUpdateOrchestrator {
         { alert: 'operator_action_required', updateId: id, agentId: row.agentId, stage: failure.stage },
         'update candidate may still be running; agent left paused for operator',
       );
+      await this.restorePinsIfMoved(row, 'candidate_may_remain');
       await this.settlePause(row, false, 'candidate_may_remain');
       return this.recordTerminal(id, current, 'update_failed', 'candidate_may_remain', {
         meta: { errorCode: 'agent.update_handover_failed', errorStage: failure.stage },
@@ -345,6 +369,67 @@ export class AgentUpdateOrchestrator {
       return this.failBeforePromotion(id, code, { stage: failure.stage, errorCode: failure.code, message: failure.message });
     }
     return this.reverseAfterPromotion(row, failure, source.id);
+  }
+
+  /**
+   * System skills ship with the platform release, so an image update moves the agent's system skill pins to their
+   * current revisions before the candidate's runtime descriptor is built from them. The moves are recorded on the
+   * update row (`meta.skillPinMoves`) and restored when the old image stays (or becomes again) the current runtime,
+   * see {@link restorePinsIfMoved} and the startup sweep: the prompt lists a skill's `requiredTools` without a
+   * registry filter, and newer skill text may assume tool descriptions that only the newer image carries.
+   * Warn-and-continue: on failure the agent keeps its old revisions. If the moves cannot be recorded they are undone
+   * at once, so no moved pin exists without a record.
+   */
+  private async repinSystemSkills(updateId: string, agentId: string): Promise<void> {
+    const { repository } = this.deps;
+    let moved: SkillPinMove[];
+    try {
+      moved = await repository.repinSystemSkillAssignments(agentId, SYSTEM_SKILLS.map((skill) => skill.id));
+    } catch (cause) {
+      logger.warn({ updateId, agentId, error: errorKind(cause) }, 'agent update could not move system skills to current revisions');
+      return;
+    }
+    if (moved.length === 0) return;
+    try {
+      await repository.recordSkillPinMoves(updateId, moved);
+    } catch (cause) {
+      logger.warn({ updateId, agentId, error: errorKind(cause) }, 'agent update could not record moved system skill pins; undoing them');
+      await restoreRecordedPins(repository, { id: updateId, agentId, meta: { skillPinMoves: moved } }, 'record_failed');
+      return;
+    }
+    logger.info(
+      { updateId, agentId, count: moved.length, skillIds: moved.map((pin) => pin.skillId) },
+      'agent update moved system skills to current revisions',
+    );
+  }
+
+  /** Reads the update row fresh (its meta holds the recorded moves). Null when the row cannot be read. */
+  private async readRowForPins(row: Pick<AgentUpdateRow, 'id' | 'agentId'>): Promise<AgentUpdateRow | null> {
+    try {
+      return await this.deps.repository.getAgentUpdate(row.id);
+    } catch (cause) {
+      logger.warn({ updateId: row.id, agentId: row.agentId, error: errorKind(cause) }, 'could not read the recorded skill pin moves');
+      return null;
+    }
+  }
+
+  /**
+   * Puts the pins this update moved back. Call it only when the old image is the current runtime. A skill-list save
+   * made since the repin wins (the repository compares the revision). Never throws. Returns the restored moves.
+   */
+  private async restorePinsIfMoved(row: Pick<AgentUpdateRow, 'id' | 'agentId'>, reason: string): Promise<SkillPinMove[]> {
+    const fresh = await this.readRowForPins(row);
+    return fresh ? restoreRecordedPins(this.deps.repository, fresh, reason) : [];
+  }
+
+  /** The outcome is unknown or the new image is current, so the pins stay on the current revisions. Never throws. */
+  private async logPinsLeft(
+    row: Pick<AgentUpdateRow, 'id' | 'agentId'>,
+    reason: string,
+    options: { final?: boolean } = {},
+  ): Promise<void> {
+    const fresh = await this.readRowForPins(row);
+    if (fresh) await leaveRecordedPins(this.deps.repository, fresh, reason, options);
   }
 
   /**
@@ -373,6 +458,7 @@ export class AgentUpdateOrchestrator {
         { alert: 'operator_action_required', updateId: id, stage: failure.stage },
         'post-promotion failure without candidate; update held for operator',
       );
+      await this.logPinsLeft(row, 'promotion_state_unknown');
       await this.settlePause(row, false, 'promotion_state_unknown');
       return this.recordTerminal(id, current, 'update_failed', 'promotion_state_unknown');
     }
@@ -391,10 +477,14 @@ export class AgentUpdateOrchestrator {
         { alert: 'operator_action_required', updateId: id, stage: failure.stage },
         'reverse handover unavailable: missing candidate ref or previous image',
       );
+      await this.logPinsLeft(row, 'reverse_unavailable');
       await this.settlePause(row, false, 'reverse_unavailable');
       return this.recordTerminal(id, await repository.getAgentUpdate(id), 'update_failed', 'reverse_unavailable');
     }
 
+    // The reverse candidate's launch config reads the pins inside the handover, so they are restored first. If the
+    // reverse then fails, the new image stays current, so the pins are moved forward again.
+    const restoredPins = await this.restorePinsIfMoved(row, 'rolling_back');
     const reverse = await handoverAgentRuntime({
       runtime: this.deps.runtime,
       repository,
@@ -440,6 +530,7 @@ export class AgentUpdateOrchestrator {
       'reverse handover failed; update held for operator, old container kept for manual recovery',
     );
     // No runtime is safely current, so the agent stays paused for the operator.
+    await reapplyPins(this.deps.repository, row, restoredPins);
     await this.settlePause(row, false, 'reverse_failed');
     return this.recordTerminal(id, latest, 'update_failed', 'reverse_failed', {
       ...(reverse.error.candidateSessionId ? { rollbackSessionId: reverse.error.candidateSessionId } : {}),
@@ -507,7 +598,9 @@ export class AgentUpdateOrchestrator {
     const row = await this.deps.repository.getAgentUpdate(updateId);
     logger.warn({ updateId, code, ...detail }, 'agent update ended before promotion');
     if (!row) return null;
-    // The source was never stopped, so it is the one current runtime: lift our pause, then close the row.
+    // The source was never stopped, so it stays current: put the pins back.
+    await this.restorePinsIfMoved(row, code);
+    // Lift our pause, then close the row.
     if (resumeAgent) await this.settlePause(row, true, code);
     const cancelled = Boolean(row.meta?.['cancelRequestedAt']);
     return this.recordTerminal(

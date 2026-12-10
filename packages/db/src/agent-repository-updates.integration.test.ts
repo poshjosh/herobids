@@ -363,3 +363,221 @@ describe.skipIf(!BASE_URL)('AgentRepository update pause and resume (integration
     expect(await readAgent()).toEqual({ status: 'paused', pauseState: guardrailPause });
   });
 });
+
+describe.skipIf(!BASE_URL)('AgentRepository.repinSystemSkillAssignments (integration)', () => {
+  let scratch: ScratchDatabase;
+  let pool: postgres.Sql;
+  let repo: AgentRepository;
+
+  beforeAll(async () => {
+    scratch = await createScratchDatabase(BASE_URL!, ALL_MIGRATIONS);
+    const { host, port, user, pass, database } = scratch.sql.options;
+    pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
+    repo = new AgentRepository(drizzle(pool, { schema }));
+  }, 120_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await scratch?.drop();
+  });
+
+  beforeEach(async () => {
+    await truncate(scratch.sql, 'skill_usage_events', 'agent_skills', 'skill_revisions', 'skills', 'agents', 'users');
+    await scratch.sql`INSERT INTO users (id, username, display_name, email) VALUES
+      ('user-1', 'owner', 'Owner', 'owner@example.test')`;
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status) VALUES ('agent-a', 'user-1', 'a', 'p', 'active')`;
+  });
+
+  /** A skill with revisions v1..vN; the current pointer is set to the last. */
+  async function insertSkill(id: string, revisions: number, authorId: string | null = null) {
+    await scratch.sql`INSERT INTO skills (id, author_id, slug, name, description, instructions)
+      VALUES (${id}, ${authorId}, ${`slug/${id}`}, ${id}, 'd', 'i')`;
+    for (let version = 1; version <= revisions; version++) {
+      await scratch.sql`INSERT INTO skill_revisions (id, skill_id, version, name, description, instructions)
+        VALUES (${`${id}:${version}`}, ${id}, ${version}, ${id}, 'd', 'i')`;
+    }
+    await scratch.sql`UPDATE skills SET current_revision_id = ${`${id}:${revisions}`} WHERE id = ${id}`;
+  }
+
+  async function assign(skillId: string, revision: number, extra: { source?: string; focus?: string | null; order?: number } = {}) {
+    await scratch.sql`INSERT INTO agent_skills (agent_id, skill_id, skill_revision_id, order_index, assignment_source, focus_source)
+      VALUES ('agent-a', ${skillId}, ${`${skillId}:${revision}`}, ${extra.order ?? 0}, ${extra.source ?? 'user_select'}, ${extra.focus ?? null})`;
+  }
+
+  async function pinnedRevision(skillId: string): Promise<string | undefined> {
+    const rows = await scratch.sql`SELECT skill_revision_id FROM agent_skills WHERE agent_id = 'agent-a' AND skill_id = ${skillId}`;
+    return rows[0]?.skill_revision_id as string | undefined;
+  }
+
+  it('moves a stale system skill pin to the current revision and records a usage event', async () => {
+    await insertSkill('file-management', 2);
+    await assign('file-management', 1);
+
+    const moved = await repo.repinSystemSkillAssignments('agent-a', ['file-management']);
+
+    expect(moved).toEqual([{ skillId: 'file-management', fromRevisionId: 'file-management:1', toRevisionId: 'file-management:2' }]);
+    expect(await pinnedRevision('file-management')).toBe('file-management:2');
+    const events = await scratch.sql`SELECT user_id, skill_revision_id, event_type, metadata FROM skill_usage_events WHERE agent_id = 'agent-a'`;
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      user_id: 'user-1',
+      skill_revision_id: 'file-management:2',
+      event_type: 'agent_repinned',
+      metadata: { source: 'agent_image_update' },
+    });
+  });
+
+  it('leaves a skill that is not in the system list pinned', async () => {
+    await insertSkill('system-skill', 2);
+    await insertSkill('user-skill', 2, 'user-1');
+    await assign('system-skill', 1, { order: 0 });
+    await assign('user-skill', 1, { order: 1 });
+
+    const moved = await repo.repinSystemSkillAssignments('agent-a', ['system-skill']);
+
+    expect(moved.map((row) => row.skillId)).toEqual(['system-skill']);
+    expect(await pinnedRevision('user-skill')).toBe('user-skill:1');
+  });
+
+  it('leaves an up-to-date pin alone and records no event', async () => {
+    await insertSkill('file-management', 2);
+    await assign('file-management', 2);
+
+    const moved = await repo.repinSystemSkillAssignments('agent-a', ['file-management']);
+
+    expect(moved).toEqual([]);
+    expect(await pinnedRevision('file-management')).toBe('file-management:2');
+    expect(await scratch.sql`SELECT 1 FROM skill_usage_events`).toHaveLength(0);
+  });
+
+  it('keeps assignment source, order and focus when it moves a pin', async () => {
+    await insertSkill('file-management', 2);
+    await assign('file-management', 1, { source: 'agent_self', focus: 'creator', order: 3 });
+
+    await repo.repinSystemSkillAssignments('agent-a', ['file-management']);
+
+    const [row] = await scratch.sql`SELECT assignment_source, focus_source, order_index FROM agent_skills WHERE agent_id = 'agent-a'`;
+    expect(row).toMatchObject({ assignment_source: 'agent_self', focus_source: 'creator', order_index: 3 });
+  });
+
+  it("does not touch another agent's pins", async () => {
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status) VALUES ('agent-b', 'user-1', 'b', 'p', 'active')`;
+    await insertSkill('file-management', 2);
+    await assign('file-management', 1);
+    await scratch.sql`INSERT INTO agent_skills (agent_id, skill_id, skill_revision_id, order_index, assignment_source)
+      VALUES ('agent-b', 'file-management', 'file-management:1', 0, 'user_select')`;
+
+    await repo.repinSystemSkillAssignments('agent-a', ['file-management']);
+
+    const [other] = await scratch.sql`SELECT skill_revision_id FROM agent_skills WHERE agent_id = 'agent-b'`;
+    expect(other?.skill_revision_id).toBe('file-management:1');
+  });
+
+  it('skips a skill whose current revision is NULL', async () => {
+    await insertSkill('file-management', 2);
+    await assign('file-management', 1);
+    await scratch.sql`UPDATE skills SET current_revision_id = NULL WHERE id = 'file-management'`;
+
+    const moved = await repo.repinSystemSkillAssignments('agent-a', ['file-management']);
+
+    expect(moved).toEqual([]);
+    expect(await pinnedRevision('file-management')).toBe('file-management:1');
+  });
+
+  it('moves several stale skills in one call', async () => {
+    await insertSkill('skill-one', 2);
+    await insertSkill('skill-two', 3);
+    await assign('skill-one', 1, { order: 0 });
+    await assign('skill-two', 1, { order: 1 });
+
+    const moved = await repo.repinSystemSkillAssignments('agent-a', ['skill-one', 'skill-two']);
+
+    expect(moved.map((row) => row.skillId).sort()).toEqual(['skill-one', 'skill-two']);
+    expect(await pinnedRevision('skill-one')).toBe('skill-one:2');
+    expect(await pinnedRevision('skill-two')).toBe('skill-two:3');
+  });
+
+  describe('restoreSkillAssignments', () => {
+    it('moves the pins back and records a restore event', async () => {
+      await insertSkill('file-management', 2);
+      await assign('file-management', 1);
+      const moved = await repo.repinSystemSkillAssignments('agent-a', ['file-management']);
+
+      const restored = await repo.restoreSkillAssignments('agent-a', moved);
+
+      expect(restored).toEqual(moved);
+      expect(await pinnedRevision('file-management')).toBe('file-management:1');
+      const events = await scratch.sql`SELECT skill_revision_id, event_type FROM skill_usage_events
+        WHERE metadata->>'source' = 'agent_image_update_restore'`;
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ skill_revision_id: 'file-management:1', event_type: 'agent_repin_restored' });
+    });
+
+    it('leaves a row whose pin changed since the re-pin and records no event for it', async () => {
+      await insertSkill('file-management', 3);
+      await assign('file-management', 1);
+      const moved = await repo.repinSystemSkillAssignments('agent-a', ['file-management']);
+      // The pin was moved to another revision after the re-pin.
+      await scratch.sql`UPDATE agent_skills SET skill_revision_id = 'file-management:1' WHERE agent_id = 'agent-a'`;
+      await scratch.sql`UPDATE agent_skills SET skill_revision_id = 'file-management:2' WHERE agent_id = 'agent-a'`;
+
+      const restored = await repo.restoreSkillAssignments('agent-a', moved);
+
+      expect(restored).toEqual([]);
+      expect(await pinnedRevision('file-management')).toBe('file-management:2');
+      const events = await scratch.sql`SELECT 1 FROM skill_usage_events WHERE metadata->>'source' = 'agent_image_update_restore'`;
+      expect(events).toHaveLength(0);
+    });
+  });
+});
+
+describe.skipIf(!BASE_URL)('AgentRepository.recordSkillPinMoves (integration)', () => {
+  let scratch: ScratchDatabase;
+  let pool: postgres.Sql;
+  let repo: AgentRepository;
+  const MOVE = { skillId: 'file-management', fromRevisionId: 'file-management:1', toRevisionId: 'file-management:2' };
+  beforeAll(async () => {
+    scratch = await createScratchDatabase(BASE_URL!, ALL_MIGRATIONS);
+    const { host, port, user, pass, database } = scratch.sql.options;
+    pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
+    repo = new AgentRepository(drizzle(pool, { schema }));
+  }, 120_000);
+  afterAll(async () => {
+    await pool?.end();
+    await scratch?.drop();
+  });
+  beforeEach(async () => {
+    await truncate(scratch.sql, 'agent_updates', 'agents', 'users');
+    await scratch.sql`INSERT INTO users (id, username, display_name, email) VALUES
+      ('user-1', 'owner', 'Owner', 'owner@example.test')`;
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status) VALUES ('agent-a', 'user-1', 'a', 'p', 'active')`;
+  });
+  async function readMeta(id: string): Promise<Record<string, unknown>> {
+    const rows = await scratch.sql`SELECT meta FROM agent_updates WHERE id = ${id}`;
+    return rows[0]?.meta as Record<string, unknown>;
+  }
+
+  it('merges the moves into the meta without dropping existing keys', async () => {
+    await scratch.sql`INSERT INTO agent_updates (id, agent_id, state, meta)
+      VALUES ('upd-1', 'agent-a', 'starting_candidate', ${scratch.sql.json({ claimedAt: '2026-01-01T00:00:00.000Z' })})`;
+    expect(await repo.recordSkillPinMoves('upd-1', [MOVE])).toBe(true);
+    expect(await readMeta('upd-1')).toEqual({ claimedAt: '2026-01-01T00:00:00.000Z', skillPinMoves: [MOVE] });
+  });
+
+  it('records the moves on a row that has no meta yet', async () => {
+    await scratch.sql`INSERT INTO agent_updates (id, agent_id, state) VALUES ('upd-1', 'agent-a', 'requested')`;
+    expect(await repo.recordSkillPinMoves('upd-1', [MOVE])).toBe(true);
+    expect(await readMeta('upd-1')).toEqual({ skillPinMoves: [MOVE] });
+  });
+
+  it('keeps the recorded moves when a later meta merge stamps the restore', async () => {
+    await scratch.sql`INSERT INTO agent_updates (id, agent_id, state) VALUES ('upd-1', 'agent-a', 'requested')`;
+    await repo.recordSkillPinMoves('upd-1', [MOVE]);
+    await repo.mergeAgentUpdateMeta('upd-1', { skillPinsRestoredAt: '2026-01-01T00:00:00.000Z' });
+    expect(await readMeta('upd-1')).toEqual({ skillPinMoves: [MOVE], skillPinsRestoredAt: '2026-01-01T00:00:00.000Z' });
+  });
+
+  it('reports false for an unknown update', async () => {
+    expect(await repo.recordSkillPinMoves('missing', [MOVE])).toBe(false);
+  });
+});

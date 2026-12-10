@@ -1,6 +1,7 @@
 import type { AgentRepository, AgentUpdateRow } from '@herobids/db';
 import { AGENT_UPDATE_PRE_PROMOTION_STATES } from '@herobids/db';
 import { createLogger } from '../logger.js';
+import { leaveRecordedPins, restoreRecordedPins } from './agent-update-skill-pins.js';
 import { isAgentUpdateLive } from './agent-update-orchestrator.js';
 import type { DockerAgentManager } from './docker-agent-manager.js';
 
@@ -15,6 +16,8 @@ type SweepRepository = Pick<
   | 'markStandbySessionCrashed'
   | 'getCurrentSession'
   | 'isSessionRetainedByUpdate'
+  | 'restoreSkillAssignments'
+  | 'mergeAgentUpdateMeta'
 >;
 
 type SweepManager = Pick<DockerAgentManager, 'listAgentContainers' | 'stopByContainerId' | 'discardCandidate'>;
@@ -46,10 +49,12 @@ function isStale(row: Pick<AgentUpdateRow, 'updatedAt'>, now: Date): boolean {
 async function recoverStalePromotion(repository: SweepRepository, row: AgentUpdateRow): Promise<boolean> {
   const current = await repository.getCurrentSession(row.agentId);
   if (current && current.id === row.sourceSessionId) {
+    await restoreRecordedPins(repository, row, 'interrupted_before_promotion');
     const moved = await repository.transitionAgentUpdate(row.id, 'promoting', 'failed', { failureReason: 'interrupted' });
     return moved;
   }
   // Post-promotion recovery (the rename, the old runtime, the agent's pause) needs an operator. Hold the row for them.
+  await leaveRecordedPins(repository, row, current ? 'promoted_before_crash' : 'promotion_state_unknown');
   logger.error(
     { alert: 'operator_action_required', updateId: row.id, agentId: row.agentId, promoted: Boolean(current) },
     'stale promotion not auto-recovered; update held',
@@ -76,6 +81,8 @@ async function recoverPromoteUnknown(repository: SweepRepository): Promise<numbe
         'promotion outcome unconfirmed; update left for operator');
       continue;
     }
+    // Restore first: a failure leaves the row as it is, so the next sweep retries (the restore is idempotent).
+    await restoreRecordedPins(repository, row, 'promote_unknown_source_current');
     const moved = await repository.transitionAgentUpdate(row.id, 'update_failed', 'failed', {
       failureReason: 'promote_unknown_source_current',
     });
@@ -126,6 +133,7 @@ export async function recoverInterruptedUpdates(repository: SweepRepository, now
       continue;
     }
     if (row.state === 'retiring') {
+      await leaveRecordedPins(repository, row, 'crashed_after_promotion');
       const held = await repository.transitionAgentUpdate(row.id, row.state, 'update_failed', {
         failureReason: 'crashed_after_promotion',
       });
@@ -136,6 +144,8 @@ export async function recoverInterruptedUpdates(repository: SweepRepository, now
       continue;
     }
     if (!(AGENT_UPDATE_PRE_PROMOTION_STATES as string[]).includes(row.state)) continue;
+    // The source was never stopped and stays current, so the old image gets its old pins back before the row is failed.
+    await restoreRecordedPins(repository, row, 'interrupted_before_promotion');
     const moved = await repository.transitionAgentUpdate(row.id, row.state, 'failed', { failureReason: 'interrupted' });
     if (!moved) continue;
     recovered += 1;

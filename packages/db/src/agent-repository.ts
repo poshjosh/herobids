@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { eq, and, or, desc, inArray, notInArray, asc, ne, isNull, gt, lte, sql } from 'drizzle-orm';
+import { eq, and, or, desc, inArray, notInArray, asc, ne, isNull, isNotNull, gt, lte, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import type { Database } from './index.js';
 import type { DatabaseTransaction } from './trading-profile-reconciliation-outbox-repository.js';
@@ -16,6 +16,7 @@ import {
   conversationMessages,
   conversationParticipants,
   conversations,
+  skills,
   skillUsageEvents,
   users,
   type AgentStartRefusal,
@@ -114,6 +115,13 @@ function applyConfigDefaults(raw: Record<string, unknown>): Record<string, unkno
 }
 
 // --- Agent ---
+
+/** One system skill pin moved from one revision to another. */
+export interface SkillPinMove {
+  skillId: string;
+  fromRevisionId: string;
+  toRevisionId: string;
+}
 
 export interface InsertAgent {
   userId: string;
@@ -598,6 +606,102 @@ export class AgentRepository {
   }
 
   /**
+   * Moves the agent's assignments of the given (system) skills to each skill's current revision. Only the pinned
+   * revision changes; provenance, order and focus stay. Each moved row gets an `agent_repinned` usage event (not `agent_assigned`: this is a platform move, not a user choice).
+   * Skills not in `systemSkillIds` are never touched. Returns the moved rows (empty when everything is current).
+   */
+  async repinSystemSkillAssignments(
+    agentId: string,
+    systemSkillIds: readonly string[],
+  ): Promise<SkillPinMove[]> {
+    if (systemSkillIds.length === 0) return [];
+    return this.db.transaction(async (tx) => {
+      const [agent] = await tx.select({ userId: agents.userId }).from(agents).where(eq(agents.id, agentId)).limit(1);
+      if (!agent) return [];
+      const stale = await tx.select({
+        skillId: agentSkills.skillId,
+        fromRevisionId: agentSkills.skillRevisionId,
+        toRevisionId: skills.currentRevisionId,
+      }).from(agentSkills)
+        .innerJoin(skills, eq(skills.id, agentSkills.skillId))
+        .where(and(
+          eq(agentSkills.agentId, agentId),
+          inArray(agentSkills.skillId, [...systemSkillIds]),
+          isNotNull(skills.currentRevisionId),
+          sql`${agentSkills.skillRevisionId} IS DISTINCT FROM ${skills.currentRevisionId}`,
+        ))
+        .for('update', { of: agentSkills });
+
+      const moved: SkillPinMove[] = [];
+      const now = new Date();
+      for (const row of stale) {
+        // A skill without a current revision has nothing to move to (the WHERE already excludes it).
+        if (row.toRevisionId === null) continue;
+        await tx.update(agentSkills)
+          .set({ skillRevisionId: row.toRevisionId })
+          .where(and(eq(agentSkills.agentId, agentId), eq(agentSkills.skillId, row.skillId)));
+        await tx.insert(skillUsageEvents).values({
+          id: crypto.randomUUID(),
+          skillId: row.skillId,
+          skillRevisionId: row.toRevisionId,
+          userId: agent.userId,
+          agentId,
+          sessionId: null,
+          eventType: 'agent_repinned',
+          occurredAt: now,
+          metadata: { source: 'agent_image_update' },
+          createdAt: now,
+        });
+        moved.push({ skillId: row.skillId, fromRevisionId: row.fromRevisionId, toRevisionId: row.toRevisionId });
+      }
+      return moved;
+    });
+  }
+
+  /**
+   * Undoes {@link repinSystemSkillAssignments}. Each pin goes back to `fromRevisionId` only while the row still holds
+   * `toRevisionId` (compare-and-set), so a row pinned elsewhere in between is left alone. The check cannot tell the
+   * re-pin from a skill-list save that pinned the same current revision. PATCH /agents/:id is refused unless the
+   * agent is stopped or crashed, so that save cannot happen during an update (except an agent that crashes mid-update;
+   * the next save then fixes the older pin). Every restored row gets an
+   * `agent_repin_restored` usage event. Returns the restored moves.
+   */
+  async restoreSkillAssignments(agentId: string, moves: readonly SkillPinMove[]): Promise<SkillPinMove[]> {
+    if (moves.length === 0) return [];
+    return this.db.transaction(async (tx) => {
+      const [agent] = await tx.select({ userId: agents.userId }).from(agents).where(eq(agents.id, agentId)).limit(1);
+      if (!agent) return [];
+      const restored: SkillPinMove[] = [];
+      const now = new Date();
+      for (const move of moves) {
+        const updated = await tx.update(agentSkills)
+          .set({ skillRevisionId: move.fromRevisionId })
+          .where(and(
+            eq(agentSkills.agentId, agentId),
+            eq(agentSkills.skillId, move.skillId),
+            eq(agentSkills.skillRevisionId, move.toRevisionId),
+          ))
+          .returning({ skillId: agentSkills.skillId });
+        if (updated.length === 0) continue;
+        await tx.insert(skillUsageEvents).values({
+          id: crypto.randomUUID(),
+          skillId: move.skillId,
+          skillRevisionId: move.fromRevisionId,
+          userId: agent.userId,
+          agentId,
+          sessionId: null,
+          eventType: 'agent_repin_restored',
+          occurredAt: now,
+          metadata: { source: 'agent_image_update_restore' },
+          createdAt: now,
+        });
+        restored.push(move);
+      }
+      return restored;
+    });
+  }
+
+  /**
    * Runs `fn` in one transaction that holds the agent's row lock (SELECT ... FOR UPDATE). Start, Stop, Resume and
    * update creation all take this lock, so a guard check and the write it protects cannot interleave.
    */
@@ -731,6 +835,20 @@ export class AgentRepository {
       ...(AGENT_UPDATE_TERMINAL_STATES.includes(to) ? { completedAt: new Date() } : {}),
     }).where(and(...conditions)).returning({ id: agentUpdates.id });
     return updated.length > 0;
+  }
+
+  /** Merges `meta` into the update's meta jsonb (`||`), keeping the keys it does not mention. */
+  async mergeAgentUpdateMeta(id: string, meta: Record<string, unknown>): Promise<boolean> {
+    const updated = await this.db.update(agentUpdates).set({
+      meta: sql`coalesce(${agentUpdates.meta}, '{}'::jsonb) || ${JSON.stringify(meta)}::jsonb`,
+      updatedAt: new Date(),
+    }).where(eq(agentUpdates.id, id)).returning({ id: agentUpdates.id });
+    return updated.length > 0;
+  }
+
+  /** Persists the pins an update moved, so a restore after a worker crash does not depend on process memory. */
+  async recordSkillPinMoves(id: string, moves: readonly SkillPinMove[]): Promise<boolean> {
+    return this.mergeAgentUpdateMeta(id, { skillPinMoves: moves });
   }
 
   /**

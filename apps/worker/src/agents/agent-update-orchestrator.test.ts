@@ -2,8 +2,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { AgentUpdateOrchestrator, isAgentUpdateLive } from './agent-update-orchestrator.js';
 
 const logError = vi.hoisted(() => vi.fn());
+const logWarn = vi.hoisted(() => vi.fn());
 vi.mock('../logger.js', () => ({
-  createLogger: () => ({ error: logError, warn: vi.fn(), info: vi.fn(), debug: vi.fn() }),
+  createLogger: () => ({ error: logError, warn: logWarn, info: vi.fn(), debug: vi.fn() }),
 }));
 
 const AGENT = 'agent-001';
@@ -35,6 +36,7 @@ type UpdateRow = {
   meta: Record<string, unknown>;
 };
 
+const MOVED_PIN = { skillId: 'file-management', fromRevisionId: 'file-management:1', toRevisionId: 'file-management:2' };
 const PRE_PROMOTION = ['requested', 'starting_candidate', 'transferring', 'verifying'];
 const TERMINAL = ['done', 'failed', 'cancelled', 'update_failed'];
 const CURRENT = ['starting', 'launching', 'running', 'unhealthy'];
@@ -55,6 +57,20 @@ function makeRepository() {
       if (agent.status !== 'active') return false;
       agent.status = 'paused';
       agent.pauseState = { reason: 'software_update', requestedBy: 'system' };
+      return true;
+    }),
+    repinSystemSkillAssignments: vi.fn(async (_agentId: string, _skillIds: readonly string[]) => [MOVED_PIN]),
+    restoreSkillAssignments: vi.fn(async (_agentId: string, moves: readonly (typeof MOVED_PIN)[]) => [...moves]),
+    recordSkillPinMoves: vi.fn(async (id: string, moves: readonly (typeof MOVED_PIN)[]) => {
+      const row = updates.get(id);
+      if (!row) return false;
+      row.meta = { ...row.meta, skillPinMoves: moves };
+      return true;
+    }),
+    mergeAgentUpdateMeta: vi.fn(async (id: string, meta: Record<string, unknown>) => {
+      const row = updates.get(id);
+      if (!row) return false;
+      row.meta = { ...row.meta, ...meta };
       return true;
     }),
     resumeAgentAfterUpdate: vi.fn(async () => {
@@ -325,6 +341,263 @@ describe('AgentUpdateOrchestrator', () => {
     expect(final?.failureReason).toBe('agent.update_workspace_too_large');
     expect(ctx.runtime.startCandidate).not.toHaveBeenCalled();
     expect(ctx.runtime.transferWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('moves system skills to current revisions before the candidate starts', async () => {
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(final?.state).toBe('done');
+    expect(ctx.repository.repinSystemSkillAssignments).toHaveBeenCalledTimes(1);
+    const [agentId, skillIds] = ctx.repository.repinSystemSkillAssignments.mock.calls[0]!;
+    expect(agentId).toBe(AGENT);
+    expect(skillIds).toContain('file-management');
+    expect(skillIds).not.toContain('base');
+    const repinOrder = ctx.repository.repinSystemSkillAssignments.mock.invocationCallOrder[0]!;
+    expect(repinOrder).toBeLessThan(ctx.buildCandidateConfig.mock.invocationCallOrder[0]!);
+    expect(repinOrder).toBeLessThan(ctx.runtime.startCandidate.mock.invocationCallOrder[0]!);
+  });
+
+  it('continues the update when re-pinning system skills fails', async () => {
+    ctx.repository.repinSystemSkillAssignments.mockRejectedValueOnce(new Error('db down'));
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(final?.state).toBe('done');
+    expect(ctx.runtime.startCandidate).toHaveBeenCalled();
+    expect(logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ agentId: AGENT, error: expect.anything() }),
+      expect.stringContaining('system skills'),
+    );
+  });
+
+  it('does not re-pin when the workspace is too large', async () => {
+    ctx = setup({ workspaceQuotaBytes: 5 });
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(ctx.repository.repinSystemSkillAssignments).not.toHaveBeenCalled();
+    expect(ctx.repository.restoreSkillAssignments).not.toHaveBeenCalled();
+  });
+
+  it('does not re-pin when the agent is not running', async () => {
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+    ctx.repository.agent.status = 'stopped';
+
+    await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(ctx.repository.repinSystemSkillAssignments).not.toHaveBeenCalled();
+    expect(ctx.repository.restoreSkillAssignments).not.toHaveBeenCalled();
+  });
+
+  describe('restoring the system skill pins', () => {
+    async function runUpdate() {
+      const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+      if (!created.ok) throw new Error('setup failed');
+      return { id: created.data.id, final: await ctx.orchestrator.executeUpdate(created.data.id) };
+    }
+
+    const failTransfer = () => ctx.runtime.transferWorkspace.mockImplementation(async () => ({
+      ok: false as const, error: { code: 'docker.copy_failed', message: 'copy refused' },
+    }));
+
+    it('restores the moved pins when the handover fails before promotion', async () => {
+      failTransfer();
+
+      const { final } = await runUpdate();
+
+      expect(final?.state).toBe('failed');
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledTimes(1);
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledWith(AGENT, [MOVED_PIN]);
+    });
+
+    it('restores the moved pins when the update is cancelled after the re-pin', async () => {
+      const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+      if (!created.ok) throw new Error('setup failed');
+      ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
+        ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);
+        await ctx.orchestrator.cancelUpdate(created.data.id, 'user-1');
+        return { ok: true as const, data: { bytes: 10 } };
+      });
+
+      const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+      expect(final?.state).toBe('cancelled');
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledWith(AGENT, [MOVED_PIN]);
+    });
+
+    it('restores the moved pins after a successful rollback, and the reverse handover does not re-pin', async () => {
+      failForwardRename(ctx);
+
+      const { final } = await runUpdate();
+
+      expect(final?.state).toBe('failed');
+      expect(ctx.repository.repinSystemSkillAssignments).toHaveBeenCalledTimes(1);
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledTimes(1);
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledWith(AGENT, [MOVED_PIN]);
+    });
+
+    it('restores the pins before the reverse candidate config is built, and the reverse never re-pins', async () => {
+      failForwardRename(ctx);
+
+      const { final } = await runUpdate();
+
+      expect(final?.failureReason).toBe('rolled_back_after_rename');
+      expect(ctx.buildCandidateConfig).toHaveBeenCalledTimes(2);
+      const restoreOrder = ctx.repository.restoreSkillAssignments.mock.invocationCallOrder[0]!;
+      expect(restoreOrder).toBeGreaterThan(ctx.buildCandidateConfig.mock.invocationCallOrder[0]!);
+      expect(restoreOrder).toBeLessThan(ctx.buildCandidateConfig.mock.invocationCallOrder[1]!);
+      expect(ctx.repository.repinSystemSkillAssignments).toHaveBeenCalledTimes(1);
+    });
+
+    it('restores the moved pins when the run crashes after the re-pin, while the update is still live', async () => {
+      let liveDuringRestore: boolean | undefined;
+      let updateId = '';
+      ctx.repository.restoreSkillAssignments.mockImplementationOnce(async (_agentId, moves) => {
+        liveDuringRestore = isAgentUpdateLive(updateId);
+        return [...moves];
+      });
+      ctx.buildCandidateConfig.mockImplementationOnce(() => { throw new Error('config build crashed'); });
+      const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+      if (!created.ok) throw new Error('setup failed');
+      updateId = created.data.id;
+
+      await ctx.orchestrator.executeUpdate(updateId);
+
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledTimes(1);
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledWith(AGENT, [MOVED_PIN]);
+      expect(liveDuringRestore).toBe(true);
+      expect(isAgentUpdateLive(updateId)).toBe(false);
+    });
+
+    it('leaves the pins when the update succeeds', async () => {
+      const { final } = await runUpdate();
+
+      expect(final?.state).toBe('done');
+      expect(ctx.repository.restoreSkillAssignments).not.toHaveBeenCalled();
+    });
+
+    it('leaves the pins and warns when the promotion outcome is unknown', async () => {
+      ctx.repository.promoteStandbySession.mockRejectedValue(new Error('connection lost'));
+      ctx.repository.getSession.mockRejectedValue(new Error('connection lost'));
+
+      const { final } = await runUpdate();
+
+      expect(final?.failureReason).toBe('promote_unknown');
+      expect(ctx.repository.restoreSkillAssignments).not.toHaveBeenCalled();
+      expect(logWarn).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'promote_unknown', count: 1, skillIds: ['file-management'] }),
+        expect.stringContaining('left system skill pins'),
+      );
+    });
+
+    it('moves the pins forward again and warns when the reverse handover then fails', async () => {
+      ctx.runtime.rename.mockImplementation(async () => ({ ok: false as const, error: { code: 'docker.rename_failed', message: 'rename refused' } }));
+      const { final } = await runUpdate();
+      expect(final?.failureReason).toBe('reverse_failed');
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledTimes(2);
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenLastCalledWith(AGENT, [
+        { skillId: MOVED_PIN.skillId, fromRevisionId: MOVED_PIN.toRevisionId, toRevisionId: MOVED_PIN.fromRevisionId },
+      ]);
+      expect(logWarn).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: AGENT }),
+        expect.stringContaining('re-applied system skill pins'),
+      );
+      expect(final?.meta?.['skillPinsLeftReason']).toBe('reverse_failed');
+    });
+    it('warns and keeps the update outcome when moving the pins forward again fails', async () => {
+      ctx.runtime.rename.mockImplementation(async () => ({ ok: false as const, error: { code: 'docker.rename_failed', message: 'rename refused' } }));
+      ctx.repository.restoreSkillAssignments
+        .mockImplementationOnce(async (_agentId, moves) => [...moves])
+        .mockRejectedValueOnce(new Error('db down'));
+      const { final } = await runUpdate();
+      expect(final?.failureReason).toBe('reverse_failed');
+      expect(logWarn).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: AGENT, error: expect.anything() }),
+        expect.stringContaining('could not re-apply'),
+      );
+    });
+    it('records the moved pins on the update row right after the re-pin', async () => {
+      let recordedDuringTransfer: unknown;
+      ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
+        recordedDuringTransfer = [...ctx.repository.updates.values()][0]?.meta['skillPinMoves'];
+        ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);
+        return { ok: true as const, data: { bytes: 10 } };
+      });
+      const { id, final } = await runUpdate();
+      expect(final?.state).toBe('done');
+      expect(ctx.repository.recordSkillPinMoves).toHaveBeenCalledWith(id, [MOVED_PIN]);
+      expect(recordedDuringTransfer).toEqual([MOVED_PIN]);
+      expect(final?.meta?.['skillPinMoves']).toEqual([MOVED_PIN]);
+    });
+    it('records nothing when no pin was moved', async () => {
+      ctx.repository.repinSystemSkillAssignments.mockResolvedValueOnce([]);
+      await runUpdate();
+      expect(ctx.repository.recordSkillPinMoves).not.toHaveBeenCalled();
+    });
+    it('undoes the moved pins at once when they cannot be recorded', async () => {
+      ctx.repository.recordSkillPinMoves.mockRejectedValueOnce(new Error('db down'));
+      const { final } = await runUpdate();
+      expect(final?.state).toBe('done');
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledTimes(1);
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledWith(AGENT, [MOVED_PIN]);
+      expect(logWarn).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: AGENT, error: expect.anything() }),
+        expect.stringContaining('could not record moved system skill pins'),
+      );
+    });
+    it('restores the pins recorded on the update row, not the ones the repin returned', async () => {
+      const recorded = { skillId: 'browser', fromRevisionId: 'browser:1', toRevisionId: 'browser:3' };
+      ctx.repository.recordSkillPinMoves.mockImplementationOnce(async (id: string) => {
+        const row = ctx.repository.updates.get(id);
+        if (row) row.meta = { ...row.meta, skillPinMoves: [recorded] };
+        return true;
+      });
+      failTransfer();
+      await runUpdate();
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledWith(AGENT, [recorded]);
+    });
+    it('stamps the restore on the update row', async () => {
+      failTransfer();
+      const { id } = await runUpdate();
+      expect(ctx.repository.updates.get(id)?.meta['skillPinsRestoredAt']).toEqual(expect.any(String));
+    });
+    it('ignores recorded pins in an invalid shape and warns', async () => {
+      ctx.repository.recordSkillPinMoves.mockImplementationOnce(async (id: string) => {
+        const row = ctx.repository.updates.get(id);
+        if (row) row.meta = { ...row.meta, skillPinMoves: [{ skillId: 7 }] };
+        return true;
+      });
+      failTransfer();
+      const { final } = await runUpdate();
+      expect(final?.state).toBe('failed');
+      expect(ctx.repository.restoreSkillAssignments).not.toHaveBeenCalled();
+      expect(logWarn).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: AGENT }),
+        expect.stringContaining('malformed recorded skill pin moves'),
+      );
+    });
+    it('logs a restore failure and keeps the update outcome', async () => {
+      ctx.repository.restoreSkillAssignments.mockRejectedValueOnce(new Error('db down'));
+      failTransfer();
+
+      const { final } = await runUpdate();
+
+      expect(final?.state).toBe('failed');
+      expect(final?.failureReason).toBe('agent.update_workspace_transfer_failed');
+      expect(logWarn).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: AGENT, error: expect.anything() }),
+        expect.stringContaining('restore system skill pins'),
+      );
+      expect(ctx.repository.agent).toMatchObject({ status: 'active', pauseState: null });
+    });
   });
 
   it('records the workspace size and the limit on the row when it refuses an oversized workspace', async () => {
@@ -1170,5 +1443,81 @@ describe('AgentUpdateOrchestrator pause during an update', () => {
       expect.objectContaining({ alert: 'operator_action_required', updateId }),
       'agent resume failed; agent left paused',
     );
+  });
+
+  describe('system skill pins on paths that end in a hold', () => {
+    it('restores the pins when the candidate may remain', async () => {
+      ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
+        ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);
+        ctx.workspaces.set(src, [...(ctx.workspaces.get(src) ?? []), { ...ENTRY, path: 'notes/written-mid-copy.md' }]);
+        return { ok: true as const, data: { bytes: 10 } };
+      });
+      ctx.runtime.discardCandidate.mockImplementation((async () => ({
+        ok: false as const, error: { code: 'docker.discard_failed', message: 'daemon down' },
+      })) as never);
+
+      const final = await ctx.orchestrator.executeUpdate(await request());
+
+      expect(final?.failureReason).toBe('candidate_may_remain');
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledTimes(1);
+      expect(ctx.repository.restoreSkillAssignments).toHaveBeenCalledWith(AGENT, [MOVED_PIN]);
+    });
+
+    it('leaves the pins and logs when the run crashes after promotion', async () => {
+      const realTransition = ctx.repository.transitionAgentUpdate.getMockImplementation()!;
+      ctx.repository.transitionAgentUpdate.mockImplementation(async (...args: Parameters<typeof realTransition>) => {
+        if (args[2] === 'done') throw new Error('connection reset');
+        return realTransition(...args);
+      });
+
+      const final = await ctx.orchestrator.executeUpdate(await request());
+
+      expect(final?.failureReason).toBe('crashed_after_promotion');
+      expect(ctx.repository.restoreSkillAssignments).not.toHaveBeenCalled();
+      expect(logWarn).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'crashed_after_promotion', count: 1, skillIds: ['file-management'] }),
+        expect.stringContaining('left system skill pins'),
+      );
+    });
+
+    it('leaves the pins and logs when no reverse handover is possible', async () => {
+      const source = ctx.repository.sessions.get('sess-old')!;
+      source.imageDigest = null;
+      source.imageRef = null;
+      failForwardRename(ctx);
+
+      const final = await ctx.orchestrator.executeUpdate(await request());
+
+      expect(final?.failureReason).toBe('reverse_unavailable');
+      expect(ctx.repository.restoreSkillAssignments).not.toHaveBeenCalled();
+      expect(logWarn).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'reverse_unavailable', count: 1 }),
+        expect.stringContaining('left system skill pins'),
+      );
+    });
+
+    it('alerts, logs the pins left and returns null when the crash handler itself throws', async () => {
+      const realTransition = ctx.repository.transitionAgentUpdate.getMockImplementation()!;
+      ctx.repository.transitionAgentUpdate.mockImplementation(async (...args: Parameters<typeof realTransition>) => {
+        if (args[2] !== 'done') return realTransition(...args);
+        ctx.repository.getCurrentSession.mockRejectedValue(new Error('db down'));
+        throw new Error('connection reset');
+      });
+      const updateId = await request();
+
+      const final = await ctx.orchestrator.executeUpdate(updateId);
+
+      expect(final).toBeNull();
+      expect(ctx.repository.restoreSkillAssignments).not.toHaveBeenCalled();
+      expect(logError).toHaveBeenCalledWith(
+        expect.objectContaining({ alert: 'operator_action_required', updateId, agentId: AGENT, error: expect.anything() }),
+        expect.stringContaining('crash handler failed'),
+      );
+      expect(logWarn).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'crash_handler_failed', count: 1 }),
+        expect.stringContaining('left system skill pins'),
+      );
+      expect(isAgentUpdateLive(updateId)).toBe(false);
+    });
   });
 });

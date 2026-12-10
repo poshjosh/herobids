@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+### Fixed
+- An in-place agent update (`POST /agents/:id/update`) now also moves the agent's system skills (`file-management`, `browser`, `web-access` and the others) to their current revisions, so tools added to a system skill, such as `download_agent_document` (v0.14.0), reach agents created earlier. User-authored and external skills stay pinned, and the previous pins are restored when the update fails before the switch, is cancelled or rolls back. See `docs/tech/agents/agent-updates-operator-guide.md`.
 
 ## v0.14.0 - 2026-12-07
 ### Added
