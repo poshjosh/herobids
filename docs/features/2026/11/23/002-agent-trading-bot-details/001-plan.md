@@ -206,7 +206,7 @@ Outstanding Issues (step 7):
 
 ### 8. Docs
 
-Status: PENDING
+Status: DONE
 
 - [CHANGELOG.md](/Users/chinomso.ikwuagwu/dev_ai/herobids/CHANGELOG.md): add an entry.
 - [user-acceptance-tests.md](/Users/chinomso.ikwuagwu/dev_ai/herobids/docs/tech/user-acceptance-tests.md): the Bots and Bot Detail sections are marked retired. Add cases for the new surface.
@@ -229,3 +229,14 @@ Status: PENDING
 
 - Whether `GET /bots/:id` returns `creatorType` and `creatorId`. If not, the detail page relies on the list's values passed through the link.
 - Whether there is a profit or loss total per bot. If not, the summary card uses the sum of closed positions.
+
+## Implementation note
+
+Step 8 (docs) is done. Changes:
+- [CHANGELOG.md](/Users/chinomso.ikwuagwu/dev_ai/herobids/CHANGELOG.md): an "Added" entry under [Unreleased] covers the Trading tab bots and child agents sections, the read-only bot detail page, and the en/ar/hi copy (ar/hi pending native review).
+- [user-acceptance-tests.md](/Users/chinomso.ikwuagwu/dev_ai/herobids/docs/tech/user-acceptance-tests.md): new section 6.0c with cases AG-B01 to AG-B08. Sections 4 and 5 stay retired.
+- This plan: step 8 is DONE.
+
+Commits for steps 1 to 7: `a227fb98` (optional href on feed items), `09ac2545` (Bots feed), `832599db` (Child agents feed), `664f677e` (feed link rendering and empty state), `824cebc9` (bot detail page), `3b20fec5` (localized copy), `d11007cd` (tests).
+
+Open items are not repeated here. They are in the Outstanding Issues block of each step (1 to 7). The browser pass is still open (see the step 7 block).

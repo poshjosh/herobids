@@ -196,6 +196,21 @@ under test. They are blocked until C3 is implemented.
 > **Plan 003 regression re-runs:** AG-14 (per-family capability Status card is unchanged by the ledger redesign) and AG-C01 (generic `/agents` list + agent-detail surfaces still show no P&L / win rate / trade history) must be re-run alongside AG-C02–AG-C10 and confirmed unchanged.
 
 
+### 6.0c Agent Trading Bots (Trading tab, child agents, bot detail)
+
+Plan 002 step 8. Replaces the retired Bots (section 4) and Bot Detail (section 5) pages for the agent's Trading tab. Automated coverage: `apps/api/src/routes/capabilities/trading-presentation.test.ts` and `apps/web/src/features/agents/TradingBotDetailPage.dom.test.tsx`. The browser pass has not been run.
+
+| ID | Test Case | Steps | Expected | Status | Notes |
+|----|-----------|-------|----------|--------|-------|
+| AG-B01 | Trading tab lists the agent's bots with venue and status | Open the Trading tab of an agent that has created bots on two venues, and of an agent whose bots were created by a user | The Bots section lists every bot the agent created, on either venue, above Trades. Each row shows Bot, Status (Running, Stopped, and so on), Venue, and Started. Bots created by a user are not listed | — | 2026-12-10: new row. Venue is a column, not a filter. ar/hi wording pending native review |
+| AG-B02 | Child agent row links to the child's bots | Open the Trading tab of a parent whose child agent owns two bots and whose other child owns none | The Child agents section has one row for the child with bots, reading "N bots by {name}". The row opens the child's Trading tab (`/agents/{childId}/capabilities/trading`). The child with no bots is not listed. Grandchildren are not listed | — | 2026-12-10: new row. Direct children only |
+| AG-B03 | Bot row opens the bot detail page | Click a bot row in the Bots section | The page opens at `/agents/:agentId/capabilities/trading/bots/:botId`. The breadcrumb reads Agent → Capabilities → Trading → Bot. The "Capabilities" crumb is plain text, not a link | — | 2026-12-10: new row |
+| AG-B04 | Bot detail shows status, activity and sessions | Open the detail of a running bot with journal entries, open and closed positions, and run sessions | The header shows the status in plain words and "Running since". Summary cards show profit or loss (`—` until the server computes it), fees paid, trades, and holding now. Holdings lists open positions only. Recent activity shows journal entries as short sentences, newest first. Trades lists closed positions. Run sessions appear only under Advanced | — | 2026-12-10: new row |
+| AG-B05 | Advanced is collapsed by default | Open the detail of any bot; do not click anything | The Advanced section is closed. Opening it shows Configuration (symbol, venue, and venue type only), Identifiers, and Run sessions | — | 2026-12-10: new row |
+| AG-B06 | Not-found bot state | Open `/agents/:agentId/capabilities/trading/bots/<unknown-id>`; then open the link of a bot created by a different agent | Both show "We could not find this bot" with "Check the link and try again." No bot values, journal, or trades appear | — | 2026-12-10: new row. The server does not enforce the agent check; the page does it client-side |
+| AG-B07 | Agent with no bots shows the empty message | Open the Trading tab of an agent that has created no bots and has no child agents with bots | The Bots section shows "This agent has not created any bots yet." as one line, not an empty table. The Child agents section is not shown | — | 2026-12-10: new row |
+| AG-B08 | Traderton down omits bot feeds; agent page still loads | Stop the Traderton boundary (or make it return 503); open the agent's detail page and its Trading tab; then open a bot detail URL | The agent page and Trading tab load. The Bots and Child agents feeds are omitted, and the other Trading feeds (Trades, Decisions, Fills) still render. The bot detail page shows an unavailable message, not a blank page | — | 2026-12-10: new row. Server logs the failed `list_owner_bots` read |
+
 ### 6.0b Phase 2 T1.1 — Genericized Agent Capability UI
 
 Visual UAT of the frontend genericization change. Run against a live cross-stack

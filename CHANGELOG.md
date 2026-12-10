@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+### Added
+- An agent's Trading tab lists the bots the agent created, on any venue, with each bot's status and start time. A **Child agents** section lists each direct child agent that owns bots and links to that child's Trading tab. Each bot opens a read-only detail page (`/agents/:agentId/capabilities/trading/bots/:botId`) with its status, fees, trade count, holdings, recent activity, and trades; run sessions and configuration are under Advanced, collapsed by default. Profit or loss shows "—" until the server computes it. If the Traderton boundary is unavailable, the bot and child feeds are omitted and the agent page still loads. Copy is plain language in English, Arabic, and Hindi; the Arabic and Hindi wording is pending native review.
+
 ### Fixed
 - An in-place agent update (`POST /agents/:id/update`) now also moves the agent's system skills (`file-management`, `browser`, `web-access` and the others) to their current revisions, so tools added to a system skill, such as `download_agent_document` (v0.14.0), reach agents created earlier. User-authored and external skills stay pinned, and the previous pins are restored when the update fails before the switch, is cancelled or rolls back. See `docs/tech/agents/agent-updates-operator-guide.md`.
 
