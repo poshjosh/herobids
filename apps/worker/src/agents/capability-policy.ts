@@ -147,7 +147,7 @@ export const DEFAULT_CAPABILITY_GRANTS: CapabilityGrant[] = [
     capability: 'execute_code',
     tier: 'direct',
     enabled: true,
-    limits: { maxPerMinute: 5, maxConcurrent: 1, timeoutMs: 60_000, maxResponseBytes: 1024 * 1024 },
+    limits: { maxPerMinute: 10, maxConcurrent: 1, timeoutMs: 60_000, maxResponseBytes: 1024 * 1024 },
   },
   {
     // execute_shell runs locally inside the agent container (network-sandboxed by sandbox-exec.sh).
@@ -174,7 +174,7 @@ export const DEFAULT_CAPABILITY_GRANTS: CapabilityGrant[] = [
     capability: 'manage_bot',
     tier: 'brokered',
     enabled: false,
-    limits: { maxPerMinute: 5, maxConcurrent: 1, timeoutMs: 30_000 },
+    limits: { maxPerMinute: 10, maxConcurrent: 1, timeoutMs: 30_000 },
   },
   {
     capability: 'bot_query',
@@ -186,13 +186,13 @@ export const DEFAULT_CAPABILITY_GRANTS: CapabilityGrant[] = [
     capability: 'manage_agent_skills',
     tier: 'brokered',
     enabled: true,
-    limits: { maxPerMinute: 10, maxConcurrent: 1, timeoutMs: 30_000 },
+    limits: { maxPerMinute: 20, maxConcurrent: 1, timeoutMs: 30_000 },
   },
   {
     capability: 'request_connection',
     tier: 'brokered',
     enabled: true,
-    limits: { maxPerMinute: 3, maxConcurrent: 1, timeoutMs: 30_000 },
+    limits: { maxPerMinute: 10, maxConcurrent: 1, timeoutMs: 30_000 },
   },
   {
     capability: 'update_my_prompt',
@@ -217,7 +217,7 @@ export const DEFAULT_CAPABILITY_GRANTS: CapabilityGrant[] = [
     capability: 'search_skills',
     tier: 'direct',
     enabled: true,
-    limits: { maxPerMinute: 10, maxConcurrent: 2, timeoutMs: 20_000 },
+    limits: { maxPerMinute: 20, maxConcurrent: 2, timeoutMs: 20_000 },
   },
   {
     capability: 'venue_api',
