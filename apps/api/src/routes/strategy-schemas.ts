@@ -17,100 +17,104 @@ const StrategySchemasQuerySchema = z.object({
  * that the domain registry does not include. When adding a new strategy type,
  * update both locations.
  */
+// Mirrors the mechanical strategy params contract enforced by the trading runtime
+// (MechanicalParamsSchema, strict). Unknown keys are rejected, so every key advertised
+// here must be a real runtime key. Required: stopLossPct, takeProfitPct, positionSize.
+const MECHANICAL_PARAMS_SCHEMA = {
+  type: 'object',
+  properties: {
+    candleInterval: { type: 'string', enum: ['5m', '15m', '1h', '4h', '1d'], default: '15m', description: 'Candle timeframe for signal calculation' },
+    candleLimit: { type: 'integer', minimum: 20, maximum: 500, default: 48, description: 'Number of candles to fetch' },
+    minCandleCount: { type: 'integer', minimum: 5, default: 20, description: 'Minimum candles required before trading' },
+    stopLossPct: { type: 'number', minimum: 0, maximum: 100, description: 'REQUIRED. Stop loss as % from entry (e.g. 2 = 2%)' },
+    takeProfitPct: { type: 'number', minimum: 0, description: 'REQUIRED. Take profit as % from entry (e.g. 5 = 5%)' },
+    trailingStopPct: { type: ['number', 'null'], minimum: 0, maximum: 100, default: null, description: 'Optional trailing stop as %' },
+    positionSize: { type: 'string', minLength: 1, description: 'REQUIRED. Position size as a decimal string. Fixed mode: dollar amount (e.g. "100"). percent_equity mode: % of equity (e.g. "2")' },
+    positionSizeMode: { type: 'string', enum: ['fixed', 'percent_equity'], default: 'fixed', description: 'How positionSize is interpreted' },
+    signalBias: { type: 'string', enum: ['trend-following', 'mean-reverting'], default: 'trend-following', description: 'Signal interpretation' },
+    indicators: {
+      type: 'object',
+      description: 'Indicator configuration. Each key is an object with its own settings. Unknown top-level keys are rejected.',
+      properties: {
+        rsi: { type: 'object', description: 'RSI: enabled, period, healthyMin, healthyMax, overbought, weakBelow' },
+        macd: { type: 'object', description: 'MACD: enabled, fast, slow, signal' },
+        volume: { type: 'object', description: 'Volume: enabled, strongRatio, weakRatio, recentBars, avgBars' },
+        choch: { type: 'object', description: 'Change of character: enabled, swingLookback, minSwingPct, minSwings, confirmBars, rejectOnBearish' },
+        supportResistance: { type: 'object', description: 'Support/resistance: enabled, lookback, breakoutThreshold' },
+        vwap: { type: 'object', description: 'VWAP: enabled, period' },
+        priceAction: { type: 'object', description: 'Price action: enabled, minChange24hPct, maxChange24hPct' },
+        confidence: { type: 'object', description: 'Confidence weights: rsiWeight, macdCrossoverWeight, macdIncreasingWeight, volumeWeight, breakoutWeight, chochBullishWeight, chochBearishPenalty, priceActionWeight, vwapWeight, minConfidence, minReasons' },
+      },
+      additionalProperties: false,
+    },
+    sentiment: {
+      type: 'object',
+      description: 'Optional sentiment boost. Unknown keys are rejected.',
+      properties: {
+        enabled: { type: 'boolean', default: false },
+        minDataPoints: { type: 'integer', minimum: 1, default: 5 },
+        positiveThreshold: { type: 'number', minimum: 0, maximum: 1, default: 0.2 },
+        negativeThreshold: { type: 'number', minimum: -1, maximum: 0, default: -0.2 },
+        maxBoost: { type: 'number', minimum: 0, maximum: 0.5, default: 0.1 },
+      },
+      additionalProperties: false,
+    },
+  },
+  required: ['stopLossPct', 'takeProfitPct', 'positionSize'],
+  additionalProperties: false,
+};
+
+const MECHANICAL_PRESET = {
+  candleInterval: '15m',
+  candleLimit: 48,
+  minCandleCount: 20,
+  stopLossPct: 2,
+  takeProfitPct: 5,
+  positionSize: '2',
+  positionSizeMode: 'percent_equity',
+};
+
+/**
+ * Per-strategy parameter schemas with presets (safe defaults).
+ * These are the params objects that go inside create_bot.config.strategy.params
+ * or adjust_bot_config.config.strategy.params.
+ *
+ * NOTE: The raw JSON Schema forms of these schemas also appear in
+ * packages/domain/src/tool-schemas.ts under 'create_bot.config.strategy.params'.
+ * That registry is the canonical source for the agent-facing get_schema tool.
+ * This route adds presets (safe default values) and per-strategy descriptions
+ * that the domain registry does not include. When adding a new strategy type,
+ * update both locations.
+ */
 const STRATEGY_PARAM_SCHEMAS: Record<string, {
   schema: Record<string, unknown>;
   preset: Record<string, unknown>;
   description: string;
 }> = {
   momentum: {
-    schema: {
-      type: 'object',
-      properties: {
-        lookbackPeriod: { type: 'integer', minimum: 1, maximum: 200, default: 14, description: 'Number of candles for indicator calculation' },
-        signalThreshold: { type: 'number', minimum: 0, maximum: 1, default: 0.6, description: 'Minimum signal strength to act (0-1)' },
-        rsiPeriod: { type: 'integer', minimum: 2, maximum: 100, default: 14, description: 'RSI calculation period' },
-        rsiOversold: { type: 'integer', minimum: 0, maximum: 100, default: 30, description: 'RSI oversold threshold' },
-        rsiOverbought: { type: 'integer', minimum: 0, maximum: 100, default: 70, description: 'RSI overbought threshold' },
-        macdFast: { type: 'integer', minimum: 2, maximum: 100, default: 12, description: 'MACD fast EMA period' },
-        macdSlow: { type: 'integer', minimum: 2, maximum: 100, default: 26, description: 'MACD slow EMA period' },
-        macdSignal: { type: 'integer', minimum: 2, maximum: 100, default: 9, description: 'MACD signal EMA period' },
-      },
-      additionalProperties: false,
-    },
-    preset: {
-      lookbackPeriod: 14,
-      signalThreshold: 0.6,
-    },
-    description: 'Momentum strategy — follows directional trends using RSI, MACD, and price action. Higher signalThreshold means fewer but higher-conviction trades.',
+    schema: MECHANICAL_PARAMS_SCHEMA,
+    preset: { ...MECHANICAL_PRESET, signalBias: 'trend-following' },
+    description: 'Momentum strategy — follows directional trends using RSI, MACD, and price action. Uses the mechanical params contract.',
   },
   range: {
-    schema: {
-      type: 'object',
-      properties: {
-        lookbackPeriod: { type: 'integer', minimum: 1, maximum: 200, default: 20, description: 'Number of candles for range detection' },
-        signalThreshold: { type: 'number', minimum: 0, maximum: 1, default: 0.5, description: 'Minimum signal strength to act (0-1)' },
-        supportLookback: { type: 'integer', minimum: 5, maximum: 200, default: 20, description: 'Candles for support/resistance detection' },
-        breakoutConfirmBars: { type: 'integer', minimum: 1, maximum: 10, default: 2, description: 'Bars to confirm breakout' },
-      },
-      additionalProperties: false,
-    },
-    preset: {
-      lookbackPeriod: 20,
-      signalThreshold: 0.5,
-    },
-    description: 'Range strategy — trades support/resistance bounces and breakouts. Best in sideways markets.',
+    schema: MECHANICAL_PARAMS_SCHEMA,
+    preset: { ...MECHANICAL_PRESET, signalBias: 'mean-reverting' },
+    description: 'Range strategy — trades support/resistance bounces. Uses the mechanical params contract. Best in sideways markets.',
   },
   contrarian: {
-    schema: {
-      type: 'object',
-      properties: {
-        lookbackPeriod: { type: 'integer', minimum: 1, maximum: 200, default: 14, description: 'Number of candles for indicator calculation' },
-        signalThreshold: { type: 'number', minimum: 0, maximum: 1, default: 0.7, description: 'Minimum signal strength to act (0-1)' },
-        rsiExtremeOversold: { type: 'integer', minimum: 0, maximum: 100, default: 20, description: 'Extreme RSI oversold for contrarian buy' },
-        rsiExtremeOverbought: { type: 'integer', minimum: 0, maximum: 100, default: 80, description: 'Extreme RSI overbought for contrarian sell' },
-      },
-      additionalProperties: false,
-    },
-    preset: {
-      lookbackPeriod: 14,
-      signalThreshold: 0.7,
-    },
-    description: 'Contrarian strategy — trades against extremes. Buys at extreme fear (low RSI), sells at extreme greed (high RSI).',
+    schema: MECHANICAL_PARAMS_SCHEMA,
+    preset: { ...MECHANICAL_PRESET, signalBias: 'mean-reverting' },
+    description: 'Contrarian strategy — trades against extremes using RSI. Uses the mechanical params contract.',
   },
   swing: {
-    schema: {
-      type: 'object',
-      properties: {
-        lookbackPeriod: { type: 'integer', minimum: 1, maximum: 200, default: 10, description: 'Number of candles for swing detection' },
-        signalThreshold: { type: 'number', minimum: 0, maximum: 1, default: 0.55, description: 'Minimum signal strength to act (0-1)' },
-        swingHighLowBars: { type: 'integer', minimum: 2, maximum: 20, default: 5, description: 'Bars to confirm swing high/low' },
-        minSwingPct: { type: 'number', minimum: 0, maximum: 100, default: 1, description: 'Minimum swing size as % of price' },
-      },
-      additionalProperties: false,
-    },
-    preset: {
-      lookbackPeriod: 10,
-      signalThreshold: 0.55,
-    },
-    description: 'Swing strategy — captures short-to-medium term price swings. Identifies swing highs/lows for entry/exit.',
+    schema: MECHANICAL_PARAMS_SCHEMA,
+    preset: { ...MECHANICAL_PRESET, candleInterval: '1h', signalBias: 'trend-following' },
+    description: 'Swing strategy — captures short-to-medium term price swings. Uses the mechanical params contract.',
   },
   scalper: {
-    schema: {
-      type: 'object',
-      properties: {
-        lookbackPeriod: { type: 'integer', minimum: 1, maximum: 200, default: 5, description: 'Number of candles for scalping signals' },
-        signalThreshold: { type: 'number', minimum: 0, maximum: 1, default: 0.65, description: 'Minimum signal strength to act (0-1)' },
-        targetBps: { type: 'integer', minimum: 1, maximum: 1000, default: 20, description: 'Profit target in basis points' },
-        stopBps: { type: 'integer', minimum: 1, maximum: 1000, default: 10, description: 'Stop loss in basis points' },
-        maxHoldBars: { type: 'integer', minimum: 1, maximum: 100, default: 5, description: 'Maximum hold duration in bars' },
-      },
-      additionalProperties: false,
-    },
-    preset: {
-      lookbackPeriod: 5,
-      signalThreshold: 0.65,
-    },
-    description: 'Scalper strategy — very short-term trades targeting small price movements. High frequency, tight stops.',
+    schema: MECHANICAL_PARAMS_SCHEMA,
+    preset: { ...MECHANICAL_PRESET, candleInterval: '5m', stopLossPct: 0.5, takeProfitPct: 1, signalBias: 'trend-following' },
+    description: 'Scalper strategy — very short-term trades on 5m candles with tight stops. Uses the mechanical params contract.',
   },
   dca: {
     schema: {

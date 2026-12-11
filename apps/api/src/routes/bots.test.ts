@@ -109,7 +109,7 @@ const validConfig = {
   strategy: {
     type: 'momentum',
     decisionMode: 'mechanical',
-    params: { symbol: 'BTC-PERP', intervalMs: 5000, lookbackPeriods: 14 },
+    params: { symbol: 'BTC-PERP', stopLossPct: 2, takeProfitPct: 5, positionSize: '2' },
   },
   risk: {},
   execution: { mode: 'paper' },
@@ -148,7 +148,7 @@ describe('bot routes', () => {
           ...validConfig,
           strategy: {
             type: 'momentum',
-            params: { symbol: 'BTC-PERP', intervalMs: 5000, lookbackPeriods: 14 },
+            params: { symbol: 'BTC-PERP', stopLossPct: 2, takeProfitPct: 5, positionSize: '2' },
           },
         },
       },

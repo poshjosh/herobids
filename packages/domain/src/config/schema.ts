@@ -2602,7 +2602,7 @@ export const MechanicalParamsSchema = z.object({
   // Position sizing
   positionSize: z.string().min(1),
   positionSizeMode: z.enum(['fixed', 'percent_equity']).default('fixed'),
-});
+}).strict();
 
 export const HybridParamsSchema = z.object({
   mechanical: MechanicalParamsSchema,

@@ -20,6 +20,8 @@ const JournalEventNotificationSchema = z.object({ journalType: z.string().min(1)
 const BotStatusNotificationSchema = z.object({
   status: z.enum(['stopped', 'crashed']),
   reason: z.string(),
+  errorCode: z.string().optional(),
+  errorMessage: z.string().optional(),
   managedBots: z.array(z.object({ id: z.string(), status: z.string() })),
 });
 const AgentStatusNotificationSchema = z.object({ status: z.literal('crashed'), error: z.string() });
@@ -222,6 +224,8 @@ export class ActorEventRelay {
           const payload: InstanceStatusPayload = {
             status: parsed.data.status,
             reason: parsed.data.reason,
+            ...(parsed.data.errorCode ? { errorCode: parsed.data.errorCode } : {}),
+            ...(parsed.data.errorMessage ? { errorMessage: parsed.data.errorMessage } : {}),
             managedBots: parsed.data.managedBots,
             updatedAt: row.createdAt.toISOString(),
           };

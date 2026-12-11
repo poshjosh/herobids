@@ -2365,7 +2365,13 @@ export function applyRuntimeMessage(
     if (bots) {
       state.metrics.managedBots = bots;
     }
-    const summary = `Platform status: ${payload['reason'] ?? payload['status'] ?? 'updated'}`;
+    const reason = payload['reason'] ?? payload['status'] ?? 'updated';
+    const errorCode = typeof payload['errorCode'] === 'string' ? payload['errorCode'] : null;
+    const errorMessage = typeof payload['errorMessage'] === 'string' ? payload['errorMessage'] : null;
+    const cause = errorCode || errorMessage
+      ? ` (${[errorCode, errorMessage].filter(Boolean).join(': ')})`
+      : '';
+    const summary = `Platform status: ${reason}${cause}`;
     pushRecentEvent(state, type, summary);
     return summary;
   }

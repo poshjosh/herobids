@@ -463,6 +463,10 @@ export type ReconciliationNoticePayload = z.infer<typeof ReconciliationNoticePay
 export const InstanceStatusPayloadSchema = z.object({
   status: z.enum(['starting', 'running', 'paused', 'stopped', 'crashed', 'degraded', 'recovering']),
   reason: z.string().optional(),
+  /** Halt/crash cause code (e.g. 'strategy.config_invalid') when the platform knows it. */
+  errorCode: z.string().optional(),
+  /** Human-readable cause, including failing field paths, so the agent can remediate. */
+  errorMessage: z.string().optional(),
   liveState: z.string().optional(),
   updatedAt: z.string().datetime(),
   /** Bots managed by this agent — injected after lifecycle changes so the agent has current status. */

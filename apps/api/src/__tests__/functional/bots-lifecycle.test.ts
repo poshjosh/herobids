@@ -65,7 +65,7 @@ async function createBot(token: string, overrides: Record<string, unknown> = {})
       venue: 'hyperliquid',
       symbol: 'BTC-PERP',
       config: {
-        strategy: { type: 'momentum', decisionMode: 'mechanical', params: { symbol: 'BTC-PERP', intervalMs: 5000, lookbackPeriods: 14 } },
+        strategy: { type: 'momentum', decisionMode: 'mechanical', params: { symbol: 'BTC-PERP', stopLossPct: 2, takeProfitPct: 5, positionSize: '2' } },
         risk: {},
         execution: { mode: 'paper' },
         venue: 'hyperliquid',
@@ -258,7 +258,7 @@ describe.skipIf(SKIP)('Bot lifecycle endpoints — functional', () => {
         venue: 'hyperliquid',
         symbol: 'BTC-PERP',
         config: {
-          strategy: { type: 'momentum', decisionMode: 'mechanical', params: { symbol: 'BTC-PERP', intervalMs: 5000, lookbackPeriods: 14 } },
+          strategy: { type: 'momentum', decisionMode: 'mechanical', params: { symbol: 'BTC-PERP', stopLossPct: 2, takeProfitPct: 5, positionSize: '2' } },
           risk: {},
           execution: { mode: 'live' },
           venue: 'hyperliquid',

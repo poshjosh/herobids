@@ -131,6 +131,18 @@ describe('ActorEventRelay', () => {
     });
   });
 
+  it('forwards the halt error code and message so the agent can remediate', async () => {
+    const { relay, publishers } = build({
+      now: NOW,
+      rows: [row({ type: 'bot_status', botId: 'bot-1', payload: { status: 'stopped', reason: 'bot_halted_error_limit', errorCode: 'strategy.config_invalid', errorMessage: 'strategy.params.stopLossPct: Required', managedBots: [{ id: 'bot-1', status: 'stopped' }] }, createdAt: OLD })],
+    });
+    await relay.tick();
+    expect(publishers.eventPublisher.emitInstanceStatusStrict).toHaveBeenCalledWith('agent-1', expect.objectContaining({
+      errorCode: 'strategy.config_invalid',
+      errorMessage: 'strategy.params.stopLossPct: Required',
+    }));
+  });
+
   it('publishes user bot status for a user-created bot', async () => {
     const { relay, publishers } = build({
       now: NOW,

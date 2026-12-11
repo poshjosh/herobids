@@ -80,7 +80,7 @@ describe('get_schema', () => {
     expect(data.schema).toBeDefined();
     expect(data.schema).toHaveProperty('type', 'object');
     expect(data.example).toBeDefined();
-    expect(data.version).toBe('1.0.0');
+    expect(data.version).toBe('1.1.0');
     expect(data.description).toBeDefined();
   });
 
