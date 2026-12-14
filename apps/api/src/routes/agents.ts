@@ -89,7 +89,8 @@ import type { UnifiedAgentConfig } from '@herobids/domain';
 import { AgentStyleSchema, deriveStyleMaxHoldDurationMs, resolveTradingTickIntervalMs, userAgentConversationId } from '@herobids/domain';
 import { errorPayload } from '../error-payload.js';
 import { toAgentUpdateDto } from '../services/agent-update-dto.js';
-import { startAgent, pauseAgent, resumeAgent, stopAgent, requestAgentUpdate, getAgentUpdateForUser, cancelAgentUpdate, findActiveUpdateId, type AgentLifecycleError, type AgentUpdateTarget } from '../services/agent-lifecycle-service.js';
+import { startAgent, pauseAgent, resumeAgent, shutdownAgent, requestAgentUpdate, getAgentUpdateForUser, cancelAgentUpdate, findActiveUpdateId, beginTeardown, endTeardown, markTeardownFailed, type AgentLifecycleError, type AgentUpdateTarget } from '../services/agent-lifecycle-service.js';
+import { isTeardownInProgress, TEARDOWN_IN_PROGRESS_MESSAGE, AgentTeardownInProgressError } from '@herobids/db';
 import { startCreatedChild } from '../agents/child-start.js';
 import { CONVERSATION_TURN_EVENT_WINDOW, deriveSubjectTurnState, TURN_EVENT_TYPES } from '../services/agent-conversation-turn.js';
 import { projectAgentToBlueprintPayload } from '../services/blueprint-projection.js';
@@ -199,6 +200,133 @@ const OWNER_CONNECTIONS_LIST_LIMIT = 200;
 const DeleteChildQuerySchema = z.object({
   stopFirst: z.enum(['true', 'false']).optional(),
 });
+
+const RUNTIME_REMOVAL_POLL_MS = 500;
+
+/**
+ * Signals the worker to remove each agent's runtimes and waits for its answer. Every attempt has its own request ID,
+ * and the worker writes its answer under that request's key, so an answer left by an earlier attempt is never read.
+ * Returns the agents the worker reported failed, and those still unconfirmed at the deadline. A Redis error leaves all unconfirmed.
+ */
+async function awaitRuntimeRemoval(
+  redis: Redis,
+  log: FastifyInstance['log'],
+  agentIds: string[],
+  timeoutMs: number,
+): Promise<{ failed: string[]; unconfirmed: string[] }> {
+  const requestId = crypto.randomUUID();
+  const keyOf = (agentId: string) => `agent:runtime-removal:${requestId}:${agentId}`;
+  const pending = new Set(agentIds);
+  const failed: string[] = [];
+  try {
+    await Promise.all(agentIds.map((agentId) => redis.publish(`agent:cleanup:${agentId}`, JSON.stringify({ agentId, requestId }))));
+    const deadline = Date.now() + timeoutMs;
+    while (pending.size > 0 && failed.length === 0) {
+      const ids = [...pending];
+      const results = await redis.mget(...ids.map(keyOf));
+      ids.forEach((agentId, index) => {
+        if (results[index] === 'removed') pending.delete(agentId);
+        else if (results[index] === 'failed') {
+          pending.delete(agentId);
+          failed.push(agentId);
+        }
+      });
+      const remainingMs = deadline - Date.now();
+      if (pending.size === 0 || failed.length > 0 || remainingMs <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(RUNTIME_REMOVAL_POLL_MS, remainingMs)));
+    }
+  } catch (err) {
+    log.warn({ err }, 'Agent runtime removal could not be confirmed');
+  }
+  return { failed, unconfirmed: [...pending] };
+}
+
+/** A Delete's response. It is sent after its claim is settled: released on success or refusal, kept as failed on a 5xx. */
+type DeleteOutcome = { status: number; body?: unknown };
+
+/** Warning on every body that keeps a Delete's claim failed. The flag stays set until a Delete retry succeeds. */
+const DELETE_NOT_FINISHED_WARNING = 'agent.delete.not_finished_warning';
+
+/**
+ * Marks the claim failed. A write that throws is retried once. If the retry also throws, the error is logged and the
+ * caller still returns its response, so the warning reaches the user.
+ */
+async function markTeardownFailedOrLog(db: Database, log: FastifyInstance['log'], agentIds: string[], claimedAt: Date): Promise<void> {
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      await markTeardownFailed(db, agentIds, claimedAt);
+      return;
+    } catch (err) {
+      if (attempt === 2) log.error({ err, agentIds }, 'agent delete: could not mark the teardown failed; the claim may expire');
+    }
+  }
+}
+
+/** Releases the claim. A write that throws is logged; the response is still sent. */
+async function endTeardownOrLog(db: Database, log: FastifyInstance['log'], agentIds: string[], claimedAt: Date): Promise<void> {
+  try {
+    await endTeardown(db, agentIds, claimedAt);
+  } catch (err) {
+    log.error({ err, agentIds }, 'agent delete: could not release the teardown claim');
+  }
+}
+
+/**
+ * Runs one Delete attempt and settles its claim. A 5xx keeps the claim as failed, so Start, Edit and the writers stay
+ * refused until a Delete retry takes it over, and the body carries the warning. Once `profilesCleared` reports that
+ * reconciliation committed a profile clear, any refusal (4xx too) keeps it failed, since the agent is then without its
+ * Traderton risk limits. Any other outcome releases the claim.
+ */
+async function settleTeardownAttempt(
+  db: Database,
+  log: FastifyInstance['log'],
+  agentIds: string[],
+  claimedAt: Date,
+  profilesCleared: () => boolean,
+  attempt: () => Promise<DeleteOutcome>,
+): Promise<DeleteOutcome> {
+  let outcome: DeleteOutcome;
+  try {
+    outcome = await attempt();
+  } catch (err) {
+    const correlationId = crypto.randomUUID();
+    log.error({ err, correlationId }, 'agent delete: attempt failed');
+    outcome = { status: 500, body: { error: 'internal_error', correlationId } };
+  }
+  if (outcome.status >= 500 || (profilesCleared() && outcome.status >= 400)) {
+    await markTeardownFailedOrLog(db, log, agentIds, claimedAt);
+    return { status: outcome.status, body: { ...(outcome.body as Record<string, unknown> | undefined), warning: DELETE_NOT_FINISHED_WARNING } };
+  }
+  await endTeardownOrLog(db, log, agentIds, claimedAt);
+  return outcome;
+}
+
+/** 503 body for a Delete whose runtime removal is not confirmed. The rows are kept, so a retry is safe. */
+function runtimeNotRemovedBody(shutdown: string[], failed: string[], unconfirmed: string[]) {
+  return errorPayload(
+    'agent.delete.runtime_not_removed',
+    'The agent runtime is not confirmed removed, so no records were deleted. Retry the delete.',
+    undefined,
+    { shutdown, failed, unconfirmed },
+  );
+}
+
+/** Body for a Delete that a re-check refused. No rows are purged. A late runtime promotion can start an agent this attempt shut down. */
+function revalidationFailedBody(error: DeletionRevalidationError, shutdown: string[]) {
+  return errorPayload(
+    'agent.delete.revalidation_failed',
+    'The agent changed while it was being deleted. No records were removed. An agent this attempt shut down may be running again, so check its status before you retry.',
+    undefined,
+    { step: error.step, agentId: error.agentId, shutdown },
+  );
+}
+
+/** HTTP status for a failed Shutdown: 404 when the agent is gone, 409 when an update holds it, otherwise 500. */
+function shutdownFailureStatus(code: string): number {
+  if (code === 'agent.not_found') return 404;
+  if (code === 'agent.update_in_progress') return 409;
+  return 500;
+}
 
 /**
  * Walks `parentAgentId` down from `rootId` for one owner, one level per query. The visited
@@ -693,6 +821,7 @@ function sendAgentUpdateError(reply: FastifyReply, error: AgentLifecycleError) {
     case 'agent.update_no_target':
     case 'agent.update_not_available':
     case 'agent.update_not_cancellable':
+    case 'agent.teardown_in_progress':
       return reply.status(409).send(errorPayload(error.code, error.message));
     default:
       return reply.status(500).send({ error: error.code, message: error.message });
@@ -719,6 +848,10 @@ export async function agentRoutes(
   startupProgressGate: StartupProgressGate | null = null,
   // Operator image pin for the update flow (Q5). Compared only against the current runtime of the same backend.
   agentUpdateTarget: AgentUpdateTarget = { runtimeBackend: 'docker', latestImageRef: null },
+  // How long Delete waits for the worker to confirm each deleted agent's runtime is removed (api.runtimeRemovalTimeoutMs).
+  // The wiring always passes it. TypeScript cannot make it required after the optional parameters above, so an absent
+  // value refuses Delete with 503 instead of guessing a timeout.
+  runtimeRemovalTimeoutMs?: number,
 ): Promise<void> {
   const approvalRepo = new DecisionApprovalRepository(db);
   const tickDefaults = { nonTradingDefaultTickIntervalMs };
@@ -1668,6 +1801,9 @@ export async function agentRoutes(
     if (!agent) {
       return reply.status(404).send({ error: 'not_found' });
     }
+    if (isTeardownInProgress(agent.teardownStartedAt, agent.teardownFailedAt)) {
+      return reply.status(409).send(errorPayload('agent.teardown_in_progress', TEARDOWN_IN_PROGRESS_MESSAGE));
+    }
 
     const preparedPatchPriorConnections = await loadActiveTradingProfileConnections(db, id);
     const preparedPatchPriorProfiles = typeof stagedProfileReconciliationSaga.readCurrentProfiles === 'function'
@@ -2406,11 +2542,14 @@ export async function agentRoutes(
         // This is a batch diff (add/revoke) performed inside the PATCH transaction —
         // intentionally separate from agent-config-service's grantConnection/revokeConnection
         // which are single-operation functions used by Telegram slash commands.
+        // The row is locked and its flag read here, so a Shutdown or Delete claimed after this PATCH was prepared refuses it.
         const [currentAgent] = await tx.select().from(agents)
-          .where(and(eq(agents.id, id), eq(agents.userId, request.userId)));
+          .where(and(eq(agents.id, id), eq(agents.userId, request.userId)))
+          .for('update');
         if (!currentAgent) {
           throw new Error('agent changed before update could be committed');
         }
+        if (isTeardownInProgress(currentAgent.teardownStartedAt, currentAgent.teardownFailedAt)) throw new AgentTeardownInProgressError();
         const priorProfileConnections = await loadActiveTradingProfileConnections(tx, id);
         if (JSON.stringify(priorProfileConnections) !== JSON.stringify(preparedPatchPriorConnections)) {
           throw new Error('agent connections changed before update could be committed');
@@ -2549,6 +2688,7 @@ export async function agentRoutes(
     });
     } catch (error) {
       if (error instanceof ConnectionValidationError) return reply.status(error.status).send(error.body);
+      if (error instanceof AgentTeardownInProgressError) return reply.status(409).send(errorPayload('agent.teardown_in_progress', TEARDOWN_IN_PROGRESS_MESSAGE));
       if (error instanceof TradingProfileCeilingViolationError) return reply.status(400).send({ error: 'validation_error', message: error.message });
       if (error instanceof TradingProfileScanValidationError) return reply.status(400).send({ error: 'validation_error', message: error.message });
       throw error;
@@ -2595,68 +2735,104 @@ export async function agentRoutes(
     const hasChildren = members.some((member) => member.level === 1);
     const scope: DeletionScope = query.data.scope ?? (hasChildren ? 'subtree' : 'agent');
 
-    // Every agent in the subtree must be stopped. This is never auto-stopped: stopping is
-    // asynchronous in the worker health monitor. A lone agent keeps its original 409 body.
-    const nonStopped = members.filter((member) => member.status !== 'stopped');
-    if (nonStopped.length > 0) {
-      if (members.length === 1) {
-        return reply.status(409).send(
-          errorPayload('agent_not_stopped', 'Agent must be stopped before deletion', { status: root.status }),
-        );
-      }
+    // Scope 'agent' keeps its children running, so a non-stopped child still refuses. The agents this delete
+    // removes are shut down below instead of refused.
+    const memberIds = members.map((member) => member.id);
+    const deletedIds = scope === 'subtree' ? memberIds : [id];
+    const keptNonStopped = members.filter((member) => !deletedIds.includes(member.id) && member.status !== 'stopped');
+    if (keptNonStopped.length > 0) {
       return reply.status(409).send(errorPayload(
         'agent_subtree_not_stopped',
-        'Every agent in the subtree must be stopped before deletion',
+        'Agents this delete keeps must be stopped before deletion',
         undefined,
-        { nonStoppedAgents: nonStopped.map((member) => ({ id: member.id, status: member.status })) },
+        { nonStoppedAgents: keptNonStopped.map((member) => ({ id: member.id, status: member.status })) },
       ));
     }
 
-    // An in-flight update holds the agent's runtime. Deleting under it would race the worker's candidate.
-    for (const member of members) {
-      const updateId = await findActiveUpdateId(db, member.id);
-      if (updateId) {
-        return reply.status(409).send(errorPayload(
-          'agent.update_in_progress',
-          'An update is in progress for an agent in this subtree',
-          { updateId },
-        ));
-      }
+    // Without Redis, or without a removal timeout, the worker's answer cannot be awaited. The rows would be purged
+    // unconfirmed, so Delete is refused before any change.
+    if (!redisClient || runtimeRemovalTimeoutMs === undefined) {
+      return reply.status(503).send(runtimeNotRemovedBody([], [], deletedIds));
     }
-
-    // 1. Bots over the boundary, per agent, deepest first. Any failure returns 503 with the
-    //    step reached and removes no platform rows. A retry re-lists bots and resumes.
-    const memberIds = members.map((member) => member.id);
-    const deletedIds = scope === 'subtree' ? memberIds : [id];
-    const teardownOrder = scope === 'subtree' ? [...members].sort((a, b) => b.level - a.level) : [root];
-    const priorConnections = new Map<string, ProfileConnections>();
-    let botsRemoved = 0;
-    let agentsTornDown = 0;
-    // A delete that fails after the first bot teardown is audited with the step reached. Counts only.
-    const refuseDelete = async (status: number, body: ReturnType<typeof errorPayload>, step: string) => {
-      if (agentsTornDown > 0 || botsRemoved > 0) {
-        await recordAgentAuditEvent(db, {
-          userId: ownerId,
-          actorType: 'user',
-          actorId: ownerId,
-          action: 'agent.delete_failed',
-          targetId: id,
-          detail: { scope, step, botCount: botsRemoved },
-        });
+    // Refused before any change. Start, Edit, Update and a second Delete see the flag until it is settled below.
+    const claim = await beginTeardown(db, deletedIds, ownerId);
+    if (claim.kind === 'not_found') {
+      return reply.status(404).send({ error: 'not_found' });
+    }
+    if (claim.kind === 'in_progress') {
+      return reply.status(409).send(errorPayload('agent.teardown_in_progress', TEARDOWN_IN_PROGRESS_MESSAGE));
+    }
+    const teardownClaimedAt = claim.claimedAt;
+    // Set once a reconciliation commits a profile clear. From then on a refusal keeps the claim failed.
+    let profilesCleared = false;
+    const teardown = async (): Promise<DeleteOutcome> => {
+      // An in-flight update holds the agent's runtime. The gate runs after the claim: requestAgentUpdate checks the flag
+      // under the agent's row lock, so an update created before the claim is found here and a later one is refused.
+      for (const member of members) {
+        const updateId = await findActiveUpdateId(db, member.id);
+        if (updateId) {
+          return { status: 409, body: errorPayload(
+            'agent.update_in_progress',
+            'An update is in progress for an agent in this subtree',
+            { updateId },
+          ) };
+        }
       }
-      return reply.status(status).send(body);
-    };
-    for (const target of teardownOrder) {
-      const torn = await tearDownAgentBots(ownerId, target.id);
-      botsRemoved += torn.botsRemoved;
-      if (!torn.ok) {
-        return refuseDelete(torn.status, torn.body, torn.step);
-      }
-      agentsTornDown += 1;
+      const shutdownIds: string[] = [];
 
-      // Subtree scope: reconcile each agent's trading profiles now. executeStaged commits one
-      // local transaction per call, so the platform rows are removed afterwards in one transaction.
-      if (scope === 'subtree') {
+      // 1. Bots over the boundary, per agent, deepest first. Any failure returns 503 with the
+      //    step reached and removes no platform rows. A retry re-lists bots and resumes.
+      const teardownOrder = scope === 'subtree' ? [...members].sort((a, b) => b.level - a.level) : [root];
+      const priorConnections = new Map<string, ProfileConnections>();
+      let botsRemoved = 0;
+      let agentsTornDown = 0;
+      // A delete that fails after the first bot teardown is audited with the step reached. Counts only.
+      const refuseDelete = async (status: number, body: ReturnType<typeof errorPayload>, step: string): Promise<DeleteOutcome> => {
+        if (agentsTornDown > 0 || botsRemoved > 0) {
+          await recordAgentAuditEvent(db, {
+            userId: ownerId,
+            actorType: 'user',
+            actorId: ownerId,
+            action: 'agent.delete_failed',
+            targetId: id,
+            detail: { scope, step, botCount: botsRemoved },
+          });
+        }
+        return { status, body };
+      };
+      // Membership, the stopped state of kept agents, and the trading connections of every agent reconciled so far are
+      // checked inside each reconciliation's commit, before that reconciliation is finalised. A refusal there rolls the
+      // profile change back. Deleted agents may still run at this point, and each is shut down after the checks.
+      // The same check runs in the purge transaction, after Shutdown, where deleted agents must also read stopped.
+      const assertSubtreeUnchanged = async (reader: Database | DatabaseTransaction, afterShutdown: boolean): Promise<DeletionAgent[]> => {
+        const current = await loadDeletionSubtree(reader, ownerId, id);
+        // After Shutdown every member must read stopped. Before it, only the agents that are kept must.
+        const mustBeStopped = (member: DeletionAgent) => afterShutdown || !deletedIds.includes(member.id);
+        if (
+          !current
+          || current.members.length !== members.length
+          || current.members.some((member) => !memberIds.includes(member.id) || (mustBeStopped(member) && member.status !== 'stopped'))
+        ) {
+          throw new DeletionRevalidationError('revalidate_subtree', id);
+        }
+        for (const [agentId, prior] of priorConnections) {
+          const currentConnections = await loadActiveTradingProfileConnections(reader, agentId);
+          if (JSON.stringify(currentConnections) !== JSON.stringify(prior)) {
+            throw new DeletionRevalidationError('revalidate_connections', agentId);
+          }
+        }
+        return current.members;
+      };
+      for (const target of teardownOrder) {
+        const torn = await tearDownAgentBots(ownerId, target.id);
+        botsRemoved += torn.botsRemoved;
+        if (!torn.ok) {
+          return await refuseDelete(torn.status, torn.body, torn.step);
+        }
+        agentsTornDown += 1;
+
+        // Reconcile each deleted agent's trading profiles before any Shutdown. executeStaged commits one local
+        // transaction per call, so the platform rows are removed afterwards in one transaction.
         const prior = await loadActiveTradingProfileConnections(db, target.id);
         priorConnections.set(target.id, prior);
         try {
@@ -2665,13 +2841,18 @@ export async function agentRoutes(
             actorId: target.id,
             localMutationId: crypto.randomUUID(),
             preparePlannerInput: profileDeletionInput(ownerId, target.id, prior),
-            commitLocal: async (_tx, markLocalCommitted) => {
+            commitLocal: async (tx, markLocalCommitted) => {
+              await assertSubtreeUnchanged(tx, false);
               await markLocalCommitted();
             },
           });
+          profilesCleared = true;
         } catch (err) {
-          request.log.warn({ err, agentId: target.id }, 'agent subtree delete: profile reconciliation failed');
-          return refuseDelete(boundaryUnconfiguredError.status, errorPayload(
+          if (err instanceof DeletionRevalidationError) {
+            return await refuseDelete(boundaryUnconfiguredError.status, revalidationFailedBody(err, shutdownIds), err.step);
+          }
+          request.log.warn({ err, agentId: target.id }, 'agent delete: profile reconciliation failed');
+          return await refuseDelete(boundaryUnconfiguredError.status, errorPayload(
             boundaryUnconfiguredError.code,
             'Trading service is unavailable — the agent could not be deleted.',
             undefined,
@@ -2679,94 +2860,61 @@ export async function agentRoutes(
           ), 'profile_reconciliation');
         }
       }
-    }
 
-    // Re-validates under the transaction: the subtree must be unchanged and still stopped, and
-    // each agent's trading-profile connections must match what was reconciled above.
-    const assertSubtreeUnchanged = async (tx: DatabaseTransaction): Promise<DeletionAgent[]> => {
-      const current = await loadDeletionSubtree(tx, ownerId, id);
-      if (
-        !current
-        || current.members.length !== members.length
-        || current.members.some((member) => !memberIds.includes(member.id) || member.status !== 'stopped')
-      ) {
-        throw new DeletionRevalidationError('revalidate_subtree', id);
-      }
-      for (const [agentId, prior] of priorConnections) {
-        const currentConnections = await loadActiveTradingProfileConnections(tx, agentId);
-        if (JSON.stringify(currentConnections) !== JSON.stringify(prior)) {
-          throw new DeletionRevalidationError('revalidate_connections', agentId);
+      // Shut down each deleted agent after every check above. Shutdown returns wasRunning=false for an agent already
+      // stopped, which is not listed. Shutdown can still refuse, for example when an update starts in the meantime.
+      // The agents shut down before that are listed, and a retry skips them, since they are stopped.
+      for (const member of members) {
+        if (!deletedIds.includes(member.id)) continue;
+        const shutdown = await shutdownAgent(db, member.id, ownerId, tradertonReadClient, tradertonReadTimeoutMs);
+        if (!shutdown.ok) {
+          const { error } = shutdown;
+          const params = error.code === 'agent.update_in_progress' ? { updateId: error.updateId } : undefined;
+          return { status: shutdownFailureStatus(error.code), body: errorPayload(error.code, error.message, params, { shutdown: shutdownIds }) };
         }
+        if (shutdown.data.wasRunning) shutdownIds.push(member.id);
       }
-      return current.members;
-    };
 
-    // 2. Platform rows. Subtree: one transaction, reached only after every teardown succeeded.
-    //    Agent: the existing staged path, with the child lift in the same transaction.
-    const auditDeletion = (tx: DatabaseTransaction): Promise<void> => recordAgentAuditEvent(tx, {
-      userId: ownerId,
-      actorType: 'user',
-      actorId: ownerId,
-      action: 'agent.deleted',
-      targetId: id,
-      detail: { scope, agentCount: deletedIds.length, botCount: botsRemoved },
-    });
-    try {
-      if (scope === 'subtree') {
+      // Delete waits for the worker to confirm every deleted agent's runtime is removed before any row is purged.
+      // A timeout or a worker failure returns 503 and keeps the rows. A retry waits again for a new answer.
+      const { failed, unconfirmed } = await awaitRuntimeRemoval(redisClient, app.log, deletedIds, runtimeRemovalTimeoutMs);
+      if (failed.length > 0 || unconfirmed.length > 0) {
+        return await refuseDelete(503, runtimeNotRemovedBody(shutdownIds, failed, unconfirmed), 'runtime_removal');
+      }
+
+      // 2. Platform rows, in one transaction. The re-check after Shutdown covers membership and stopped state only.
+      //    A concurrent change in this window can still refuse here. The agents are then already shut down and listed.
+      const auditDeletion = (tx: DatabaseTransaction): Promise<void> => recordAgentAuditEvent(tx, {
+        userId: ownerId,
+        actorType: 'user',
+        actorId: ownerId,
+        action: 'agent.deleted',
+        targetId: id,
+        detail: { scope, agentCount: deletedIds.length, botCount: botsRemoved },
+      });
+      try {
         await db.transaction(async (tx) => {
-          await assertSubtreeUnchanged(tx);
-          await purgeAgentRows(tx, memberIds);
+          const current = await assertSubtreeUnchanged(tx, true);
+          // Re-parent before the delete: the parent FK is ON DELETE NO ACTION. Only a lone-agent delete keeps children.
+          if (scope === 'agent') await detachChildrenOfDeletedAgent(tx, current, id);
+          await purgeAgentRows(tx, deletedIds);
           await auditDeletion(tx);
         });
-      } else {
-        const priorProfileConnections = await loadActiveTradingProfileConnections(db, id);
-        await stagedProfileReconciliationSaga.executeStaged({
-          ownerId,
-          actorId: id,
-          localMutationId: crypto.randomUUID(),
-          preparePlannerInput: profileDeletionInput(ownerId, id, priorProfileConnections),
-          commitLocal: async (tx: DatabaseTransaction, markLocalCommitted) => {
-            const current = await assertSubtreeUnchanged(tx);
-            // Re-parent before the delete: the parent FK is ON DELETE NO ACTION.
-            await detachChildrenOfDeletedAgent(tx, current, id);
-            await purgeAgentRows(tx, [id]);
-            await auditDeletion(tx);
-            await markLocalCommitted();
-          },
-        });
+      } catch (error) {
+        if (error instanceof DeletionRevalidationError) {
+          return await refuseDelete(boundaryUnconfiguredError.status, revalidationFailedBody(error, shutdownIds), error.step);
+        }
+        throw error;
       }
-    } catch (error) {
-      if (error instanceof DeletionRevalidationError) {
-        return refuseDelete(boundaryUnconfiguredError.status, errorPayload(
-          'agent.delete.revalidation_failed',
-          'The agent changed while it was being deleted. Nothing was removed. Retry the delete.',
-          undefined,
-          { step: error.step, agentId: error.agentId },
-        ), error.step);
-      }
-      throw error;
-    }
 
-    // Signal the worker to stop and remove every runtime (Docker container or Nomad job) of each deleted agent.
-    // Best-effort. Redis pub/sub has no delivery guarantees, so the 204 does not mean the worker received or
-    // processed this signal. Nothing reclaims a missed delivery by default. Only when an operator sets
-    // `nomad.candidateSweep.purgeOrphans` (off by default, since it can purge live jobs when a worker's database is
-    // not the authority for the namespace) does the Nomad recovery sweep purge a leftover update candidate job
-    // (`agent-<id>-<8 hex>`) of a deleted agent, once it is older than the stale threshold. It never reclaims a
-    // Nomad `agent-<id>` job or a Docker container.
-    if (redisClient) {
-      for (const agentId of deletedIds) {
-        redisClient.publish(`agent:cleanup:${agentId}`, JSON.stringify({ agentId })).catch((err: unknown) => {
-          app.log.warn({ err, agentId }, 'Failed to publish agent cleanup signal to Redis');
-        });
+      // A lone agent keeps the original empty 204. Any delete that touched children returns counts.
+      if (members.length === 1) {
+        return { status: 204 };
       }
-    }
-
-    // A lone agent keeps the original empty 204. Any delete that touched children returns counts.
-    if (members.length === 1) {
-      return reply.status(204).send();
-    }
-    return reply.send({ scope, agentCount: deletedIds.length, botCount: botsRemoved });
+      return { status: 200, body: { scope, agentCount: deletedIds.length, botCount: botsRemoved } };
+    };
+    const outcome = await settleTeardownAttempt(db, request.log, deletedIds, teardownClaimedAt, () => profilesCleared, teardown);
+    return reply.status(outcome.status).send(outcome.body);
   });
 
   // Counts for the delete confirmation dialog. Same owner and user-only guards as DELETE.
@@ -2798,20 +2946,23 @@ export async function agentRoutes(
     const countBots = (agentIds: string[]): number =>
       ownerBots.filter((bot) => bot.creatorType === 'agent' && bot.creatorId != null && agentIds.includes(bot.creatorId)).length;
 
-    const { members } = walk;
-    const agentOnly = { agentCount: 1, botCount: countBots([id]) };
-    const subtreeOnly = members.some((member) => member.level === 1)
-      ? { agentCount: members.length, botCount: countBots(members.map((member) => member.id)) }
-      : null;
+    const { root, members } = walk;
+    // Counts for one scope. A deleted agent that is not stopped is shut down first. A kept agent that is not stopped
+    // refuses the delete, so the dialog must block it.
+    const summarize = (deleted: DeletionAgent[], kept: DeletionAgent[]) => ({
+      agentCount: deleted.length,
+      botCount: countBots(deleted.map((member) => member.id)),
+      shutdownAgents: deleted.filter((member) => member.status !== 'stopped').map((member) => ({ id: member.id, status: member.status })),
+      blockingAgents: kept.filter((member) => member.status !== 'stopped').map((member) => ({ id: member.id, status: member.status })),
+    });
+    const agentOnly = summarize([root], members.filter((member) => member.id !== id));
+    const subtreeOnly = members.some((member) => member.level === 1) ? summarize(members, []) : null;
     const defaults = subtreeOnly ?? agentOnly;
     return reply.send({
       availableScopes: subtreeOnly ? ['subtree', 'agent'] : ['agent'],
       defaultScope: subtreeOnly ? 'subtree' : 'agent',
       agentCount: defaults.agentCount,
       botCount: defaults.botCount,
-      nonStoppedAgents: members
-        .filter((member) => member.status !== 'stopped')
-        .map((member) => ({ id: member.id, status: member.status })),
       scopes: subtreeOnly ? { subtree: subtreeOnly, agent: agentOnly } : { agent: agentOnly },
     });
   });
@@ -2977,6 +3128,9 @@ export async function agentRoutes(
       }
       if (result.error.code === 'agent.update_in_progress') {
         return reply.status(409).send(errorPayload('agent.update_in_progress', result.error.message, { updateId: result.error.updateId }));
+      }
+      if (result.error.code === 'agent.teardown_in_progress') {
+        return reply.status(409).send(errorPayload('agent.teardown_in_progress', result.error.message));
       }
       if (result.error.code === 'agent.model_selection_incomplete') {
         return reply.status(422).send(errorPayload(
@@ -3174,16 +3328,16 @@ export async function agentRoutes(
     return reply.send(agentDecisions);
   });
 
-  // Stop agent (active/paused/starting → stopped).
-  // Marks the agent and its active sessions as stopped. The worker's health monitor
-  // cleans up any in-memory runtime handles on the next check cycle.
+  // Shut down agent (active/paused/starting → stopped). Destructive: removes the container and clears the workspace.
+  // Kept on the /stop path because the creator route shares it. The user-facing Stop will reuse this path.
+  // The worker's health monitor cleans up any in-memory runtime handles on the next check cycle.
   app.post<{ Params: { id: string } }>('/agents/:id/stop', {
     config: { agentAccess: 'creator' },
     preHandler: requireDirectChildOfActingAgent(db),
   }, async (request, reply) => {
     const { id } = request.params;
 
-    const result = await stopAgent(db, id, request.userId, tradertonReadClient, tradertonReadTimeoutMs);
+    const result = await shutdownAgent(db, id, request.userId, tradertonReadClient, tradertonReadTimeoutMs);
     if (!result.ok) {
       if (result.error.code === 'agent.not_found') {
         return reply.status(404).send({ error: 'not_found' });
@@ -3417,8 +3571,8 @@ export async function agentRoutes(
   // An agent deletes one of its own direct children. Same rules as the user's delete of a lone agent: the
   // child must be stopped, its bots are torn down, and its trading profile is reconciled before the platform
   // rows go. A child that has children of its own is refused, because a creator cannot reach grandchildren;
-  // the user deletes that subtree. A running child is stopped first by the same stop the creator's stop uses,
-  // unless stopFirst=false, which refuses instead. The child-has-children check runs before any stop.
+  // the user deletes that subtree. A running child is shut down first by the same shutdown the creator's stop route uses,
+  // unless stopFirst=false, which refuses instead. The child-has-children check runs before any shutdown.
   app.delete<{ Params: { id: string; childId: string }; Querystring: { stopFirst?: string } }>('/agents/:id/children/:childId', {
     config: { agentAccess: 'self' },
     preHandler: [requireAgentKeyCaller, requireSelfAgentOrUser, requireDirectChildOfActingAgent(db, 'childId')],
@@ -3443,64 +3597,122 @@ export async function agentRoutes(
         { childCount: walk.members.length - 1 },
       ));
     }
-
-    let stopped = false;
-    if (walk.root.status !== 'stopped') {
-      if (!stopFirst) {
-        return reply.status(409).send(errorPayload(
-          'agent.child.running',
-          'child is running; stop it first or pass stopFirst: true',
-          { status: walk.root.status },
-        ));
-      }
-      const stop = await stopAgent(db, childId, ownerId, tradertonReadClient, tradertonReadTimeoutMs);
-      if (!stop.ok) {
-        return reply.status(500).send({ error: stop.error.code, message: stop.error.message });
-      }
-      // Same audit as the creator's own stop route, so a delete that stopped the child first leaves that trace.
-      await recordAgentAuditEvent(db, {
-        userId: ownerId,
-        actorType: 'agent',
-        actorId: actingAgentId,
-        action: 'agent.creator_stopped_child',
-        targetId: childId,
-      });
-      stopped = true;
+    // Without Redis, or without a removal timeout, the worker's answer cannot be awaited. The row would be purged unconfirmed.
+    if (!redisClient || runtimeRemovalTimeoutMs === undefined) {
+      return reply.status(503).send(runtimeNotRemovedBody([], [], [childId]));
     }
 
-    const torn = await tearDownAgentBots(ownerId, childId);
-    if (!torn.ok) {
-      if (torn.botsRemoved > 0) {
+    // Refused before any change. The claim is settled below before the response is sent: released on success or refusal, kept on a 5xx.
+    const claim = await beginTeardown(db, [childId], ownerId);
+    if (claim.kind === 'not_found') {
+      return reply.status(404).send({ error: 'not_found' });
+    }
+    if (claim.kind === 'in_progress') {
+      return reply.status(409).send(errorPayload('agent.teardown_in_progress', TEARDOWN_IN_PROGRESS_MESSAGE));
+    }
+    const teardownClaimedAt = claim.claimedAt;
+    // Set once the reconciliation commits a profile clear. From then on a refusal keeps the claim failed.
+    let profilesCleared = false;
+    const teardown = async (): Promise<DeleteOutcome> => {
+      // Runs after the claim, so these checks read the child as it is now. An update created before the claim is found
+      // here, and one attempted after it is refused by requestAgentUpdate under the same flag.
+      const updateId = await findActiveUpdateId(db, childId);
+      if (updateId) {
+        return { status: 409, body: errorPayload(
+          'agent.update_in_progress',
+          'An update is in progress for this child agent',
+          { updateId },
+        ) };
+      }
+      const current = await loadDeletionSubtree(db, ownerId, childId);
+      if (!current) {
+        return { status: 404, body: { error: 'not_found' } };
+      }
+      if (!stopFirst && current.root.status !== 'stopped') {
+        return { status: 409, body: errorPayload(
+          'agent.child.running',
+          'child is running; stop it first or pass stopFirst: true',
+          { status: current.root.status },
+        ) };
+      }
+
+      // Bots are torn down before the child is shut down, so a refused teardown leaves the child running.
+      const torn = await tearDownAgentBots(ownerId, childId);
+      if (!torn.ok) {
+        if (torn.botsRemoved > 0) {
+          await recordAgentAuditEvent(db, {
+            userId: ownerId,
+            actorType: 'agent',
+            actorId: actingAgentId,
+            action: 'agent.delete_failed',
+            targetId: childId,
+            detail: { scope: 'agent', step: torn.step, botCount: torn.botsRemoved },
+          });
+        }
+        return { status: torn.status, body: torn.body };
+      }
+
+      // Reconciles the child's trading profiles before Shutdown, in the same order as the user's delete.
+      const priorConnections = await loadActiveTradingProfileConnections(db, childId);
+      // Checked inside the reconciliation commit and in the purge transaction. The child must still be a lone agent with
+      // the trading connections reconciled above. After Shutdown it must also read stopped.
+      const assertChildUnchanged = async (reader: Database | DatabaseTransaction, afterShutdown: boolean): Promise<void> => {
+        const current = await loadDeletionSubtree(reader, ownerId, childId);
+        if (!current || current.members.length !== 1 || (afterShutdown && current.root.status !== 'stopped')) {
+          throw new DeletionRevalidationError('revalidate_subtree', childId);
+        }
+        if (JSON.stringify(await loadActiveTradingProfileConnections(reader, childId)) !== JSON.stringify(priorConnections)) {
+          throw new DeletionRevalidationError('revalidate_connections', childId);
+        }
+      };
+      try {
+        await stagedProfileReconciliationSaga.executeStaged({
+          ownerId,
+          actorId: childId,
+          localMutationId: crypto.randomUUID(),
+          preparePlannerInput: profileDeletionInput(ownerId, childId, priorConnections),
+          commitLocal: async (tx, markLocalCommitted) => {
+            await assertChildUnchanged(tx, false);
+            await markLocalCommitted();
+          },
+        });
+        profilesCleared = true;
+      } catch (error) {
+        if (error instanceof DeletionRevalidationError) {
+          return { status: boundaryUnconfiguredError.status, body: revalidationFailedBody(error, []) };
+        }
+        throw error;
+      }
+
+      // Shutdown of a child that is already stopped changes nothing and reports wasRunning=false.
+      const shutdown = await shutdownAgent(db, childId, ownerId, tradertonReadClient, tradertonReadTimeoutMs);
+      if (!shutdown.ok) {
+        const { error } = shutdown;
+        const params = error.code === 'agent.update_in_progress' ? { updateId: error.updateId } : undefined;
+        return { status: shutdownFailureStatus(error.code), body: errorPayload(error.code, error.message, params) };
+      }
+      const stopped = shutdown.data.wasRunning;
+      if (stopped) {
+        // Same audit as the creator's own stop route, so a delete that shut the child down first leaves that trace.
         await recordAgentAuditEvent(db, {
           userId: ownerId,
           actorType: 'agent',
           actorId: actingAgentId,
-          action: 'agent.delete_failed',
+          action: 'agent.creator_stopped_child',
           targetId: childId,
-          detail: { scope: 'agent', step: torn.step, botCount: torn.botsRemoved },
         });
       }
-      return reply.status(torn.status).send(torn.body);
-    }
+      const shutdownIds = stopped ? [childId] : [];
 
-    // Re-checked under the transaction: the child must still be a lone, stopped agent with the trading
-    // profile connections reconciled above. Anything else rolls the delete back.
-    const priorConnections = await loadActiveTradingProfileConnections(db, childId);
-    try {
-      await stagedProfileReconciliationSaga.executeStaged({
-        ownerId,
-        actorId: childId,
-        localMutationId: crypto.randomUUID(),
-        preparePlannerInput: profileDeletionInput(ownerId, childId, priorConnections),
-        commitLocal: async (tx: DatabaseTransaction, markLocalCommitted) => {
-          const current = await loadDeletionSubtree(tx, ownerId, childId);
-          if (!current || current.members.length !== 1 || current.root.status !== 'stopped') {
-            throw new DeletionRevalidationError('revalidate_subtree', childId);
-          }
-          const currentConnections = await loadActiveTradingProfileConnections(tx, childId);
-          if (JSON.stringify(currentConnections) !== JSON.stringify(priorConnections)) {
-            throw new DeletionRevalidationError('revalidate_connections', childId);
-          }
+      // Same gate as the user's delete: the runtime must be confirmed removed before the child's row is purged.
+      const { failed, unconfirmed } = await awaitRuntimeRemoval(redisClient, app.log, [childId], runtimeRemovalTimeoutMs);
+      if (failed.length > 0 || unconfirmed.length > 0) {
+        return { status: 503, body: runtimeNotRemovedBody(shutdownIds, failed, unconfirmed) };
+      }
+
+      try {
+        await db.transaction(async (tx) => {
+          await assertChildUnchanged(tx, true);
           await purgeAgentRows(tx, [childId]);
           await recordAgentAuditEvent(tx, {
             userId: ownerId,
@@ -3510,29 +3722,18 @@ export async function agentRoutes(
             targetId: childId,
             detail: { parentAgentId: id, botCount: torn.botsRemoved },
           });
-          await markLocalCommitted();
-          return { kind: 'ok' as const };
-        },
-      });
-    } catch (error) {
-      if (error instanceof DeletionRevalidationError) {
-        return reply.status(boundaryUnconfiguredError.status).send(errorPayload(
-          'agent.delete.revalidation_failed',
-          'The child agent changed while it was being deleted. Nothing was removed. Retry the delete.',
-          undefined,
-          { step: error.step, agentId: error.agentId },
-        ));
+        });
+      } catch (error) {
+        if (error instanceof DeletionRevalidationError) {
+          return { status: boundaryUnconfiguredError.status, body: revalidationFailedBody(error, shutdownIds) };
+        }
+        throw error;
       }
-      throw error;
-    }
 
-    // Best-effort container cleanup, as for the user's delete.
-    if (redisClient) {
-      redisClient.publish(`agent:cleanup:${childId}`, JSON.stringify({ agentId: childId })).catch((err: unknown) => {
-        app.log.warn({ err, agentId: childId }, 'Failed to publish agent cleanup signal to Redis');
-      });
-    }
-    return reply.send({ deleted: true, stopped });
+      return { status: 200, body: { deleted: true, stopped } };
+    };
+    const outcome = await settleTeardownAttempt(db, request.log, [childId], teardownClaimedAt, () => profilesCleared, teardown);
+    return reply.status(outcome.status).send(outcome.body);
   });
 
   // ─── GET /agents/:id/conversation-turn ────────────────────────────────────

@@ -139,6 +139,9 @@ async function buildApp(db: Db, options: BuildOptions): Promise<FastifyInstance>
     undefined,
     undefined,
     agentCreation,
+    undefined,
+    undefined,
+    5_000,
   );
   await agentInteractivityRoutes(app, db, options.redis, undefined, undefined, undefined, undefined, agentCreation);
   await app.ready();
@@ -231,6 +234,7 @@ async function childrenOf(db: Db, parentId: string) {
 describe.skipIf(SKIP)('agent audit events (integration)', () => {
   let db: Db;
   let redis: Redis;
+  let worker: Redis;
   const apps: FastifyInstance[] = [];
   const streamKeys: string[] = [];
 
@@ -240,14 +244,22 @@ describe.skipIf(SKIP)('agent audit events (integration)', () => {
     return app;
   }
 
-  beforeAll(() => {
+  beforeAll(async () => {
     db = createDatabase(process.env['DATABASE_URL']!);
     // Real Redis: the create and message rate limiters are Lua scripts.
     redis = new Redis();
+    // Stands in for the worker, so a delete's runtime removal is confirmed under the request's key.
+    worker = new Redis();
+    worker.on('pmessage', (_pattern: string, _channel: string, message: string) => {
+      const { agentId, requestId } = JSON.parse(message) as { agentId: string; requestId: string };
+      void redis.set(`agent:runtime-removal:${requestId}:${agentId}`, 'removed', 'EX', 60);
+    });
+    await worker.psubscribe('agent:cleanup:*');
   });
 
   afterAll(() => {
     redis.disconnect();
+    worker.disconnect();
   });
 
   beforeEach(async () => {

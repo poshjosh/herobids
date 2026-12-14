@@ -178,6 +178,15 @@ let insertedValues: Record<string, unknown>[] = [];
 let lastUpdateSet: Record<string, unknown> | undefined;
 let updateSets: Record<string, unknown>[] = [];
 
+/**
+ * A where() result that also answers .for('update'), the row-locking read the revoke commit makes on each agent.
+ * Accepts rows or a promise of rows. Wrapped arrays are copies, so the shared mock rows are not mutated.
+ */
+function withFor<T>(rows: T): T & { for: () => Promise<T> } {
+  const value = Array.isArray(rows) ? [...rows] : rows;
+  return Object.assign(Promise.resolve(value), { for: () => Promise.resolve(value) }) as never;
+}
+
 function buildMockDb() {
   lastInserted = undefined;
   insertedValues = [];
@@ -201,16 +210,16 @@ function buildMockDb() {
           }),
         }),
         where: vi.fn().mockImplementation(() => {
-          if (mockDbRows.length > 0) return mockDbRows;
+          if (mockDbRows.length > 0) return withFor(mockDbRows);
           if (insertedValues.length > 0) {
-            return [{
+            return withFor([{
               id: insertedValues[0]!['id'],
               ...insertedValues[0],
               assignedAgentCount: 0,
               referencingBotCount: 0,
-            }];
+            }]);
           }
-          return [];
+          return withFor([]);
         }),
       }),
     })),
@@ -596,6 +605,29 @@ describe('DELETE /connections/:id', () => {
     expect(res.json<{ error: string }>().error).toBe('connection.already_revoked');
   });
 
+  it('refuses the revoke with 409 while an affected agent holds a fresh teardown flag, and writes nothing', async () => {
+    const app = Fastify();
+    decorateWithAuth(app);
+    const db = buildMockDb();
+    await connectionRoutes(app, db);
+
+    db.select = vi.fn().mockImplementation(() => ({
+      from: vi.fn().mockImplementation(() => ({
+        innerJoin: vi.fn().mockReturnValue({
+          where: vi.fn().mockResolvedValue([
+            { agentId: 'agent-1', unifiedConfig: null, style: null, teardownStartedAt: new Date() },
+          ]),
+        }),
+        where: vi.fn().mockResolvedValue([{ id: CONNECTION_ROW.id, status: CONNECTION_ROW.status }]),
+      })),
+    }));
+
+    const res = await app.inject({ method: 'DELETE', url: '/connections/conn-1' });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.teardown_in_progress' });
+    expect(updateSets).toEqual([]);
+  });
+
   it('revokes a connection with multiple agent grants and flips all of them', async () => {
     // When a connection is assigned to 3 agents, revoke should update all 3
     // agent_connections rows to status='revoked'.
@@ -624,9 +656,9 @@ describe('DELETE /connections/:id', () => {
           selectCount++;
           if (selectCount === 1) {
             // conn lookup
-            return Promise.resolve([{ id: CONNECTION_ROW.id, status: CONNECTION_ROW.status }]);
+            return withFor([{ id: CONNECTION_ROW.id, status: CONNECTION_ROW.status }]);
           }
-          return Promise.resolve([{ id: `grant-${selectCount}`, userId: TEST_USER_ID, status: 'active' }]);
+          return withFor([{ id: `grant-${selectCount}`, userId: TEST_USER_ID, status: 'active' }]);
         }),
       })),
     }));
@@ -664,7 +696,7 @@ describe('DELETE /connections/:id', () => {
         }),
         where: vi.fn().mockImplementation(() => {
           selectCount++;
-          return Promise.resolve(selectCount === 1 ? [CONNECTION_ROW] : [{ id: `grant-${selectCount}`, userId: TEST_USER_ID, status: 'active' }]);
+          return withFor(selectCount === 1 ? [CONNECTION_ROW] : [{ id: `grant-${selectCount}`, userId: TEST_USER_ID, status: 'active' }]);
         }),
       }),
     }));
@@ -733,7 +765,7 @@ describe('DELETE /connections/:id', () => {
         }),
         where: vi.fn().mockImplementation(() => {
           selectCount++;
-          return Promise.resolve(selectCount === 1 ? [CONNECTION_ROW] : [{ id: `grant-${selectCount}`, userId: TEST_USER_ID, status: 'active' }]);
+          return withFor(selectCount === 1 ? [CONNECTION_ROW] : [{ id: `grant-${selectCount}`, userId: TEST_USER_ID, status: 'active' }]);
         }),
       }),
     }));
@@ -767,7 +799,7 @@ describe('DELETE /connections/:id', () => {
     db.select = vi.fn().mockImplementation(() => ({
       from: vi.fn().mockReturnValue({
         innerJoin: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue(affectedAgents) }),
-        where: vi.fn().mockResolvedValue([{ id: 'conn-1', userId: TEST_USER_ID, status: 'active' }]),
+        where: vi.fn().mockImplementation(() => withFor([{ id: 'conn-1', userId: TEST_USER_ID, status: 'active' }])),
       }),
     }));
     let localUpdateCount = 0;
@@ -833,7 +865,7 @@ describe('DELETE /connections/:id', () => {
     db.select = vi.fn().mockImplementation(() => ({
       from: vi.fn().mockReturnValue({
         innerJoin: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue(affectedAgents) }),
-        where: vi.fn().mockResolvedValue([{ id: 'conn-1', userId: TEST_USER_ID, status: 'active' }]),
+        where: vi.fn().mockImplementation(() => withFor([{ id: 'conn-1', userId: TEST_USER_ID, status: 'active' }])),
       }),
     }));
     db.update = vi.fn().mockReturnValue({
@@ -906,10 +938,10 @@ describe('DELETE /connections/:id', () => {
         where: vi.fn().mockImplementation(() => {
           selectCount++;
           if (selectCount === 1) {
-            return Promise.resolve([{ id: CONNECTION_ROW.id, status: CONNECTION_ROW.status }]);
+            return withFor([{ id: CONNECTION_ROW.id, status: CONNECTION_ROW.status }]);
           }
           // affectedAgents query — no agents
-          return Promise.resolve([]);
+          return withFor([]);
         }),
       })),
     }));
@@ -963,6 +995,7 @@ describe('DELETE /connections/:id', () => {
     const selectSequence: unknown[][] = [
       [{ id: CONNECTION_ROW.id, status: CONNECTION_ROW.status }],
       [{ agentId: 'agent-1' }],
+      [{ teardownStartedAt: null }], // the commit's row lock on the agent: not claimed
       [{ id: 'conn-1', userId: TEST_USER_ID, status: 'active' }],
       [{ id: 'grant-1' }],
       [{
@@ -987,7 +1020,7 @@ describe('DELETE /connections/:id', () => {
         chain.innerJoin = vi.fn().mockImplementation(() => chain);
         chain.leftJoin = vi.fn().mockImplementation(() => chain);
         chain.groupBy = vi.fn().mockImplementation(() => chain);
-        chain.where = vi.fn().mockImplementation(() => Promise.resolve(selectSequence[callIdx++] ?? []));
+        chain.where = vi.fn().mockImplementation(() => withFor(selectSequence[callIdx++] ?? []));
         return chain;
       }),
       insert: vi.fn().mockReturnValue({ values: vi.fn().mockResolvedValue(undefined) }),

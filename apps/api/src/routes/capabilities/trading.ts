@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { eq, and, asc, inArray } from 'drizzle-orm';
 import type { Database } from '@herobids/db';
-import { deriveReadiness } from '@herobids/db';
+import { deriveReadiness, isTeardownInProgress, TEARDOWN_IN_PROGRESS_MESSAGE } from '@herobids/db';
 import type { RuntimeAssignmentRow } from '@herobids/db';
 import {
   agents,
@@ -21,7 +21,7 @@ import {
   findActiveUpdateId,
   pauseAgent,
   resumeAgent,
-  stopAgent,
+  shutdownAgent,
   type AgentLifecycleError,
 } from '../../services/agent-lifecycle-service.js';
 import {
@@ -270,6 +270,8 @@ function sendLifecycleError(reply: FastifyReply, error: AgentLifecycleError) {
       return reply.status(404).send({ error: 'agent.not_found' });
     case 'agent.update_in_progress':
       return reply.status(409).send(errorPayload(error.code, error.message, { updateId: error.updateId }));
+    case 'agent.teardown_in_progress':
+      return reply.status(409).send(errorPayload(error.code, error.message));
     default:
       return reply.status(500).send({ error: error.code, message: error.message });
   }
@@ -1474,12 +1476,15 @@ export async function tradingCapabilityRoutes(
           // Lock the row, then read the update guard and the status under the lock (D7): an update can neither
           // be created between the check and the claim, nor be missed because `agent` was read earlier.
           const [locked] = await tx
-            .select({ status: agents.status })
+            .select({ status: agents.status, teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt })
             .from(agents)
             .where(and(eq(agents.id, agentId), eq(agents.userId, request.userId)))
             .for('update');
           if (!locked) {
             return { kind: 'not_found' as const };
+          }
+          if (isTeardownInProgress(locked.teardownStartedAt, locked.teardownFailedAt)) {
+            return { kind: 'teardown_in_progress' as const };
           }
 
           const activeUpdateId = await findActiveUpdateId(tx, agentId);
@@ -1532,6 +1537,10 @@ export async function tradingCapabilityRoutes(
           });
         }
 
+        if (result.kind === 'teardown_in_progress') {
+          return sendLifecycleError(reply, { code: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
+        }
+
         if (result.kind === 'not_stopped') {
           return reply.status(409).send({ error: 'agent.not_stopped', message: 'Agent is not stopped' });
         }
@@ -1540,7 +1549,7 @@ export async function tradingCapabilityRoutes(
       }
 
       if (action === 'stop') {
-        const stopped = await stopAgent(db, agentId, request.userId, tradertonReadClient, tradertonReadTimeoutMs);
+        const stopped = await shutdownAgent(db, agentId, request.userId, tradertonReadClient, tradertonReadTimeoutMs);
         if (!stopped.ok) return sendLifecycleError(reply, stopped.error);
 
         return reply.send({ action: 'stop', agentId, status: 'stopped' });

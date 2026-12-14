@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useIntl } from 'react-intl';
-import { agents as agentsApi, type Agent, type AgentDeleteScope } from '../../lib/api-client.js';
+import { agents as agentsApi, ApiError, type Agent, type AgentDeleteAgentRef, type AgentDeleteScope } from '../../lib/api-client.js';
 import { Modal, Button, LoadingRows, ErrorBanner } from '../../lib/ui.js';
 import { localizeApiError } from '../../lib/localize-api-error.js';
 import { resolveAgentDeleteDialogState } from './agent-delete-dialog.js';
@@ -31,9 +31,12 @@ export function AgentDeleteDialog({ agentId, onClose, onDeleted }: AgentDeleteDi
   });
 
   const preview = previewQuery.data;
+  const deleteWarning = deleteMutation.error instanceof ApiError ? deleteMutation.error.warning : undefined;
   const state = preview ? resolveAgentDeleteDialogState(preview, selectedScope) : null;
   const cachedAgents = qc.getQueryData<Agent[]>(['agents']) ?? [];
   const nameForAgent = (id: string) => cachedAgents.find((agent) => agent.id === id)?.name ?? id;
+  const formatAgentList = (agentRefs: AgentDeleteAgentRef[]) =>
+    agentRefs.map((agent) => `${nameForAgent(agent.id)} (${agent.status})`).join(', ');
 
   return (
     <Modal title={intl.formatMessage({ id: 'agents.delete.title' })} onClose={onClose} closeOnBackdropClick={false}>
@@ -45,6 +48,7 @@ export function AgentDeleteDialog({ agentId, onClose, onDeleted }: AgentDeleteDi
         {deleteMutation.isError && (
           <ErrorBanner message={localizeApiError(intl, deleteMutation.error, 'common.errorTitle')} />
         )}
+        {deleteWarning && <ErrorBanner message={intl.formatMessage({ id: deleteWarning })} />}
 
         {state && (
           <>
@@ -72,15 +76,20 @@ export function AgentDeleteDialog({ agentId, onClose, onDeleted }: AgentDeleteDi
               {intl.formatMessage({ id: 'agents.delete.counts' }, { agentCount: state.agentCount, botCount: state.botCount })}
             </div>
 
-            {state.nonStoppedAgents.length > 0 && (
+            {state.shutdownAgents.length > 0 && (
+              <div style={{ fontSize: '0.875rem', color: 'var(--color-text-secondary)', lineHeight: '1.5' }}>
+                {intl.formatMessage(
+                  { id: 'agents.delete.shutdownWarning' },
+                  { agents: formatAgentList(state.shutdownAgents) },
+                )}
+              </div>
+            )}
+
+            {state.blockingAgents.length > 0 && (
               <ErrorBanner
                 message={intl.formatMessage(
                   { id: 'agents.delete.blocked' },
-                  {
-                    agents: state.nonStoppedAgents
-                      .map((agent) => `${nameForAgent(agent.id)} (${agent.status})`)
-                      .join(', '),
-                  },
+                  { agents: formatAgentList(state.blockingAgents) },
                 )}
               />
             )}

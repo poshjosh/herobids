@@ -23,6 +23,10 @@ export const agents = pgTable('agents', {
   status: text('status').notNull().default('stopped'),
   /** Pause state detail (reason, requested_by, paused_at) */
   pauseState: jsonb('pause_state').$type<{ reason: string; requestedBy: string; pausedAt: string } | null>(),
+  /** When the running Shutdown or Delete began; null when none. Start, Edit, Update and a second Delete are refused with 409 while it is fresh. */
+  teardownStartedAt: timestamp('teardown_started_at', { withTimezone: true }),
+  /** Set when a Shutdown or Delete attempt fails with a 5xx. Holds the agent until a Delete retry takes it over. */
+  teardownFailedAt: timestamp('teardown_failed_at', { withTimezone: true }),
   /** Tool policy grants for this agent (per-capability overrides) */
   toolPolicy: jsonb('tool_policy').$type<Record<string, unknown>>(),
   /** Model/LLM configuration policy */

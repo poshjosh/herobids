@@ -26,10 +26,10 @@ function chainOf(rows: unknown[]) {
  * Fake database for the action route. Reads are routed by table, so the update guard sees an active update
  * only when asked to, and every write is recorded.
  */
-function buildDb(options: { agentStatus: string; activeUpdate: boolean }) {
+function buildDb(options: { agentStatus: string; activeUpdate: boolean; teardownStartedAt?: Date | null }) {
   const updateSets: Array<Record<string, unknown>> = [];
   const insertedValues: unknown[] = [];
-  const agentRow = { id: AGENT_ID, userId: USER_ID, status: options.agentStatus, blueprintId: null };
+  const agentRow = { id: AGENT_ID, userId: USER_ID, status: options.agentStatus, blueprintId: null, teardownStartedAt: options.teardownStartedAt ?? null };
   const rowsFor = (table: unknown): unknown[] => {
     if (table === agents) return [agentRow];
     if (table === agentUpdates) return options.activeUpdate ? [{ id: 'update-1' }] : [];
@@ -58,7 +58,7 @@ function buildDb(options: { agentStatus: string; activeUpdate: boolean }) {
 }
 
 async function post(
-  options: { agentStatus: string; activeUpdate: boolean },
+  options: { agentStatus: string; activeUpdate: boolean; teardownStartedAt?: Date | null },
   action: string,
   body?: Record<string, unknown>,
 ) {
@@ -90,6 +90,22 @@ describe('trading capability lifecycle actions and the update guard', () => {
     expect(res.json()).toMatchObject({ error: 'agent.update_in_progress', params: { updateId: 'update-1' } });
     expect(updateSets).toEqual([]);
     expect(insertedValues).toEqual([]);
+  });
+
+  it('refuses start with 409 agent.teardown_in_progress while a Shutdown or Delete runs, and writes nothing', async () => {
+    const { res, updateSets, insertedValues } = await post({ agentStatus: 'stopped', activeUpdate: false, teardownStartedAt: new Date() }, 'start');
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.teardown_in_progress' });
+    expect(updateSets).toEqual([]);
+    expect(insertedValues).toEqual([]);
+  });
+
+  it('starts a stopped agent whose teardown flag is older than the stale window', async () => {
+    const { res, updateSets } = await post({ agentStatus: 'stopped', activeUpdate: false, teardownStartedAt: new Date(Date.now() - 11 * 60_000) }, 'start');
+
+    expect(res.statusCode).toBe(202);
+    expect(updateSets).toContainEqual(expect.objectContaining({ status: 'starting' }));
   });
 
   it('starts a stopped agent when no update is active, keeping the 202 response shape', async () => {

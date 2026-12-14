@@ -18,7 +18,10 @@ function buildDb(selectResults: Array<Record<string, unknown>[]>): Database {
     transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => callback(db)),
     select: vi.fn(() => ({
       from: vi.fn(() => ({
-        where: vi.fn(() => Promise.resolve(selectResults[selectIndex++] ?? [])),
+        where: vi.fn(() => {
+          const rows = selectResults[selectIndex++] ?? [];
+          return Object.assign(Promise.resolve(rows), { for: vi.fn(() => Promise.resolve(rows)) });
+        }),
       })),
     })),
     insert: vi.fn(() => ({ values: vi.fn().mockResolvedValue(undefined) })),
@@ -135,6 +138,23 @@ describe('agent connection configuration reconciliation', () => {
     await expect(grantConnection(db, 'agent-1', 'connection-new', 'user-1', saga)).resolves.toMatchObject({ ok: true });
     expect(prepared).toBe(true);
     expect(db.transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a grant or revoke while a teardown flag is fresh, before the status check, and writes nothing', async () => {
+    const tearingDown = { ...agent, status: 'active', teardownStartedAt: new Date() };
+    const db = buildDb([[tearingDown], [tearingDown]]);
+    const saga = buildStagedSaga(db);
+
+    await expect(grantConnection(db, 'agent-1', 'connection-new', 'user-1', saga)).resolves.toMatchObject({
+      ok: false, error: { code: 'agent.teardown_in_progress' },
+    });
+    await expect(revokeConnection(db, 'agent-1', 'connection-current', 'user-1', saga)).resolves.toMatchObject({
+      ok: false, error: { code: 'agent.teardown_in_progress' },
+    });
+    expect(db.transaction).not.toHaveBeenCalled();
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.update).not.toHaveBeenCalled();
+    expect(loadActiveTradingProfileConnections).not.toHaveBeenCalled();
   });
 
   it('granting a connection sends the agent\'s scan config', async () => {

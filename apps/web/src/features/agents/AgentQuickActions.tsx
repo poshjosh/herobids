@@ -3,8 +3,8 @@ import { useIntl } from 'react-intl';
 import { useNavigate } from 'react-router';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { agents as agentsApi } from '../../lib/api-client.js';
-import { canPauseAgent, canStopAgent } from './agent-display.js';
-import { EditIcon, PauseIcon, PlayIcon, SettingsIcon, StopIcon, UpdateIcon } from './AgentActionIcons.js';
+import { canPauseAgent } from './agent-display.js';
+import { EditIcon, PauseIcon, PlayIcon, SettingsIcon, UpdateIcon } from './AgentActionIcons.js';
 import { AgentUpdateDialog } from './AgentUpdateDialog.js';
 import { updateActionLabelId } from './agent-update.js';
 import { useAgentUpdate } from './useAgentUpdate.js';
@@ -55,11 +55,6 @@ export function AgentQuickActions({ agentId, status }: AgentQuickActionsProps) {
     onSuccess: invalidateAgent,
   });
 
-  const stopMutation = useMutation({
-    mutationFn: () => agentsApi.stop(agentId),
-    onSuccess: invalidateAgent,
-  });
-
   // A row reads the update status only when the user asks, so a list of agents does not make a request per row.
   const agentUpdate = useAgentUpdate(agentId, { agentStatus: status, checkOnMount: false });
   const [updateOpen, setUpdateOpen] = useState(false);
@@ -67,8 +62,7 @@ export function AgentQuickActions({ agentId, status }: AgentQuickActionsProps) {
   const canStart = status === 'stopped' || status === 'crashed';
   const canPause = canPauseAgent(status);
   const canResume = status === 'paused';
-  const canStop = canStopAgent(status);
-  const anyActionPending = startMutation.isPending || pauseMutation.isPending || resumeMutation.isPending || stopMutation.isPending;
+  const anyActionPending = startMutation.isPending || pauseMutation.isPending || resumeMutation.isPending;
 
   // Stops the click from reaching a parent that opens the agent.
   const handleAction = (e: MouseEvent, fn: () => void) => {
@@ -137,19 +131,6 @@ export function AgentQuickActions({ agentId, status }: AgentQuickActionsProps) {
           onClick={(e) => handleAction(e, () => setUpdateOpen(true))}
         >
           <UpdateIcon />
-        </button>
-      )}
-
-      {canStop && (
-        <button
-          type="button"
-          style={{ ...ICON_BUTTON_STYLE, color: 'var(--color-danger)', borderColor: 'var(--color-danger)' }}
-          title={intl.formatMessage({ id: 'agents.detail.stopTooltip' })}
-          aria-label={intl.formatMessage({ id: 'agents.detail.stop' })}
-          disabled={anyActionPending}
-          onClick={(e) => handleAction(e, () => stopMutation.mutate())}
-        >
-          <StopIcon />
         </button>
       )}
       {updateOpen && (

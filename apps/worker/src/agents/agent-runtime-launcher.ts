@@ -755,15 +755,18 @@ export class AgentRuntimeLauncher {
    * Stop and remove every runtime of an agent by agentId alone — no session handle required.
    * Used when the agent has been deleted and its sessions (and stored runtime refs) are gone
    * (e.g. Redis-triggered cleanup after API DELETE /agents/:id). The port finds the runtimes
-   * itself: the canonical one and any update candidate, whatever its name.
+   * itself: the canonical one and any update candidate, whatever its name. Returns true only when
+   * every runtime was removed; the caller reports that back to the API.
    */
-  async stopByAgentId(agentId: string): Promise<void> {
+  async stopByAgentId(agentId: string): Promise<boolean> {
     const result = await this.port.removeAgentRuntimes(agentId);
     if (!result.ok) {
       // The message is not retried. Only the Nomad candidate-job sweep reclaims a missed one later (the agent row is gone).
       // A canonical Nomad job or a Docker container left here stays until an operator removes it.
       logger.error({ error: result.error, agentId }, 'Failed to remove all runtimes by agentId');
+      return false;
     }
+    return true;
   }
 
   /**
@@ -884,5 +887,23 @@ export class AgentRuntimeLauncher {
   getActiveRuntimes(): LauncherRuntimeHandle[] {
     return [...this.runtimes.values()];
   }
+}
+
+/**
+ * Answers the API's Delete for one agent's runtime removal. A removal that throws is answered 'failed' at once, so the
+ * API does not wait out its removal timeout. Errors go to onError and are not rethrown.
+ */
+export async function answerRuntimeRemoval(input: {
+  stopRuntimes: () => Promise<boolean>;
+  writeAnswer: (outcome: 'removed' | 'failed') => Promise<unknown>;
+  onError: (err: unknown) => void;
+}): Promise<void> {
+  let outcome: 'removed' | 'failed' = 'failed';
+  try {
+    outcome = (await input.stopRuntimes()) ? 'removed' : 'failed';
+  } catch (err) {
+    input.onError(err);
+  }
+  await input.writeAnswer(outcome).catch(input.onError);
 }
 

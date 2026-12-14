@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { and, eq, sql } from 'drizzle-orm';
 import crypto from 'node:crypto';
+import { Redis } from 'ioredis';
 import {
   createDatabase,
   users,
@@ -9,6 +10,7 @@ import {
   agents,
   agentAuditEvents,
   agentRuntimeSessions,
+  agentUpdates,
   generateAgentApiKey,
 } from '@herobids/db';
 import type { AuthConfig, PlansConfig } from '@herobids/domain';
@@ -98,7 +100,7 @@ class NoBotsBoundary extends ExternalBackendClient {
   }
 }
 
-async function buildApp(db: Db): Promise<FastifyInstance> {
+async function buildApp(db: Db, redis?: Redis, runtimeRemovalTimeoutMs?: number): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   await authPlugin(app, { config: makeAuthConfig(), db });
   await agentRoutes(
@@ -107,13 +109,16 @@ async function buildApp(db: Db): Promise<FastifyInstance> {
     makePlansConfig(),
     undefined,
     undefined,
-    undefined,
+    redis,
     { provider: 'openai' },
     new NoBotsBoundary(),
     undefined,
     undefined,
     undefined,
     AgentCreationConfigSchema.parse({}),
+    undefined,
+    undefined,
+    runtimeRemovalTimeoutMs,
   );
   await app.ready();
   return app;
@@ -206,20 +211,32 @@ async function rowExists(db: Db, agentId: string): Promise<boolean> {
 
 describe.skipIf(SKIP)('agent children management routes (integration)', () => {
   let db: Db;
+  let redis: Redis;
+  let worker: Redis;
   const apps: FastifyInstance[] = [];
 
-  async function appWith(): Promise<FastifyInstance> {
-    const app = await buildApp(db);
+  // Stands in for the worker: each agent:cleanup signal is answered as removed, under the request's key.
+  async function appWith(answerer: Redis = redis, runtimeRemovalTimeoutMs = 5_000): Promise<FastifyInstance> {
+    const app = await buildApp(db, answerer, runtimeRemovalTimeoutMs);
     apps.push(app);
     return app;
   }
 
-  beforeAll(() => {
+  beforeAll(async () => {
     db = createDatabase(process.env['DATABASE_URL']!);
+    redis = new Redis();
+    worker = new Redis();
+    worker.on('pmessage', (_pattern: string, _channel: string, message: string) => {
+      const { agentId, requestId } = JSON.parse(message) as { agentId: string; requestId: string };
+      void redis.set(`agent:runtime-removal:${requestId}:${agentId}`, 'removed', 'EX', 60);
+    });
+    await worker.psubscribe('agent:cleanup:*');
   });
 
   afterAll(async () => {
     await db.execute(sql`TRUNCATE conversations, agent_runtime_sessions, agents, sessions, users CASCADE`);
+    redis.disconnect();
+    worker.disconnect();
   });
 
   beforeEach(async () => {
@@ -297,6 +314,23 @@ describe.skipIf(SKIP)('agent children management routes (integration)', () => {
     expect(audits[0]).toMatchObject({ actorType: 'agent', actorId: tree.creator.agentId, targetId: tree.child.agentId });
   });
 
+  it('refuses to delete a child whose removal the worker does not confirm, and keeps its row', async () => {
+    const tree = await seedTree();
+    await removeGrandchild(db, tree.grandchild.agentId);
+    const unconfirmed = {
+      del: async () => 1,
+      publish: async () => 1,
+      mget: async (...keys: string[]) => keys.map(() => null),
+    } as unknown as Redis;
+    const app = await appWith(unconfirmed, 50);
+
+    const res = await keyed(app, 'DELETE', `/agents/${tree.creator.agentId}/children/${tree.child.agentId}`, tree.creator.rawKey);
+
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ error: 'agent.delete.runtime_not_removed', shutdown: [], unconfirmed: [tree.child.agentId] });
+    expect(await rowExists(db, tree.child.agentId)).toBe(true);
+  });
+
   it('stops a running child first by default, then deletes it, and audits the stop and the delete', async () => {
     const tree = await seedTree();
     await removeGrandchild(db, tree.grandchild.agentId);
@@ -349,6 +383,25 @@ describe.skipIf(SKIP)('agent children management routes (integration)', () => {
     expect(await rowExists(db, tree.grandchild.agentId)).toBe(true);
     const [row] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, tree.child.agentId));
     expect(row?.status).toBe('active');
+  });
+
+  it('refuses a running child with an update in progress before any teardown, and keeps it running', async () => {
+    const tree = await seedTree();
+    await removeGrandchild(db, tree.grandchild.agentId);
+    await db.update(agents).set({ status: 'active' }).where(eq(agents.id, tree.child.agentId));
+    await db.insert(agentUpdates).values({ id: 'update-child', agentId: tree.child.agentId, state: 'transferring' });
+    const invoke = vi.spyOn(NoBotsBoundary.prototype, 'invoke');
+    const app = await appWith();
+
+    const res = await keyed(app, 'DELETE', `/agents/${tree.creator.agentId}/children/${tree.child.agentId}`, tree.creator.rawKey);
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.update_in_progress', params: { updateId: 'update-child' } });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(await rowExists(db, tree.child.agentId)).toBe(true);
+    const [row] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, tree.child.agentId));
+    expect(row?.status).toBe('active');
+    invoke.mockRestore();
   });
 
   it('refuses a stopFirst value that is neither true nor false', async () => {

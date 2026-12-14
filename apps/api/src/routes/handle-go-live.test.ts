@@ -31,7 +31,7 @@ vi.mock('../services/agent-lifecycle-service.js', () => ({
   startAgent: vi.fn(),
   pauseAgent: vi.fn(),
   resumeAgent: vi.fn(),
-  stopAgent: vi.fn(),
+  shutdownAgent: vi.fn(),
 }));
 
 vi.mock('../services/agent-go-live-service.js', () => ({

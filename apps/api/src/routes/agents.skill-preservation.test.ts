@@ -16,7 +16,7 @@ function decorateWithAuth(app: ReturnType<typeof Fastify>, userId = TEST_USER_ID
 
 function makeChain(value: unknown[]) {
   const chain: Record<string, unknown> = {};
-  for (const method of ['from', 'where', 'orderBy', 'limit', 'innerJoin']) {
+  for (const method of ['from', 'where', 'orderBy', 'limit', 'innerJoin', 'for']) {
     chain[method] = vi.fn(() => chain);
   }
   (chain as { then: unknown }).then = (

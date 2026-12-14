@@ -39,7 +39,41 @@ export type AgentConfigError =
   | { code: 'connection.not_owned'; message: string }
   | { code: 'connection.not_active'; message: string }
   | { code: 'agent.not_stopped'; message: string; currentStatus: string }
+  | { code: 'agent.teardown_in_progress'; message: string }
   | { code: 'config.internal_error'; message: string };
+
+export const TEARDOWN_IN_PROGRESS_MESSAGE = 'This agent is being shut down or deleted. Wait for it to finish, then try again.';
+
+// A Shutdown or Delete that dies before it clears its flag (for example when the API crashes) must not lock the agent
+// for good. A live claim older than this window stops blocking, and a new Delete may claim it.
+export const TEARDOWN_STALE_AFTER_MS = 10 * 60 * 1000;
+
+/**
+ * True while a Shutdown or Delete holds the agent. A failed Delete holds it without expiry, because the agent may still
+ * have its Traderton trading profile cleared. Only a fresh claim expires after TEARDOWN_STALE_AFTER_MS.
+ */
+export function isTeardownInProgress(teardownStartedAt: Date | null, teardownFailedAt: Date | null): boolean {
+  if (teardownFailedAt != null) return true;
+  return teardownStartedAt != null && Date.now() - teardownStartedAt.getTime() < TEARDOWN_STALE_AFTER_MS;
+}
+
+/** A write commit refused because a Shutdown or Delete holds the agent. Thrown inside the commit, so the commit rolls back. */
+export class AgentTeardownInProgressError extends Error {
+  constructor() {
+    super(TEARDOWN_IN_PROGRESS_MESSAGE);
+  }
+}
+
+/**
+ * Locks the agent row and refuses the write while a Shutdown or Delete holds it. Call it first in a commit. A claim that
+ * lands mid-commit waits for the lock, and a commit that starts after the claim reads the flag and is refused.
+ */
+export async function assertNoTeardownInProgress(tx: DatabaseTransaction, agentId: string): Promise<void> {
+  const [agent] = await tx.select({ teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt }).from(agents)
+    .where(eq(agents.id, agentId))
+    .for('update');
+  if (agent && isTeardownInProgress(agent.teardownStartedAt, agent.teardownFailedAt)) throw new AgentTeardownInProgressError();
+}
 
 type PreparedConnectionChange = {
   kind: 'ready';
@@ -55,6 +89,8 @@ type PreparedConnectionChange = {
   changes: TradingProfileChanges;
 } | {
   kind: 'agent_not_found' | 'agent_not_owned' | 'connection_not_found' | 'connection_not_owned';
+} | {
+  kind: 'teardown_in_progress';
 } | {
   kind: 'agent_not_stopped';
   currentStatus: string;
@@ -77,9 +113,13 @@ async function prepareConnectionChange(
     status: agents.status,
     unifiedConfig: agents.unifiedConfig,
     style: agents.style,
+    teardownStartedAt: agents.teardownStartedAt,
+    teardownFailedAt: agents.teardownFailedAt,
   }).from(agents).where(eq(agents.id, agentId));
   if (!agent) return { kind: 'agent_not_found' };
   if (agent.userId !== userId) return { kind: 'agent_not_owned' };
+  // Checked before the status: a Shutdown in progress leaves the agent active, and the caller should hear why.
+  if (isTeardownInProgress(agent.teardownStartedAt, agent.teardownFailedAt)) return { kind: 'teardown_in_progress' };
   if (!allowRunning && agent.status !== 'stopped') return { kind: 'agent_not_stopped', currentStatus: agent.status };
 
   const [connection] = await db.select({
@@ -121,11 +161,13 @@ async function revalidateConnectionChange(
   operation: 'grant' | 'revoke',
   allowRunning = false,
 ): Promise<void> {
-  const [agent] = await tx.select({ userId: agents.userId, status: agents.status }).from(agents)
-    .where(eq(agents.id, prepared.actorId));
+  const [agent] = await tx.select({ userId: agents.userId, status: agents.status, teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt }).from(agents)
+    .where(eq(agents.id, prepared.actorId))
+    .for('update');
   if (!agent || agent.userId !== prepared.connection.userId || (!allowRunning && agent.status !== 'stopped')) {
     throw new Error('agent changed before connection mutation could be committed');
   }
+  if (isTeardownInProgress(agent.teardownStartedAt, agent.teardownFailedAt)) throw new AgentTeardownInProgressError();
   const [connection] = await tx.select({ userId: connections.userId, status: connections.status }).from(connections)
     .where(eq(connections.id, prepared.connection.id));
   if (!connection || connection.userId !== prepared.connection.userId || (operation === 'grant' && connection.status !== 'active')) {
@@ -149,6 +191,7 @@ function grantError(prepared: Exclude<PreparedConnectionChange, { kind: 'ready' 
   switch (prepared.kind) {
     case 'agent_not_found': return err({ code: 'agent.not_found', message: 'Agent not found' });
     case 'agent_not_owned': return err({ code: 'agent.not_owned', message: 'You do not own this agent' });
+    case 'teardown_in_progress': return err({ code: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
     case 'agent_not_stopped': return err({ code: 'agent.not_stopped', message: 'Agent must be stopped before modifying connections', currentStatus: prepared.currentStatus });
     case 'connection_not_found': return err({ code: 'connection.not_found', message: `Connection ${connectionId} does not exist` });
     case 'connection_not_owned': return err({ code: 'connection.not_owned', message: `Connection ${connectionId} does not belong to you` });
@@ -239,6 +282,7 @@ export async function grantConnection(
     await executeGrantSaga(agentId, connectionId, userId, profileReconciliationSaga, prepared, false);
     return ok({ granted: true });
   } catch (cause) {
+    if (cause instanceof AgentTeardownInProgressError) return err({ code: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
     return err({
       code: 'config.internal_error',
       message: cause instanceof Error ? cause.message : 'Unexpected error granting connection',
@@ -282,6 +326,7 @@ export async function grantConnectionToRunningAgent(
 
     return ok({ granted: true });
   } catch (cause) {
+    if (cause instanceof AgentTeardownInProgressError) return err({ code: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
     return err({
       code: 'config.internal_error',
       message: cause instanceof Error ? cause.message : 'Unexpected error granting connection',
@@ -337,6 +382,7 @@ export async function revokeConnection(
 
     return ok({ revoked: true });
   } catch (cause) {
+    if (cause instanceof AgentTeardownInProgressError) return err({ code: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
     return err({
       code: 'config.internal_error',
       message: cause instanceof Error ? cause.message : 'Unexpected error revoking connection',

@@ -687,6 +687,20 @@
       "when": 1796389221876,
       "tag": "0097_loose_tempest",
       "breakpoints": true
+    },
+    {
+      "idx": 98,
+      "version": "7",
+      "when": 1797080977631,
+      "tag": "0098_agent_teardown_started_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "7",
+      "when": 1797093022283,
+      "tag": "0099_agent_teardown_failed_at",
+      "breakpoints": true
     }
   ]
 }

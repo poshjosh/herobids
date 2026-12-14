@@ -98,6 +98,7 @@ export class ApiError extends Error {
     public readonly params?: Record<string, unknown>,
     public readonly details?: ApiErrorDetail[],
     public readonly correlationId?: string,
+    public readonly warning?: string,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -147,6 +148,7 @@ async function requestAgainstBase<T>(baseUrl: string, path: string, init?: Reque
     let params: Record<string, unknown> | undefined;
     let details: ApiErrorDetail[] | undefined;
     let correlationId: string | undefined;
+    let warning: string | undefined;
     try {
       const body = await res.json() as {
         error?: string;
@@ -154,10 +156,12 @@ async function requestAgainstBase<T>(baseUrl: string, path: string, init?: Reque
         params?: Record<string, unknown>;
         details?: Array<{ path?: Array<string | number>; message?: string }>;
         correlationId?: string;
+        warning?: string;
       };
       code = body.error ?? code;
       params = body.params;
       correlationId = body.correlationId;
+      warning = body.warning;
       if (Array.isArray(body.details) && body.details.length > 0) {
         // API validation errors return structured issues — preserve path so the
         // localizer can surface `field: message`.
@@ -179,7 +183,7 @@ async function requestAgainstBase<T>(baseUrl: string, path: string, init?: Reque
     } catch {
       // non-JSON error response
     }
-    throw new ApiError(res.status, code, message, params, details, correlationId);
+    throw new ApiError(res.status, code, message, params, details, correlationId, warning);
   }
 
   // 204 No Content
@@ -1385,13 +1389,26 @@ export interface AgentDeleteResult {
   botCount: number;
 }
 
+export interface AgentDeleteAgentRef {
+  id: string;
+  status: string;
+}
+
+export interface AgentDeleteScopeCounts {
+  agentCount: number;
+  botCount: number;
+  /** Deleted agents that are not stopped. Delete shuts them down first. */
+  shutdownAgents: AgentDeleteAgentRef[];
+  /** Agents kept by this scope that are not stopped. Delete is refused until this is empty. */
+  blockingAgents: AgentDeleteAgentRef[];
+}
+
 export interface AgentDeletePreview {
   availableScopes: AgentDeleteScope[];
   defaultScope: AgentDeleteScope;
   agentCount: number;
   botCount: number;
-  nonStoppedAgents: Array<{ id: string; status: string }>;
-  scopes: Partial<Record<AgentDeleteScope, { agentCount: number; botCount: number }>>;
+  scopes: Partial<Record<AgentDeleteScope, AgentDeleteScopeCounts>>;
 }
 
 export interface AgentChildAllowance {
@@ -1504,8 +1521,6 @@ export const agents = {
     request<void>(`/agents/${agentId}/documents/${documentId}`, { method: 'DELETE' }),
   start: (id: string) =>
     request<{ status: string; sessionId: string }>(`/agents/${id}/start`, { method: 'POST' }),
-  stop: (id: string) =>
-    request<{ status: string }>(`/agents/${id}/stop`, { method: 'POST' }),
   pause: (id: string, reason: string) =>
     request<{ status: string }>(`/agents/${id}/pause`, { method: 'POST', body: JSON.stringify({ reason }) }),
   resume: (id: string) =>

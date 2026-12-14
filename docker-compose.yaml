@@ -113,6 +113,9 @@ services:
       timeout: 5s
       retries: 5
     depends_on:
+      # Worker first on `up`, so a new API never waits on an old worker during a deploy.
+      worker:
+        condition: service_started
       migrate:
         condition: service_completed_successfully
       redis:

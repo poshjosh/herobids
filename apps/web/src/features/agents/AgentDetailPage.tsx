@@ -215,14 +215,6 @@ export function AgentDetails({ agentId }: { agentId: string }) {
     },
   });
 
-  const stopMutation = useMutation({
-    mutationFn: () => agentsApi.stop(id!),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['agents', id] });
-      void qc.invalidateQueries({ queryKey: ['agents'] });
-    },
-  });
-
   const handleDownloadArtifact = useCallback(async (artifactId: string, artifactType: string) => {
     const url = agentsApi.getArtifactDownloadUrl(id!, artifactId);
     try {
@@ -297,9 +289,8 @@ export function AgentDetails({ agentId }: { agentId: string }) {
   const operatorContextItems: string[] = [
     selectedSkills.length > 0 ? `Skills: ${formatSkillSelection(selectedSkills, intl)}` : null,
   ].filter((item): item is string => item !== null);
-  const lifecycleError = startMutation.error ?? pauseMutation.error ?? resumeMutation.error ?? stopMutation.error;
+  const lifecycleError = startMutation.error ?? pauseMutation.error ?? resumeMutation.error;
   const childAgentLimitCeiling = user?.planEntitlements?.limits.childAgentLimitCeiling ?? 0;
-  const canStop = ['active', 'starting', 'paused', 'unhealthy', 'crashed'].includes(agent.status);
   const runtimeAlert = agent.status === 'crashed'
     ? intl.formatMessage({ id: 'agents.detail.runtimeAlert.crashed' })
     : (agent.activeSession?.status === 'unhealthy' && agent.status !== 'stopped')
@@ -344,11 +335,6 @@ export function AgentDetails({ agentId }: { agentId: string }) {
                   </span>
                 )}
               </>
-            )}
-            {canStop && (
-              <Button variant="danger" title={intl.formatMessage({ id: 'agents.detail.stopTooltip' })} onClick={() => stopMutation.mutate()} disabled={stopMutation.isPending}>
-                {stopMutation.isPending ? intl.formatMessage({ id: 'agents.detail.stopping' }) : intl.formatMessage({ id: 'agents.detail.stop' })}
-              </Button>
             )}
             {(agent.status === 'stopped' || agent.status === 'crashed') && (
               <Button

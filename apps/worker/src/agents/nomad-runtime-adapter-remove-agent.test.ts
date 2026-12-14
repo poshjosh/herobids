@@ -201,3 +201,57 @@ describe('NomadRuntimeAdapter.removeAgentRuntimes', () => {
     expect(tracked.has(candidate)).toBe(false);
   });
 });
+
+describe('NomadRuntimeAdapter.removeAgentRuntimes waits for the purged allocations', () => {
+  /** Fake Nomad: a purged job leaves the listing and answers 404, but its allocations stay running until `state.allocationsExited`. */
+  function fakeNomadWithStoppingAllocations(jobs: FakeJob[]) {
+    const purged = new Set<string>();
+    const state = { allocationsExited: false };
+    const json = (body: unknown, status = 200): Response =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    const request = vi.fn(async (path: string, init: { method: string }) => {
+      const [pathname = ''] = path.split('?');
+      if (init.method === 'GET' && pathname === '/v1/jobs') {
+        return json(jobs.filter((job) => !purged.has(job.ID)).map((job) => ({ ID: job.ID, Name: job.ID, Status: 'running', Type: 'service' })));
+      }
+      const allocations = /^\/v1\/job\/([^/]+)\/allocations$/.exec(pathname);
+      if (init.method === 'GET' && allocations) {
+        const jobId = decodeURIComponent(allocations[1]!);
+        if (!jobs.some((job) => job.ID === jobId)) return json([]);
+        return json([{ ID: `${jobId}-alloc`, ClientStatus: state.allocationsExited ? 'complete' : 'running' }]);
+      }
+      const jobId = decodeURIComponent(pathname.replace('/v1/job/', ''));
+      const job = jobs.find((candidate) => candidate.ID === jobId);
+      if (init.method === 'GET') return job && !purged.has(jobId) ? json({ ID: job.ID, Meta: job.Meta }) : json({}, 404);
+      if (init.method === 'DELETE') purged.add(jobId);
+      return json({});
+    });
+    return { client: { request } as unknown as NomadClient, state };
+  }
+
+  it('keeps awaiting a purged job by ID after it leaves the listing, so a retry does not report it removed early', async () => {
+    vi.useFakeTimers();
+    try {
+      const nomad = fakeNomadWithStoppingAllocations([
+        { ID: `agent-${AGENT_ID}` },
+        { ID: `agent-${AGENT_ID}-abcdef12`, Meta: OWN_META },
+      ]);
+      const adapter = buildAdapter(nomad.client);
+
+      // Both jobs are purged and their waits share one 30s deadline, so the attempt gives up within 31s.
+      const first = adapter.removeAgentRuntimes(AGENT_ID);
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(await first).toMatchObject({ ok: false });
+
+      // Neither job is listed any more. The retry must still wait on both by ID.
+      const retry = adapter.removeAgentRuntimes(AGENT_ID);
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(await retry).toMatchObject({ ok: false });
+
+      nomad.state.allocationsExited = true;
+      expect(await adapter.removeAgentRuntimes(AGENT_ID)).toEqual({ ok: true, data: { removed: 0 } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

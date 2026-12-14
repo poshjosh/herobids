@@ -533,6 +533,17 @@ export async function buildApp() {
   // Import Redis client lazily to avoid import side effects
   const { Redis } = await import('ioredis');
   const redisClient = new Redis(redisConn);
+  // Stands in for the worker: each agent:cleanup signal is answered as removed, under the request's own key.
+  const cleanupResponder = new Redis(redisConn);
+  cleanupResponder.on('error', (err: Error) => app.log.error({ err }, 'Cleanup responder error'));
+  cleanupResponder.on('pmessage', (_pattern: string, _channel: string, message: string) => {
+    const { agentId, requestId } = JSON.parse(message) as { agentId: string; requestId?: string };
+    if (requestId) void redisClient.set(`agent:runtime-removal:${requestId}:${agentId}`, 'removed', 'EX', 60);
+  });
+  await cleanupResponder.psubscribe('agent:cleanup:*');
+  app.addHook('onClose', async () => {
+    await cleanupResponder.quit();
+  });
 
   await eventsRoutes(app, authConfig, () => {
     const subscriber = new Redis(redisConn);
@@ -570,6 +581,11 @@ export async function buildApp() {
     stubTradertonClient,
     5000,
     profileSaga as never,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    5000,
   );
   await connectionRoutes(app, db, TEST_BUDGETS, redisClient, testPlansConfig as any, stubTradertonClient, profileSaga as never);
   await capabilityRoutes(app, db, testPlansConfig as any, TEST_BUDGETS, redisClient, stubTradertonClient, 5000,

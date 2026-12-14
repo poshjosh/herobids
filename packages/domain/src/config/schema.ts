@@ -699,6 +699,8 @@ export const LlmRuntimeConfigSchema = z.object({
 
 export const ApiConfigSchema = z.object({
   publicBaseUrl: z.string().url().default('http://api:3000'),
+  // Delete waits this long for the worker to confirm each deleted agent's runtime is removed, then returns 503.
+  runtimeRemovalTimeoutMs: z.number().int().min(1_000).max(600_000).default(45_000),
 });
 
 export const AgentCostEstimatesSchema = z.object({

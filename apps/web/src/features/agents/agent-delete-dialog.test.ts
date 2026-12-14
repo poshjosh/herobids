@@ -7,10 +7,9 @@ const withChildren: AgentDeletePreview = {
   defaultScope: 'subtree',
   agentCount: 3,
   botCount: 4,
-  nonStoppedAgents: [],
   scopes: {
-    subtree: { agentCount: 3, botCount: 4 },
-    agent: { agentCount: 1, botCount: 1 },
+    subtree: { agentCount: 3, botCount: 4, shutdownAgents: [], blockingAgents: [] },
+    agent: { agentCount: 1, botCount: 1, shutdownAgents: [], blockingAgents: [] },
   },
 };
 
@@ -19,8 +18,7 @@ const withoutChildren: AgentDeletePreview = {
   defaultScope: 'agent',
   agentCount: 1,
   botCount: 2,
-  nonStoppedAgents: [],
-  scopes: { agent: { agentCount: 1, botCount: 2 } },
+  scopes: { agent: { agentCount: 1, botCount: 2, shutdownAgents: [], blockingAgents: [] } },
 };
 
 describe('resolveAgentDeleteDialogState', () => {
@@ -60,24 +58,71 @@ describe('resolveAgentDeleteDialogState', () => {
     expect(resolveAgentDeleteDialogState(withChildren, null).canConfirm).toBe(true);
   });
 
-  it('blocks confirmation and lists agents that are not stopped', () => {
+  it('refuses confirmation when a scope has no blocker list, rather than assuming none', () => {
+    const preview = {
+      ...withChildren,
+      scopes: { subtree: { agentCount: 3, botCount: 4, shutdownAgents: [] } },
+    } as unknown as AgentDeletePreview;
+
+    expect(resolveAgentDeleteDialogState(preview, 'subtree').canConfirm).toBe(false);
+  });
+
+  it('allows confirmation for running agents, which Delete shuts down first', () => {
     const preview: AgentDeletePreview = {
       ...withChildren,
-      nonStoppedAgents: [{ id: 'child-1', status: 'active' }],
+      scopes: {
+        ...withChildren.scopes,
+        subtree: { agentCount: 3, botCount: 4, shutdownAgents: [{ id: 'child-1', status: 'active' }], blockingAgents: [] },
+      },
+    };
+
+    const state = resolveAgentDeleteDialogState(preview, 'subtree');
+
+    expect(state.canConfirm).toBe(true);
+    expect(state.shutdownAgents).toEqual([{ id: 'child-1', status: 'active' }]);
+    expect(state.blockingAgents).toEqual([]);
+  });
+
+  it('blocks the agent-only option and lists the kept child that is not stopped', () => {
+    const preview: AgentDeletePreview = {
+      ...withChildren,
+      scopes: {
+        ...withChildren.scopes,
+        agent: { agentCount: 1, botCount: 1, shutdownAgents: [], blockingAgents: [{ id: 'child-1', status: 'active' }] },
+      },
     };
 
     const state = resolveAgentDeleteDialogState(preview, 'agent');
 
     expect(state.canConfirm).toBe(false);
-    expect(state.nonStoppedAgents).toEqual([{ id: 'child-1', status: 'active' }]);
+    expect(state.blockingAgents).toEqual([{ id: 'child-1', status: 'active' }]);
   });
 
-  it('blocks the agent-only option too when a descendant is not stopped', () => {
+  it('does not block the subtree option for the same running child, since it is deleted too', () => {
     const preview: AgentDeletePreview = {
       ...withChildren,
-      nonStoppedAgents: [{ id: 'child-1', status: 'paused' }],
+      scopes: {
+        subtree: { agentCount: 3, botCount: 4, shutdownAgents: [{ id: 'child-1', status: 'paused' }], blockingAgents: [] },
+        agent: { agentCount: 1, botCount: 1, shutdownAgents: [], blockingAgents: [{ id: 'child-1', status: 'paused' }] },
+      },
     };
 
+    expect(resolveAgentDeleteDialogState(preview, 'subtree').canConfirm).toBe(true);
     expect(resolveAgentDeleteDialogState(preview, 'agent').canConfirm).toBe(false);
+  });
+
+  it('lets the agent-only option shut down a running agent when its children are stopped', () => {
+    const preview: AgentDeletePreview = {
+      ...withChildren,
+      scopes: {
+        ...withChildren.scopes,
+        agent: { agentCount: 1, botCount: 1, shutdownAgents: [{ id: 'agent-1', status: 'active' }], blockingAgents: [] },
+      },
+    };
+
+    const state = resolveAgentDeleteDialogState(preview, 'agent');
+
+    expect(state.canConfirm).toBe(true);
+    expect(state.shutdownAgents).toEqual([{ id: 'agent-1', status: 'active' }]);
   });
 });

@@ -38,7 +38,7 @@ import {
   startAgent,
   pauseAgent,
   resumeAgent,
-  stopAgent,
+  shutdownAgent,
 } from '../services/agent-lifecycle-service.js';
 import type { TradingProfileReconciliationSaga } from '../agents/trading-profile-reconciliation-saga.js';
 import { loadActiveTradingProfileConnections } from '../agents/trading-profile-reconciliation-adapter.js';
@@ -725,7 +725,7 @@ export async function handleStop(
 
     const results: string[] = [];
     for (const agent of resolved.agents) {
-      const result = await stopAgent(db, agent.id, userId);
+      const result = await shutdownAgent(db, agent.id, userId);
 
       if (result.ok) {
         results.push(`Stopped ${agent.name}.`);
@@ -765,7 +765,7 @@ export async function handleRestart(
     const results: string[] = [];
     for (const agent of resolved.agents) {
       // Step 1: Stop
-      const stopResult = await stopAgent(db, agent.id, userId);
+      const stopResult = await shutdownAgent(db, agent.id, userId);
       if (!stopResult.ok) {
         const err_ = stopResult.error;
         if (err_.code === 'agent.not_found' || err_.code === 'agent.not_owned') {

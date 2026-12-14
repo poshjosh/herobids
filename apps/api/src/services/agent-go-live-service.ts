@@ -35,6 +35,7 @@ import { TradingProfileCeilingViolationError, TradingProfileScanValidationError 
 import { deriveTradingProfileFields } from '../agents/trading-profile-fields.js';
 import { AgentCreatePolicyError } from '../agents/agent-create-policy.js';
 import { errorPayload } from '../error-payload.js';
+import { isTeardownInProgress, TEARDOWN_IN_PROGRESS_MESSAGE } from '@herobids/db';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -77,6 +78,9 @@ export async function cloneAgentAsLive(params: GoLiveParams): Promise<GoLiveResu
 
   if (!sourceAgent) {
     return { ok: false, status: 404, error: 'not_found', message: 'Agent not found' };
+  }
+  if (isTeardownInProgress(sourceAgent.teardownStartedAt, sourceAgent.teardownFailedAt)) {
+    return { ok: false, status: 409, error: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE };
   }
   if (!profileReconciliationSaga) {
     return { ok: false, status: 503, error: 'precondition.not_ready', message: 'Trading service is unavailable — the agent was not promoted.' };

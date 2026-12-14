@@ -352,12 +352,12 @@ describe.skipIf(SKIP)('Agents functional', () => {
       expect(getRes.statusCode).toBe(404);
     });
 
-    it('returns 409 when trying to delete a non-stopped agent', async () => {
+    it('shuts down a non-stopped agent and deletes it', async () => {
       const createRes = await ctx.app.inject({
         method: 'POST',
         url: '/agents',
         headers: authHeader(),
-        payload: { name: 'Running Agent', prompt: 'Cannot delete.' },
+        payload: { name: 'Running Agent', prompt: 'Shut down, then deleted.' },
       });
       const { id } = createRes.json<{ id: string }>();
 
@@ -373,7 +373,14 @@ describe.skipIf(SKIP)('Agents functional', () => {
         url: `/agents/${id}`,
         headers: authHeader(),
       });
-      expect(deleteRes.statusCode).toBe(409);
+      expect(deleteRes.statusCode).toBe(204);
+
+      const getRes = await ctx.app.inject({
+        method: 'GET',
+        url: `/agents/${id}`,
+        headers: authHeader(),
+      });
+      expect(getRes.statusCode).toBe(404);
     });
   });
 

@@ -165,6 +165,9 @@ const ALL_SKILLS: Skill[] = [
   makeSkill('web-access', []),
 ];
 
+// Neither a Stop nor a Shutdown button renders: Stop is gone and Shutdown is hidden from the UI.
+const NO_STOP_OR_SHUTDOWN_BUTTON = /<button[^>]*>(Stop|Shutdown)<\/button>/;
+
 function renderDetail(opts: {
   agentSkillIds: string[];
   readinessFamilies: string[];
@@ -276,11 +279,11 @@ describe('AgentDetails section', () => {
 });
 
 describe('AgentDetailPage lifecycle buttons', () => {
-  it('explains the cost effect of Pause and Stop in their tooltips', () => {
+  it('explains the cost effect of Pause in its tooltip', () => {
     const html = renderDetail({ agentSkillIds: [], readinessFamilies: [], agent: { ...makeAgent([]), status: 'active' } });
 
     expect(html).toContain(`title="${messages['agents.detail.pauseTooltip']}"`);
-    expect(html).toContain(`title="${messages['agents.detail.stopTooltip']}"`);
+    expect(html).not.toMatch(NO_STOP_OR_SHUTDOWN_BUTTON);
   });
 });
 
@@ -299,7 +302,7 @@ describe('AgentDetailPage startup progress', () => {
     };
   }
 
-  it('shows the Waiting for capacity label and keeps Stop visible while starting', () => {
+  it('shows the Waiting for capacity label and offers no Stop while starting', () => {
     const html = renderDetail({
       agentSkillIds: [],
       readinessFamilies: [],
@@ -309,7 +312,7 @@ describe('AgentDetailPage startup progress', () => {
     expect(html).toContain(messages['agents.detail.startupProgress']);
     expect(html).toContain(messages['agents.detail.startupProgress.waiting_for_capacity']);
     expect(html).not.toContain(messages['agents.detail.startupProgress.booting']);
-    expect(html).toContain(`>${messages['agents.detail.stop']}</button>`);
+    expect(html).not.toMatch(NO_STOP_OR_SHUTDOWN_BUTTON);
   });
 
   it('shows the Booting label when the session is placed', () => {
@@ -321,7 +324,6 @@ describe('AgentDetailPage startup progress', () => {
 
     expect(html).toContain(messages['agents.detail.startupProgress.booting']);
     expect(html).not.toContain(messages['agents.detail.startupProgress.waiting_for_capacity']);
-    expect(html).toContain(`>${messages['agents.detail.stop']}</button>`);
   });
 
   it('omits the startup label when no startup progress is present', () => {
@@ -333,7 +335,6 @@ describe('AgentDetailPage startup progress', () => {
 
     expect(html).not.toContain(messages['agents.detail.startupProgress.waiting_for_capacity']);
     expect(html).not.toContain(messages['agents.detail.startupProgress.booting']);
-    expect(html).toContain(`>${messages['agents.detail.stop']}</button>`);
   });
 });
 
@@ -540,12 +541,10 @@ describe('AgentDetailPage software update', () => {
     expect(html).toContain(messages['agents.update.notRunning']!);
   });
 
-  it('does not claim a stop keeps the workspace', () => {
+  it('offers no Stop button for a running agent', () => {
     const html = renderRunning();
 
-    expect(html).toContain(`title="${messages['agents.detail.stopTooltip']}"`);
-    expect(messages['agents.detail.stopTooltip']).toContain('clears its workspace files');
-    expect(messages['agents.detail.stopTooltip']).not.toMatch(/instead/i);
+    expect(html).not.toMatch(NO_STOP_OR_SHUTDOWN_BUTTON);
   });
 
   it('tells a starting agent to wait rather than to start it', () => {

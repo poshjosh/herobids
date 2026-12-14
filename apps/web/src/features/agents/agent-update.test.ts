@@ -416,16 +416,7 @@ describe('update copy', () => {
     );
   });
 
-  it('says stop clears the workspace and points to update for keeping files', () => {
-    expect(enMessages['agents.detail.stopTooltip']).toContain('clears its workspace files');
-    // Update is not offered as an alternative to Stop: it moves a running agent, and Stop does not move anything.
-    for (const catalog of [enMessages, arMessages, hiMessages]) expect(catalog['agents.detail.stopTooltip']).toBeTruthy();
-    expect(enMessages['agents.detail.stopTooltip']).toBe(
-      'Stops the agent and clears its workspace files. Costs go down to zero. Use Update to move to a new version without losing files.',
-    );
-    expect(enMessages['agents.detail.stopTooltip']).not.toMatch(/instead/i);
-    for (const id of ['agents.detail.pauseTooltip', 'agents.detail.stopTooltip']) {
-      expect(enMessages[id], id).not.toMatch(/relaunch/i);
-    }
+  it('says pause does not relaunch the agent', () => {
+    expect(enMessages['agents.detail.pauseTooltip']).not.toMatch(/relaunch/i);
   });
 });

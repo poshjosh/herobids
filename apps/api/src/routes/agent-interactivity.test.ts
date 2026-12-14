@@ -70,7 +70,7 @@ function decorateWithAuth(app: ReturnType<typeof Fastify>, userId = TEST_USER_ID
 
 function makeChain(value: unknown[]) {
   const chain: Record<string, unknown> = {};
-  for (const m of ['from', 'innerJoin', 'leftJoin', 'where', 'orderBy', 'limit', 'offset']) {
+  for (const m of ['from', 'innerJoin', 'leftJoin', 'where', 'orderBy', 'limit', 'offset', 'for']) {
     chain[m] = vi.fn(() => chain);
   }
   (chain as { then: unknown }).then = (
@@ -698,6 +698,10 @@ describe('PUT /agents/:id', () => {
           return makeChain([{ skillId: 'paid-skill', skillRevisionId: 'paid-skill:v2' }]);
         }
         if (selectCount === 8) {
+          // The commit's row lock on the agent (assertNoTeardownInProgress). The agent is not claimed.
+          return makeChain([updatedAgent]);
+        }
+        if (selectCount === 9) {
           return makeChain([updatedAgent]);
         }
         return makeChain([{ skillId: 'paid-skill' }]);

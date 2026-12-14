@@ -29,19 +29,18 @@ describe('AgentQuickActions', () => {
     expect(html).not.toContain('aria-label="Stop"');
   });
 
-  it('offers Pause and Stop but not Start for an active agent', () => {
+  it('offers Pause but not Stop or Start for an active agent', () => {
     const html = renderActions('active');
 
     expect(html).toContain('aria-label="Pause"');
-    expect(html).toContain('aria-label="Stop"');
+    expect(html).not.toContain('aria-label="Stop"');
     expect(html).not.toContain('title="Start"');
   });
 
-  it('explains the cost and restart effect of Pause and Stop in their tooltips', () => {
+  it('explains the cost effect of Pause in its tooltip', () => {
     const html = renderActions('active');
 
     expect(html).toContain(`title="${messages['agents.detail.pauseTooltip']}"`);
-    expect(html).toContain(`title="${messages['agents.detail.stopTooltip']}"`);
   });
 
   it('offers a Settings button for every agent status', () => {
@@ -57,11 +56,6 @@ describe('AgentQuickActions', () => {
     for (const status of ['stopped', 'crashed']) {
       expect(renderActions(status)).not.toContain(`aria-label="${messages['agents.update.check']}"`);
     }
-  });
-
-  it('says in its Stop tooltip that stopping clears the workspace files', () => {
-    expect(messages['agents.detail.stopTooltip']).toContain('clears its workspace files');
-    expect(renderActions('active')).toContain(`title="${messages['agents.detail.stopTooltip']}"`);
   });
 
   it('translates the Settings, Edit and Start labels', () => {

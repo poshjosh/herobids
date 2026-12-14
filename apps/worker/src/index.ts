@@ -26,6 +26,7 @@ import { EmailNotificationChannel } from './notifications/email-notification-cha
 import { NotificationDispatcher } from './notifications/notification-dispatcher.js';
 import { resolveWorkerTelegramChat } from './alerting/telegram-chat-wiring.js';
 import type { EmailClientConfig } from './alerting/index.js';
+import { answerRuntimeRemoval } from './agents/agent-runtime-launcher.js';
 import {
   AgentMessageBroker,
   AgentDecisionHandler,
@@ -1336,16 +1337,29 @@ agentCleanupSubscriber = new Redis(redisConnection);
 agentCleanupSubscriber.psubscribe('agent:cleanup:*', (err) => {
   if (err) logger.error({ err }, 'Failed to subscribe to agent:cleanup:* channels');
 });
-agentCleanupSubscriber.on('pmessage', (_pattern: string, channel: string, _message: string) => {
+agentCleanupSubscriber.on('pmessage', (_pattern: string, channel: string, message: string) => {
   const agentId = channel.replace('agent:cleanup:', '');
   if (!agentId) return;
-  // Debounce duplicate cleanup signals within 1s (Redis pub/sub has no delivery guarantees).
-  if (agentCleanupInFlight.has(agentId)) return;
-  agentCleanupInFlight.add(agentId);
-  setTimeout(() => agentCleanupInFlight.delete(agentId), 1_000);
-  logger.info({ agentId }, 'Received agent:cleanup signal — removing agent runtimes');
-  agentRuntimeLauncher.stopByAgentId(agentId).catch((err: unknown) => {
-    logger.error({ err, agentId }, 'Failed to remove agent runtimes via cleanup signal');
+  // Older API builds send no request ID. Their signal still removes the runtimes, but no answer is written.
+  let requestId: string | undefined;
+  try {
+    requestId = (JSON.parse(message) as { requestId?: string }).requestId;
+  } catch {
+    // A malformed payload carries no request ID.
+  }
+  // Debounce duplicate deliveries of one request within 1s (Redis pub/sub has no delivery guarantees).
+  // Keyed by request, so a retry of the same agent is not dropped.
+  const debounceKey = `${agentId}:${requestId ?? ''}`;
+  if (agentCleanupInFlight.has(debounceKey)) return;
+  agentCleanupInFlight.add(debounceKey);
+  setTimeout(() => agentCleanupInFlight.delete(debounceKey), 1_000);
+  logger.info({ agentId, requestId }, 'Received agent:cleanup signal — removing agent runtimes');
+  // The API waits on this key, for its own request only, before it purges the agent's rows (see DELETE /agents/:id).
+  const answerKey = requestId ? `agent:runtime-removal:${requestId}:${agentId}` : null;
+  void answerRuntimeRemoval({
+    stopRuntimes: () => agentRuntimeLauncher.stopByAgentId(agentId),
+    writeAnswer: (outcome) => (answerKey ? redisClient.set(answerKey, outcome, 'EX', 3600) : Promise.resolve()),
+    onError: (err) => logger.error({ err, agentId }, 'Failed to remove agent runtimes via cleanup signal'),
   });
 });
 

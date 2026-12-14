@@ -10,6 +10,7 @@ import { CreateConnectionSchema } from '../schemas.js';
 import { errorPayload } from '../error-payload.js';
 import { checkConnectionLimit } from '../plan-guards.js';
 import { publishAgentRuntimeRefresh } from '../services/agent-runtime-refresh.js';
+import { isTeardownInProgress, TEARDOWN_IN_PROGRESS_MESSAGE, AgentTeardownInProgressError, assertNoTeardownInProgress } from '@herobids/db';
 import {
   loadActiveTradingProfileConnections,
 } from '../agents/trading-profile-reconciliation-adapter.js';
@@ -400,10 +401,16 @@ export async function connectionRoutes(
         agentId: agentConnections.agentId,
         unifiedConfig: agents.unifiedConfig,
         style: agents.style,
+        teardownStartedAt: agents.teardownStartedAt,
+        teardownFailedAt: agents.teardownFailedAt,
       })
       .from(agentConnections)
       .innerJoin(agents, eq(agentConnections.agentId, agents.id))
       .where(and(eq(agentConnections.connectionId, id), eq(agentConnections.status, 'active')));
+
+    if (affectedAgents.some((agent) => isTeardownInProgress(agent.teardownStartedAt, agent.teardownFailedAt))) {
+      return reply.status(409).send(errorPayload('agent.teardown_in_progress', TEARDOWN_IN_PROGRESS_MESSAGE));
+    }
 
     if (affectedAgents.length > 0 && !profileReconciliationSaga) {
       return reply.status(503).send(errorPayload('precondition.not_ready', 'Trading service is unavailable — the connection was not revoked.', {}));
@@ -437,6 +444,7 @@ export async function connectionRoutes(
           };
         },
         commitLocal: async (tx: DatabaseTransaction, markLocalCommitted) => {
+          await assertNoTeardownInProgress(tx, agent.agentId);
           const [currentConnection] = await tx.select({ status: connections.status, userId: connections.userId })
             .from(connections).where(eq(connections.id, id));
           if (!currentConnection || currentConnection.userId !== request.userId || currentConnection.status !== 'active') {
@@ -489,6 +497,9 @@ export async function connectionRoutes(
           await tx.update(agentConnections).set({ status: 'active', revokedAt: null, updatedAt: new Date() })
             .where(and(inArray(agentConnections.agentId, completedAgentIds), eq(agentConnections.connectionId, id)));
         });
+      }
+      if (error instanceof AgentTeardownInProgressError) {
+        return reply.status(409).send(errorPayload('agent.teardown_in_progress', TEARDOWN_IN_PROGRESS_MESSAGE));
       }
       throw error;
     }

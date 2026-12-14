@@ -126,6 +126,7 @@ function buildDb(options: {
     chain.innerJoin = vi.fn().mockReturnValue(chain);
     chain.groupBy = vi.fn().mockReturnValue(chain);
     chain.having = vi.fn().mockReturnValue(chain);
+    chain.for = vi.fn().mockReturnValue(chain);
     chain.limit = vi.fn().mockImplementation(() => Promise.resolve(rows));
     (chain as { then: unknown }).then = (
       resolve: (v: unknown) => unknown,

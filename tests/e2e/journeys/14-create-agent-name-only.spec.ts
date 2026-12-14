@@ -6,7 +6,7 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { registerUser, ensureUserAiModelSettings } from '../helpers.js';
+import { registerUser, ensureUserAiModelSettings, seedActiveAgent } from '../helpers.js';
 
 const EMAIL = `j14-${Date.now()}@e2e.local`;
 const PASSWORD = 'E2ePassword14!';
@@ -31,8 +31,14 @@ test.describe('Journey 14: create agent with a name only', () => {
     await expect(page).toHaveURL(/\/agents$/, { timeout: 15_000 });
     await expect(page.locator('#agents-chat-select option:checked')).toHaveText('Name only agent J14', { timeout: 10_000 });
 
-    // Creating an agent auto-starts it, so Stop is shown instead of Start. Stop lives on the settings page.
+    // Creating an agent auto-starts it, so it shows as starting and Start is not offered.
     await page.goto(`/agents/${agentId}`);
-    await expect(page.getByRole('button', { name: /^Stop$/ })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText(/starting/i).first()).toBeVisible({ timeout: 15_000 });
+
+    // E2E has no worker, so the journey seeds the active state the worker would reach. Pause is then offered, and Stop never is.
+    await seedActiveAgent(agentId);
+    await page.reload();
+    await expect(page.getByRole('button', { name: /^Pause$/ }).first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole('button', { name: /^Stop$/ })).toHaveCount(0);
   });
 });

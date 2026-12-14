@@ -21,7 +21,7 @@ vi.mock('../../services/agent-lifecycle-service.js', () => ({
   startAgent: vi.fn(),
   pauseAgent: vi.fn(),
   resumeAgent: vi.fn(),
-  stopAgent: vi.fn(),
+  shutdownAgent: vi.fn(),
 }));
 
 vi.mock('../../services/agent-config-service.js', () => ({
@@ -34,7 +34,7 @@ vi.mock('../../services/agent-go-live-service.js', () => ({
   cloneAgentAsLive: vi.fn(),
 }));
 
-import { startAgent, stopAgent } from '../../services/agent-lifecycle-service.js';
+import { startAgent, shutdownAgent } from '../../services/agent-lifecycle-service.js';
 import { grantConnection, revokeConnection } from '../../services/agent-config-service.js';
 import { cloneAgentAsLive } from '../../services/agent-go-live-service.js';
 
@@ -396,7 +396,7 @@ describe('Telegram Slash Commands — Webhook Integration', () => {
   // ── H1: /stop ────────────────────────────────────────────────────────
 
   it('/stop <agent> stops an agent (happy path)', async () => {
-    const mockStop = vi.mocked(stopAgent);
+    const mockStop = vi.mocked(shutdownAgent);
     mockStop.mockResolvedValue(ok({ status: 'stopped' }));
 
     let selectCount = 0;

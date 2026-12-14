@@ -133,6 +133,7 @@ const USER_FACING_ERROR_CODES: ReadonlySet<string> = new Set([
   'agent.update_not_running',
   'agent.update_no_target',
   'agent.update_not_available',
+  'agent.teardown_in_progress',
   'not_found',
   'forbidden',
   'rate_limited',

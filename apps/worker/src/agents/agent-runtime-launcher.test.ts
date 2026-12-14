@@ -11,7 +11,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { AgentRuntimeLauncher } from './agent-runtime-launcher.js';
+import { AgentRuntimeLauncher, answerRuntimeRemoval } from './agent-runtime-launcher.js';
 import { StubRuntimeAdapter } from './stub-runtime-adapter.js';
 import { DockerAgentManager } from './docker-agent-manager.js';
 import { DockerRuntimeAdapter } from './docker-runtime-adapter.js';
@@ -340,6 +340,30 @@ describe('AgentRuntimeLauncher — agent key redaction', () => {
   });
 });
 
+describe('answerRuntimeRemoval — a removal that throws is answered at once', () => {
+  it('writes failed without waiting for a timeout when the runtime removal throws', async () => {
+    const writeAnswer = vi.fn(async () => 'OK');
+    const onError = vi.fn();
+
+    await answerRuntimeRemoval({
+      stopRuntimes: async () => { throw new Error('docker socket gone'); },
+      writeAnswer,
+      onError,
+    });
+
+    expect(writeAnswer).toHaveBeenCalledExactlyOnceWith('failed');
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'docker socket gone' }));
+  });
+
+  it('writes removed only when every runtime was removed', async () => {
+    const writeAnswer = vi.fn(async () => 'OK');
+
+    await answerRuntimeRemoval({ stopRuntimes: async () => true, writeAnswer, onError: vi.fn() });
+
+    expect(writeAnswer).toHaveBeenCalledExactlyOnceWith('removed');
+  });
+});
+
 describe('AgentRuntimeLauncher — image selection', () => {
   it('launches the configured agent image pin when the launch config names no image', async () => {
     const port = new StubRuntimeAdapter();
@@ -599,6 +623,13 @@ describe('AgentRuntimeLauncher — stopByAgentId (agent deletion cleanup)', () =
     expect(remaining.ok && remaining.data.map((runtime) => runtime.agentId)).toEqual(['agent-2']);
   });
 
+  it('reports true when the port removes the agent runtimes', async () => {
+    const port = new StubRuntimeAdapter();
+    const launcher = new AgentRuntimeLauncher({ port });
+
+    await expect(launcher.stopByAgentId('agent-1')).resolves.toBe(true);
+  });
+
   it('does not throw when the port reports a removal failure', async () => {
     const port = new StubRuntimeAdapter();
     vi.spyOn(port, 'removeAgentRuntimes').mockResolvedValue({
@@ -607,7 +638,7 @@ describe('AgentRuntimeLauncher — stopByAgentId (agent deletion cleanup)', () =
     });
     const launcher = new AgentRuntimeLauncher({ port });
 
-    await expect(launcher.stopByAgentId('agent-1')).resolves.toBeUndefined();
+    await expect(launcher.stopByAgentId('agent-1')).resolves.toBe(false);
   });
   it('logs a failed removal at error level, with the agent ID and the failed runtime IDs', async () => {
     loggerError.mockClear();

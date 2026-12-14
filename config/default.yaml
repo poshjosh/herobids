@@ -349,6 +349,10 @@ llm:
   lengthRecovery:
     maxRetries: 1              # per turn: a call cut off at the output limit is retried at the same reasoning level with a hint to think briefly (0 = resend the same request; max 3)
 
+# API process — HTTP route settings.
+api:
+  runtimeRemovalTimeoutMs: 45000  # Max time Delete waits for the worker to confirm each runtime is removed before it returns 503. An estimate, not measured.
+
 # Worker process — scan loop and concurrency settings.
 worker:
   scanIntervalMs: 5000         # WorkerRuntime scan loop interval in ms

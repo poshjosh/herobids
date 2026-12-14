@@ -23,6 +23,7 @@ import type { PlansConfig } from '@herobids/domain';
 import { RUNTIME_POLICY_CEILINGS } from '@herobids/domain';
 import type { ExternalBackendClient, ExternalBackendClientResult } from '@herobids/domain/external-backend';
 import type { LlmCatalogDeps } from '../llm-model-catalog.js';
+import type { Redis } from 'ioredis';
 
 vi.mock('../agents/trading-profile-reconciliation-adapter.js', () => ({
   loadActiveTradingProfileConnections: vi.fn().mockResolvedValue([]),
@@ -39,8 +40,20 @@ import {
 import type { TradingProfilePlannerInput, TradingProfileReconciliationSaga } from '../agents/trading-profile-reconciliation-saga.js';
 import { registerBackendRefFamilies } from './agent-config-helpers.js';
 import { compareImageDigests, isUpdateAvailable } from './agents.js';
-import { validateAgentUpdatePin } from '../services/agent-lifecycle-service.js';
+import { shutdownAgent, validateAgentUpdatePin, markTeardownFailed, endTeardown } from '../services/agent-lifecycle-service.js';
+import { ok, err } from '@herobids/domain';
 import { seedTestPresetCatalog } from '../__tests__/helpers/preset-catalog.js';
+
+// Pass-through by default: the real shutdown runs. Delete tests override it to control the outcome.
+vi.mock('../services/agent-lifecycle-service.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/agent-lifecycle-service.js')>();
+  return {
+    ...actual,
+    shutdownAgent: vi.fn(actual.shutdownAgent),
+    markTeardownFailed: vi.fn(actual.markTeardownFailed),
+    endTeardown: vi.fn(actual.endTeardown),
+  };
+});
 
 // Strategy preset YAML files are resolved relative to HEROBIDS_CONFIG_DIR or cwd.
 // In test, cwd is the package dir (apps/api), so we must point to the repo root.
@@ -327,7 +340,8 @@ function buildDb(options: {
         return {
           where: vi.fn().mockReturnValue({
             returning: vi.fn().mockResolvedValue(
-              values['status'] === 'starting' || values['state'] !== undefined
+              values['teardownStartedAt'] instanceof Date
+                || values['status'] === 'starting' || values['state'] !== undefined
                 || (values['meta'] !== undefined && options.cancelAccepted)
                 ? [{ id: 'agent-1' }]
                 : [],
@@ -430,13 +444,15 @@ vi.mock('./agents.js', async (importOriginal) => {
     ...actual,
     agentRoutes: async (...args: Parameters<typeof actual.agentRoutes>) => {
       const stagedSaga = args[9] ?? makeStagedProfileSaga(args[1]).saga;
+      // A worker that confirms every runtime removal, unless a test supplies its own Redis or timeout.
+      const redis = args[5] ?? makeRemovalRedis('removed').redis;
       return actual.agentRoutes(
         args[0],
         args[1],
         args[2],
         args[3],
         args[4],
-        args[5],
+        redis,
         args[6],
         args[7],
         args[8],
@@ -445,6 +461,7 @@ vi.mock('./agents.js', async (importOriginal) => {
         args[11],
         args[12],
         args[13],
+        args[14] ?? 5_000,
       );
     },
   };
@@ -638,6 +655,363 @@ describe('agent routes C1 staged profile reconciliation', () => {
 
     expect(response.statusCode).toBe(200);
     expect(stagedSaga.executeStaged).toHaveBeenCalledOnce();
+  });
+});
+
+/**
+ * Redis stub for the delete confirmation. `answer.value` is what the worker has written under each answer key (null = not
+ * yet). `store` holds keys set explicitly, for example an answer an earlier attempt left behind.
+ */
+function makeRemovalRedis(initialAnswer: string | null = null) {
+  const answer: { value: string | null } = { value: initialAnswer };
+  const store = new Map<string, string>();
+  const mget = vi.fn(async (...keys: string[]) => keys.map((key) => store.get(key) ?? answer.value));
+  const publish = vi.fn(async () => 1);
+  return { redis: { mget, publish } as unknown as Redis, answer, store, mget, publish };
+}
+
+describe('agent delete shuts a running agent down before the purge', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('shuts a running agent down before any platform row is purged', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const agentRow = { id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null };
+    const { db, deletedTargets } = buildDb({ agentRows: [agentRow] });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    vi.mocked(shutdownAgent).mockImplementationOnce(async () => {
+      // The real shutdown flips the row to stopped. The purge re-reads it, so the fake must too.
+      agentRow.status = 'stopped';
+      return ok({ status: 'stopped' });
+    });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, client, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(204);
+    expect(shutdownAgent).toHaveBeenCalledWith(db, 'agent-1', TEST_USER_ID, client, undefined);
+    expect(deletedTargets).toContain(agents);
+    expect(db.delete.mock.invocationCallOrder[0]!).toBeGreaterThan(vi.mocked(shutdownAgent).mock.invocationCallOrder[0]!);
+  });
+
+  it('does not purge a row until the worker confirms the runtime is removed', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const agentRow = { id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null };
+    const { db, deletedTargets } = buildDb({ agentRows: [agentRow] });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    vi.mocked(shutdownAgent).mockImplementationOnce(async () => {
+      agentRow.status = 'stopped';
+      return ok({ status: 'stopped' });
+    });
+    const removal = makeRemovalRedis();
+    // The first read finds nothing; the worker writes its answer before the second read.
+    removal.mget.mockImplementationOnce(async () => {
+      removal.answer.value = 'removed';
+      return [null];
+    });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, removal.redis, undefined, client, undefined, stagedSaga.saga, undefined, undefined, undefined, undefined, 5_000);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(204);
+    expect(removal.publish).toHaveBeenCalledTimes(1);
+    const [channel, payload] = removal.publish.mock.calls[0] as unknown as [string, string];
+    expect(channel).toBe('agent:cleanup:agent-1');
+    expect(JSON.parse(payload)).toEqual({ agentId: 'agent-1', requestId: expect.any(String) });
+    expect(deletedTargets).toContain(agents);
+    expect(db.delete.mock.invocationCallOrder[0]!).toBeGreaterThan(removal.mget.mock.invocationCallOrder[1]!);
+  });
+
+  it('returns 503 and keeps every row when the worker does not confirm removal in time', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const agentRow = { id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null };
+    const { db, deletedTargets, updateSets } = buildDb({ agentRows: [agentRow] });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    vi.mocked(shutdownAgent).mockImplementationOnce(async () => {
+      agentRow.status = 'stopped';
+      return ok({ status: 'stopped', wasRunning: true });
+    });
+    const removal = makeRemovalRedis();
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, removal.redis, undefined, client, undefined, stagedSaga.saga, undefined, undefined, undefined, undefined, 50);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({
+      error: 'agent.delete.runtime_not_removed',
+      shutdown: ['agent-1'],
+      failed: [],
+      unconfirmed: ['agent-1'],
+      warning: 'agent.delete.not_finished_warning',
+    });
+    expect(deletedTargets).toEqual([]);
+    // The claim is set for the attempt. The 503 keeps it as failed instead of releasing it, so Start and Edit stay refused until a retry.
+    expect(updateSets).toContainEqual({ teardownStartedAt: expect.any(Date), teardownFailedAt: null });
+    expect(updateSets).toContainEqual({ teardownFailedAt: expect.any(Date) });
+    expect(updateSets).not.toContainEqual({ teardownStartedAt: null });
+    // Reconciliation runs before Shutdown, so it has run. No row was purged.
+    expect(stagedSaga.executeStaged).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets a retry after the timeout re-signal the worker, wait, and then delete the rows', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const agentRow = { id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null };
+    const { db, deletedTargets } = buildDb({ agentRows: [agentRow] });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    vi.mocked(shutdownAgent).mockImplementationOnce(async () => {
+      agentRow.status = 'stopped';
+      return ok({ status: 'stopped', wasRunning: true });
+    });
+    const removal = makeRemovalRedis();
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, removal.redis, undefined, client, undefined, stagedSaga.saga, undefined, undefined, undefined, undefined, 50);
+
+    const first = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+    expect(first.statusCode).toBe(503);
+    expect(deletedTargets).toEqual([]);
+
+    removal.answer.value = 'removed';
+    const retry = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(retry.statusCode).toBe(204);
+    expect(removal.publish).toHaveBeenCalledTimes(2);
+    const requestIds = removal.publish.mock.calls.map(([, payload]) => JSON.parse(payload as string).requestId);
+    expect(new Set(requestIds).size).toBe(2);
+    // The retry calls Shutdown again for the stopped agent, which changes nothing.
+    expect(shutdownAgent).toHaveBeenCalledTimes(2);
+    expect(await vi.mocked(shutdownAgent).mock.results[1]!.value).toEqual(ok({ status: 'stopped', wasRunning: false }));
+    expect(deletedTargets).toContain(agents);
+  });
+
+  it('leaves a running agent running when bot teardown refuses', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const agentRow = { id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null };
+    const { db, deletedTargets } = buildDb({ agentRows: [agentRow] });
+    const app = Fastify();
+    decorateWithAuth(app);
+    // No trading boundary client: bot teardown refuses before anything is shut down.
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(503);
+    expect(shutdownAgent).not.toHaveBeenCalled();
+    expect(agentRow.status).toBe('running');
+    expect(deletedTargets).toEqual([]);
+  });
+
+  it('refuses before any shutdown when trading profiles cannot be reconciled', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const agentRow = { id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null };
+    const { db, deletedTargets } = buildDb({ agentRows: [agentRow] });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    stagedSaga.executeStaged.mockRejectedValueOnce(new Error('trading service unavailable'));
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, client, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(503);
+    expect(shutdownAgent).not.toHaveBeenCalled();
+    expect(agentRow.status).toBe('running');
+    expect(deletedTargets).toEqual([]);
+  });
+
+  it('refuses before any shutdown when a trading connection changed after it was read', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const agentRow = { id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null };
+    const { db, deletedTargets } = buildDb({ agentRows: [agentRow] });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    type ProfileConnections = Awaited<ReturnType<typeof loadActiveTradingProfileConnections>>;
+    vi.mocked(loadActiveTradingProfileConnections)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([{ connectionId: 'connection-added' }] as unknown as ProfileConnections);
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, client, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ error: 'agent.delete.revalidation_failed', step: 'revalidate_connections' });
+    expect(shutdownAgent).not.toHaveBeenCalled();
+    expect(agentRow.status).toBe('running');
+    expect(deletedTargets).toEqual([]);
+  });
+
+  it('refuses with 503 and changes nothing when Redis is absent, since the removal cannot be confirmed', async () => {
+    // The real route. The test wrapper above would otherwise supply a Redis that confirms every removal.
+    const { agentRoutes } = await vi.importActual<typeof import('./agents.js')>('./agents.js');
+    const agentRow = { id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null };
+    const { db, deletedTargets } = buildDb({ agentRows: [agentRow] });
+    const { client, invoke } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, client, undefined, stagedSaga.saga, undefined, undefined, undefined, undefined, 5_000);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ error: 'agent.delete.runtime_not_removed', shutdown: [], unconfirmed: ['agent-1'] });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(stagedSaga.executeStaged).not.toHaveBeenCalled();
+    expect(shutdownAgent).not.toHaveBeenCalled();
+    expect(agentRow.status).toBe('running');
+    expect(deletedTargets).toEqual([]);
+  });
+
+  it('ignores a runtime answer that was not written for this request', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const agentRow = { id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null };
+    const { db, deletedTargets } = buildDb({ agentRows: [agentRow] });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    vi.mocked(shutdownAgent).mockImplementationOnce(async () => {
+      agentRow.status = 'stopped';
+      return ok({ status: 'stopped' });
+    });
+    const removal = makeRemovalRedis();
+    // An unkeyed answer, as an earlier attempt or an older worker might leave it, must not confirm this request.
+    removal.store.set('agent:runtime-removal:agent-1', 'removed');
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, removal.redis, undefined, client, undefined, stagedSaga.saga, undefined, undefined, undefined, undefined, 50);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ error: 'agent.delete.runtime_not_removed', unconfirmed: ['agent-1'] });
+    expect(deletedTargets).toEqual([]);
+  });
+
+  it.each([
+    ['agent.update_in_progress', 409, err({ code: 'agent.update_in_progress', message: 'busy', updateId: 'update-1' })],
+    ['agent.not_found', 404, err({ code: 'agent.not_found', message: 'Agent not found' })],
+    ['agent.internal_error', 500, err({ code: 'agent.internal_error', message: 'boom' })],
+  ])('keeps every platform row and marks the claim failed when shutdown fails with %s', async (code, status, failure) => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, deletedTargets, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null }],
+    });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    vi.mocked(shutdownAgent).mockResolvedValueOnce(failure as Awaited<ReturnType<typeof shutdownAgent>>);
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, client, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(status);
+    expect(res.json()).toMatchObject({ error: code, shutdown: [], warning: 'agent.delete.not_finished_warning' });
+    expect(deletedTargets).toEqual([]);
+    // Reconciliation has already cleared the agent's Traderton profile, so every refusal from here keeps the claim failed.
+    expect(updateSets).toContainEqual({ teardownFailedAt: expect.any(Date) });
+    expect(updateSets).not.toContainEqual({ teardownStartedAt: null });
+    // Reconciliation runs before Shutdown, so it has run. No row was purged.
+    expect(stagedSaga.executeStaged).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the 5xx warning and logs the error when the failed mark cannot be written, after one retry', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, deletedTargets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null }],
+    });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    vi.mocked(shutdownAgent).mockResolvedValueOnce(err({ code: 'agent.internal_error', message: 'boom' }) as Awaited<ReturnType<typeof shutdownAgent>>);
+    vi.mocked(markTeardownFailed)
+      .mockRejectedValueOnce(new Error('write failed'))
+      .mockRejectedValueOnce(new Error('write failed again'));
+    const logged: Array<Record<string, unknown>> = [];
+    const app = Fastify({ logger: { level: 'error', stream: { write: (line: string) => { logged.push(JSON.parse(line)); } } } });
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, client, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(500);
+    expect(res.json()).toMatchObject({ error: 'agent.internal_error', warning: 'agent.delete.not_finished_warning' });
+    expect(markTeardownFailed).toHaveBeenCalledTimes(2);
+    expect(logged).toContainEqual(expect.objectContaining({
+      level: 50,
+      msg: 'agent delete: could not mark the teardown failed; the claim may expire',
+      agentIds: ['agent-1'],
+    }));
+    expect(deletedTargets).toEqual([]);
+  });
+
+  it('retries a failed mark once and keeps the warning when the retry succeeds', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'running', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null }],
+    });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    vi.mocked(shutdownAgent).mockResolvedValueOnce(err({ code: 'agent.internal_error', message: 'boom' }) as Awaited<ReturnType<typeof shutdownAgent>>);
+    vi.mocked(markTeardownFailed).mockRejectedValueOnce(new Error('write failed'));
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, client, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(500);
+    expect(res.json()).toMatchObject({ warning: 'agent.delete.not_finished_warning' });
+    expect(markTeardownFailed).toHaveBeenCalledTimes(2);
+  });
+
+  it('still returns the success response and logs the error when releasing the claim fails', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, deletedTargets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null }],
+    });
+    const { client } = makeTradertonStub();
+    const stagedSaga = makeStagedProfileSaga(db);
+    vi.mocked(endTeardown).mockRejectedValueOnce(new Error('write failed'));
+    const logged: Array<Record<string, unknown>> = [];
+    const app = Fastify({ logger: { level: 'error', stream: { write: (line: string) => { logged.push(JSON.parse(line)); } } } });
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, client, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(204);
+    expect(deletedTargets).toContain(agents);
+    expect(logged).toContainEqual(expect.objectContaining({ level: 50, msg: 'agent delete: could not release the teardown claim' }));
+  });
+
+  it('calls shutdown for an agent already stopped, which changes nothing and is not listed as shut down', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, capital: null, risk: null, executionDefaults: null }],
+    });
+    const { client } = makeTradertonStub();
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, client);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(204);
+    expect(shutdownAgent).toHaveBeenCalledTimes(1);
+    expect(await vi.mocked(shutdownAgent).mock.results[0]!.value).toEqual(ok({ status: 'stopped', wasRunning: false }));
   });
 });
 
@@ -962,6 +1336,24 @@ describe('agent routes lifecycle', () => {
 
     expect(res.statusCode).toBe(409);
     expect(res.json().error).toBe('not_stopped');
+  });
+
+  it('refuses /start with 409 while a Shutdown or Delete holds the agent, and starts nothing', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, teardownStartedAt: new Date(), modelPolicy: { provider: 'openai', lightModel: 'gpt-4o-mini', heavyModel: 'gpt-4o' } }],
+      txAgentRows: [{ id: 'agent-1' }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/start' });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toBe('agent.teardown_in_progress');
+    expect(updateSets).not.toContainEqual(expect.objectContaining({ status: 'starting' }));
   });
 
   it('returns 404 when the user does not own the agent', async () => {
@@ -2961,6 +3353,7 @@ describe('GET /agents/:id — activeSession suppression for terminal-state agent
           reject?: (e: unknown) => unknown,
         ) => resolved.then(resolve, reject ?? undefined),
         orderBy: vi.fn().mockReturnValue(resolved),
+        for: vi.fn().mockReturnValue(resolved),
       };
     }
 
@@ -4628,7 +5021,6 @@ describe('agent update guards and update routes', () => {
     ['stop', 'POST', '/agents/agent-1/stop', { status: 'active' }],
     ['resume', 'POST', '/agents/agent-1/resume', { status: 'paused' }],
     ['pause', 'POST', '/agents/agent-1/pause', { status: 'active' }],
-    ['delete', 'DELETE', '/agents/agent-1', { status: 'stopped' }],
   ])('refuses to %s an agent while an update is active', async (_action, method, url, agent) => {
     const { agentRoutes } = await import('./agents.js');
     const { db, updateSets, deletedTargets } = buildDb({
@@ -4645,6 +5037,27 @@ describe('agent update guards and update routes', () => {
     expect(res.statusCode).toBe(409);
     expect(res.json()).toMatchObject({ error: 'agent.update_in_progress', params: { updateId: 'update-1' } });
     expect(updateSets).toEqual([]);
+    expect(deletedTargets).toEqual([]);
+  });
+
+  it('refuses a Delete while an update is active only after claiming the teardown, and shuts nothing down', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets, deletedTargets } = buildDb({
+      agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'stopped' }],
+      agentUpdateRows: [activeUpdate],
+    });
+    const removal = makeRemovalRedis();
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, removal.redis, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 50);
+
+    const res = await app.inject({ method: 'DELETE', url: '/agents/agent-1' });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.update_in_progress', params: { updateId: 'update-1' } });
+    // The gate runs inside the claim, so the flag is set and then released by the same attempt.
+    expect(updateSets).toEqual([{ teardownStartedAt: expect.any(Date), teardownFailedAt: null }, { teardownStartedAt: null }]);
+    expect(shutdownAgent).not.toHaveBeenCalled();
     expect(deletedTargets).toEqual([]);
   });
 

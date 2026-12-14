@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
-import { eq, and, inArray, notInArray } from 'drizzle-orm';
+import { eq, and, asc, inArray, notInArray } from 'drizzle-orm';
 import type { Database, DatabaseTransaction, AgentUpdateRow } from '@herobids/db';
-import { agents, agentRuntimeSessions, agentUpdates, users, AgentRepository, AGENT_UPDATE_TERMINAL_STATES } from '@herobids/db';
+import { agents, agentRuntimeSessions, agentUpdates, users, AgentRepository, AGENT_UPDATE_TERMINAL_STATES, isTeardownInProgress, TEARDOWN_IN_PROGRESS_MESSAGE } from '@herobids/db';
 import { isPinnedImageRef, normalizePersistedAiModelConfig, resolveEffectiveLlmSelection, type ModelDefaults } from '@herobids/domain';
 import { ok, err, type Result } from '@herobids/domain';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
@@ -17,6 +17,7 @@ export type AgentLifecycleError =
   | { code: 'agent.model_selection_incomplete'; message: string }
   | { code: 'agent.skill_portability'; message: string }
   | { code: 'agent.update_in_progress'; message: string; updateId: string }
+  | { code: 'agent.teardown_in_progress'; message: string }
   | { code: 'agent.update_not_running'; message: string }
   | { code: 'agent.update_no_target'; message: string }
   | { code: 'agent.update_not_available'; message: string }
@@ -55,13 +56,17 @@ export async function startAgent(
   try {
     const result = await db.transaction(async (tx) => {
       const [agent] = await tx
-        .select({ status: agents.status, modelPolicy: agents.modelPolicy })
+        .select({ status: agents.status, modelPolicy: agents.modelPolicy, teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt })
         .from(agents)
         .where(and(eq(agents.id, agentId), eq(agents.userId, userId)))
         .for('update');
 
       if (!agent) {
         return { kind: 'not_found' as const };
+      }
+
+      if (isTeardownInProgress(agent.teardownStartedAt, agent.teardownFailedAt)) {
+        return { kind: 'teardown_in_progress' as const };
       }
 
       const activeUpdateId = await findActiveUpdateId(tx, agentId);
@@ -149,6 +154,10 @@ export async function startAgent(
 
     if (result.kind === 'update_in_progress') {
       return err({ code: 'agent.update_in_progress', message: UPDATE_IN_PROGRESS_MESSAGE, updateId: result.updateId });
+    }
+
+    if (result.kind === 'teardown_in_progress') {
+      return err({ code: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
     }
 
     if (result.kind === 'not_stopped') {
@@ -359,15 +368,16 @@ export async function resumeAgent(
   }
 }
 
-// ── Stop ──────────────────────────────────────────────────────────────────
+// ── Shutdown ──────────────────────────────────────────────────────────────
 
-export async function stopAgent(
+/** Destructive stop: the worker removes the container and clears the workspace. Delete uses it before removing the agent. */
+export async function shutdownAgent(
   db: Database,
   agentId: string,
   userId: string,
   tradertonReadClient?: ExternalBackendClient,
   tradertonReadTimeoutMs?: number,
-): Promise<Result<{ status: string }, AgentLifecycleError>> {
+): Promise<Result<{ status: string; wasRunning: boolean }, AgentLifecycleError>> {
   const now = new Date();
 
   try {
@@ -411,28 +421,80 @@ export async function stopAgent(
       return err({ code: 'agent.update_in_progress', message: UPDATE_IN_PROGRESS_MESSAGE, updateId: result.updateId });
     }
 
-    // Fire-and-forget: recompute blueprint performance score after agent stop.
+    // Fire-and-forget: recompute blueprint performance score after agent shutdown.
     // The blueprintId is captured from the transaction result above.
     // Isolated in its own try/catch to prevent synchronous throw from
-    // corrupting the stop result (matches pattern in startAgent).
+    // corrupting the shutdown result (matches pattern in startAgent).
     const stoppedBlueprintId = result.kind === 'stopped' ? result.blueprintId : undefined;
     if (stoppedBlueprintId) {
       try {
         recomputeBlueprintPerformanceScore(db, stoppedBlueprintId, tradertonReadClient, tradertonReadTimeoutMs).catch((err) => {
-          console.error('Failed to recompute blueprint performance score on agent stop', { err, agentId });
+          console.error('Failed to recompute blueprint performance score on agent shutdown', { err, agentId });
         });
       } catch {
         // noop
       }
     }
 
-    return ok({ status: 'stopped' });
+    return ok({ status: 'stopped', wasRunning: result.kind === 'stopped' });
   } catch (cause) {
     return err({
       code: 'agent.internal_error',
-      message: cause instanceof Error ? cause.message : 'Unexpected error stopping agent',
+      message: cause instanceof Error ? cause.message : 'Unexpected error shutting down agent',
     });
   }
+}
+
+/** The outcome of beginTeardown. `claimed` carries the timestamp the matching endTeardown must present. */
+export type TeardownClaim =
+  | { kind: 'claimed'; claimedAt: Date }
+  | { kind: 'not_found' }
+  | { kind: 'in_progress' };
+
+/**
+ * Claims every listed agent in one transaction, so a claim is all or nothing and never has to be undone. Returns `claimed`
+ * only when every agent was free. It then sets teardownStartedAt and clears teardownFailedAt, so a Delete retry takes a
+ * failed claim over. When any holds a live claim, nothing is set and the result is `in_progress`, so a second Delete is
+ * refused at once. A missing row is `not_found`. The row lock serialises concurrent claims. The caller passes claimedAt
+ * to endTeardown or markTeardownFailed.
+ */
+export async function beginTeardown(db: Database, agentIds: string[], userId: string): Promise<TeardownClaim> {
+  return db.transaction(async (tx): Promise<TeardownClaim> => {
+    const rows = await tx
+      .select({ id: agents.id, teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt })
+      .from(agents)
+      .where(and(inArray(agents.id, agentIds), eq(agents.userId, userId)))
+      // Locks in id order, so overlapping multi-agent claims take their row locks in the same order and cannot deadlock.
+      .orderBy(asc(agents.id))
+      .for('update');
+    if (rows.length < agentIds.length) return { kind: 'not_found' };
+    // A failed claim is taken over, so only a live claim, one without the failed marker, refuses.
+    if (rows.some((row) => row.teardownFailedAt == null && isTeardownInProgress(row.teardownStartedAt, null))) return { kind: 'in_progress' };
+    const now = new Date();
+    await tx.update(agents).set({ teardownStartedAt: now, teardownFailedAt: null })
+      .where(inArray(agents.id, agentIds));
+    return { kind: 'claimed', claimedAt: now };
+  });
+}
+
+/**
+ * Clears the flag only where it still equals claimedAt. A Delete that outlived the stale window may have been taken
+ * over by a newer one, and its release must not clear that newer claim.
+ */
+export async function endTeardown(db: Database, agentIds: string[], claimedAt: Date): Promise<void> {
+  if (agentIds.length === 0) return;
+  await db.update(agents).set({ teardownStartedAt: null })
+    .where(and(inArray(agents.id, agentIds), eq(agents.teardownStartedAt, claimedAt)));
+}
+
+/**
+ * Marks the claim as failed. The flag stays set and does not expire, so Start, Edit and writers stay refused until a
+ * Delete retry takes it over. Matches claimedAt like endTeardown, so an attempt that outlived its claim cannot mark a newer one.
+ */
+export async function markTeardownFailed(db: Database, agentIds: string[], claimedAt: Date): Promise<void> {
+  if (agentIds.length === 0) return;
+  await db.update(agents).set({ teardownFailedAt: new Date() })
+    .where(and(inArray(agents.id, agentIds), eq(agents.teardownStartedAt, claimedAt)));
 }
 
 // ── Update ────────────────────────────────────────────────────────────────
@@ -468,12 +530,15 @@ export async function requestAgentUpdate(
   try {
     return await db.transaction(async (tx) => {
       const [agent] = await tx
-        .select({ status: agents.status })
+        .select({ status: agents.status, teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt })
         .from(agents)
         .where(and(eq(agents.id, agentId), eq(agents.userId, userId)))
         .for('update');
       if (!agent) {
         return err({ code: 'agent.not_found', message: 'Agent not found' });
+      }
+      if (isTeardownInProgress(agent.teardownStartedAt, agent.teardownFailedAt)) {
+        return err({ code: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
       }
 
       const repo = new AgentRepository(tx);

@@ -1,4 +1,4 @@
-import type { AgentDeletePreview, AgentDeleteScope } from '../../lib/api-client.js';
+import type { AgentDeleteAgentRef, AgentDeletePreview, AgentDeleteScope } from '../../lib/api-client.js';
 
 export interface AgentDeleteDialogState {
   scope: AgentDeleteScope;
@@ -6,8 +6,10 @@ export interface AgentDeleteDialogState {
   showScopeOptions: boolean;
   agentCount: number;
   botCount: number;
-  /** Subtree agents that are not stopped. Deletion stays blocked until this is empty. */
-  nonStoppedAgents: AgentDeletePreview['nonStoppedAgents'];
+  /** Deleted agents that are not stopped. Delete shuts them down first, so they only warn. */
+  shutdownAgents: AgentDeleteAgentRef[];
+  /** Kept agents that are not stopped. Delete is refused until this is empty. */
+  blockingAgents: AgentDeleteAgentRef[];
   canConfirm: boolean;
 }
 
@@ -19,13 +21,16 @@ export function resolveAgentDeleteDialogState(
   const scope = selectedScope && preview.availableScopes.includes(selectedScope)
     ? selectedScope
     : preview.defaultScope;
-  const counts = preview.scopes[scope] ?? { agentCount: preview.agentCount, botCount: preview.botCount };
+  const counts = preview.scopes[scope];
+  // A scope without its blocker list cannot be shown to be free of kept agents that are not stopped, so it fails closed.
+  const blockers = counts?.blockingAgents;
   return {
     scope,
     showScopeOptions: preview.availableScopes.length > 1,
-    agentCount: counts.agentCount,
-    botCount: counts.botCount,
-    nonStoppedAgents: preview.nonStoppedAgents,
-    canConfirm: preview.nonStoppedAgents.length === 0,
+    agentCount: counts?.agentCount ?? preview.agentCount,
+    botCount: counts?.botCount ?? preview.botCount,
+    shutdownAgents: counts?.shutdownAgents ?? [],
+    blockingAgents: blockers ?? [],
+    canConfirm: blockers !== undefined && blockers.length === 0,
   };
 }

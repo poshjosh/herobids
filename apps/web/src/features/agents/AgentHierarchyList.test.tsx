@@ -11,7 +11,6 @@ vi.mock('../../lib/api-client.js', () => ({
   ApiError: class ApiError extends Error {},
   agents: {
     pause: vi.fn(),
-    stop: vi.fn(),
     sendMessage: vi.fn(),
     getConnections: vi.fn(() => new Promise(() => {})),
   },
@@ -86,33 +85,33 @@ function childOf(status: Agent['status']): Agent {
 }
 
 const PAUSE_ICON = 'aria-label="Pause"';
-const STOP_ICON = 'aria-label="Stop"';
+const STOP_OR_SHUTDOWN_ICON = /aria-label="(Stop|Shutdown)"/;
 
 describe('AgentHierarchyList child actions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it('shows Pause and Stop icons on a child card whose status allows them', () => {
+  it('shows Pause on a child card whose status allows it, and no Stop icon', () => {
     const html = renderTree([PARENT, childOf('active')]);
 
-    // One Pause and one Stop for the parent card, and one each for the child card.
+    // One Pause for the parent card and one for the child card.
     expect(html.split(PAUSE_ICON)).toHaveLength(3);
-    expect(html.split(STOP_ICON)).toHaveLength(3);
+    expect(html).not.toMatch(STOP_OR_SHUTDOWN_ICON);
   });
 
-  it('offers only Stop for a paused child', () => {
+  it('offers no Pause for a paused child and no Stop icon', () => {
     const html = renderTree([PARENT, childOf('paused')]);
 
     expect(html.split(PAUSE_ICON)).toHaveLength(2);
-    expect(html.split(STOP_ICON)).toHaveLength(3);
+    expect(html).not.toMatch(STOP_OR_SHUTDOWN_ICON);
   });
 
-  it('hides Pause and Stop for a child whose status allows neither', () => {
+  it('hides Pause for a child whose status does not allow it', () => {
     const html = renderTree([PARENT, childOf('stopped')]);
 
     expect(html.split(PAUSE_ICON)).toHaveLength(2);
-    expect(html.split(STOP_ICON)).toHaveLength(2);
+    expect(html).not.toMatch(STOP_OR_SHUTDOWN_ICON);
   });
 });
 

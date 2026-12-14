@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import { requireDirectChildOfActingAgent, requireUserCaller } from '../plugins/auth.js';
 import { consumeTokenBucketToken } from '../services/token-bucket.js';
+import { isTeardownInProgress, TEARDOWN_IN_PROGRESS_MESSAGE, AgentTeardownInProgressError, assertNoTeardownInProgress } from '@herobids/db';
 import { userMessageReceiptState } from '../services/user-message-receipt.js';
 import { eq, and, asc, isNull } from 'drizzle-orm';
 import type { Database } from '@herobids/db';
@@ -233,6 +234,9 @@ export async function agentInteractivityRoutes(
     const [agent] = await db.select().from(agents)
       .where(and(eq(agents.id, id), eq(agents.userId, request.userId)));
     if (!agent) return reply.status(404).send({ error: 'not_found' });
+    if (isTeardownInProgress(agent.teardownStartedAt, agent.teardownFailedAt)) {
+      return reply.status(409).send({ error: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
+    }
 
     if (agent.status !== 'stopped') {
       return reply.status(409).send({
@@ -412,6 +416,7 @@ export async function agentInteractivityRoutes(
           };
         },
         commitLocal: async (tx, markLocalCommitted) => {
+          await assertNoTeardownInProgress(tx, id);
           await tx.update(agents).set(updateValues).where(and(eq(agents.id, id), eq(agents.userId, request.userId)));
           if (childAllowance) {
             await recordAgentAuditEvent(tx, {
@@ -430,6 +435,9 @@ export async function agentInteractivityRoutes(
         },
       });
     } catch (error) {
+      if (error instanceof AgentTeardownInProgressError) {
+        return reply.status(409).send({ error: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
+      }
       if (error instanceof TradingProfileCeilingViolationError) {
         return reply.status(400).send({ error: 'validation_error', message: error.message });
       }

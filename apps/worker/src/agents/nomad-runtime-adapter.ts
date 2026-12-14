@@ -597,6 +597,8 @@ export class NomadRuntimeAdapter implements RuntimePort {
   private readonly config: NomadRuntimeAdapterConfig;
   private readonly terminationHandlers = new Set<RuntimeTerminationHandler>();
   private readonly knownAllocations = new Map<string, { agentId: string; sessionId: string; status: RuntimeStatus }>();
+  /** Purged jobs of a deleted agent whose allocations had not exited when a delete attempt gave up. A retry waits on them by ID, since they are no longer listed. In-process: assumes the worker runs as one replica. */
+  private readonly jobsAwaitingExit = new Map<string, Set<string>>();
   private terminationTimer: ReturnType<typeof setInterval> | null = null;
   private readonly requestTimeoutMs: number;
   private readonly pollIntervalMs: number;
@@ -1438,9 +1440,11 @@ export class NomadRuntimeAdapter implements RuntimePort {
    * list and all-terminal statuses count as exited. Lookup errors are retried until the deadline. On timeout the
    * message carries IDs only, never Nomad's response text.
    */
-  private async awaitAllocationsExited(jobId: string): Promise<Result<void, RuntimeError>> {
+  private async awaitAllocationsExited(
+    jobId: string,
+    deadline: number = Date.now() + ALLOCATION_EXIT_TIMEOUT_MS,
+  ): Promise<Result<void, RuntimeError>> {
     const intervalMs = this.config.candidateReadyPollIntervalMs;
-    const deadline = Date.now() + ALLOCATION_EXIT_TIMEOUT_MS;
     let lastReason: string;
     for (;;) {
       try {
@@ -1527,13 +1531,29 @@ export class NomadRuntimeAdapter implements RuntimePort {
     }
 
     let removed = 0;
+    const exitWaitIds = new Set(this.jobsAwaitingExit.get(agentId));
     const failedRuntimeIds: string[] = [];
     for (const { ID: jobId } of jobs) {
       if (!isJobOfAgent(jobId, agentId)) continue;
       const outcome = await this.purgeJobOfAgent(jobId, agentId);
-      if (outcome === 'removed') removed += 1;
-      else if (outcome === 'failed') failedRuntimeIds.push(jobId);
+      if (outcome === 'failed') failedRuntimeIds.push(jobId);
+      else if (outcome === 'purged' || outcome === 'vanished') exitWaitIds.add(jobId);
+      if (outcome === 'purged') removed += 1;
     }
+    // The canonical job is awaited by ID even when it is not listed. An earlier attempt may have purged it, and its
+    // allocations stay queryable until garbage collection. Its ID comes from the agent ID, so a restart does not lose it.
+    const canonicalJobId = agentJobId(agentId);
+    if (!jobs.some(({ ID }) => ID === canonicalJobId)) exitWaitIds.add(canonicalJobId);
+
+    // A purge only asks Nomad to stop a job. Each purged job must have its allocations exit, and the waits share one deadline.
+    const deadline = Date.now() + ALLOCATION_EXIT_TIMEOUT_MS;
+    const exits = await Promise.all(
+      [...exitWaitIds].map(async (jobId) => ({ jobId, exited: await this.awaitAllocationsExited(jobId, deadline) })),
+    );
+    const stillRunning = exits.filter(({ exited }) => !exited.ok).map(({ jobId }) => jobId);
+    if (stillRunning.length > 0) this.jobsAwaitingExit.set(agentId, new Set(stillRunning));
+    else this.jobsAwaitingExit.delete(agentId);
+    failedRuntimeIds.push(...stillRunning);
 
     if (failedRuntimeIds.length > 0) {
       return err({
@@ -1549,12 +1569,12 @@ export class NomadRuntimeAdapter implements RuntimePort {
   /**
    * Purges one job after a second check on its Meta: a job that names another agent is left alone, and a
    * candidate-format job with no Meta is left alone too.
-   * A job that vanished since the listing counts as already gone.
+   * A job that vanished since the listing is 'vanished'. An earlier attempt may have purged it, so its exit is still awaited.
    */
-  private async purgeJobOfAgent(jobId: string, agentId: string): Promise<'removed' | 'skipped' | 'failed'> {
+  private async purgeJobOfAgent(jobId: string, agentId: string): Promise<'purged' | 'vanished' | 'skipped' | 'failed'> {
     try {
       const job = await this.fetchJob(jobId);
-      if (!job) return 'skipped';
+      if (!job) return 'vanished';
       // Only the exact `agent-<id>` name may go without Meta. A suffixed job must name this agent, so a name match alone never purges it.
       const metaAgentId = job.Meta?.['herobids.agentId'];
       const nameIsCanonical = jobId === agentJobId(agentId);
@@ -1573,7 +1593,7 @@ export class NomadRuntimeAdapter implements RuntimePort {
       logger.warn({ agentId, jobId, code: stopped.error.code }, 'Failed to purge Nomad job of deleted agent');
       return 'failed';
     }
-    return 'removed';
+    return 'purged';
   }
 
 

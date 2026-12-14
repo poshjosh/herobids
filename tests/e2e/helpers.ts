@@ -7,8 +7,8 @@
 
 import type { APIRequestContext, Page } from '@playwright/test';
 import { expect } from '@playwright/test';
-import { eq } from 'drizzle-orm';
-import { closeDatabase, ConversationRepository, createDatabase, connections } from '@herobids/db';
+import { eq, and } from 'drizzle-orm';
+import { agentRuntimeSessions, agents, closeDatabase, ConversationRepository, createDatabase, connections } from '@herobids/db';
 
 export const TEST_EMAIL = `e2e-${Date.now()}@test.local`;
 export const TEST_PASSWORD = 'TestPassword123!';
@@ -366,6 +366,23 @@ export async function setupTradingLink(
 
   const body = await response.json() as { connection: { id: string; resolvedVenueAccountId?: string } };
   return { connectionId: body.connection.id };
+}
+
+/**
+ * Mark a started agent active, as the worker does once its runtime is promoted from starting. E2E has no worker, so
+ * the journey writes the state straight to the database. Pause is offered for an active agent, and Stop is never.
+ */
+export async function seedActiveAgent(agentId: string): Promise<void> {
+  const databaseUrl = process.env['DATABASE_URL'] ?? 'postgres://herobids:herobids@localhost:5432/herobids';
+  const db = createDatabase(databaseUrl);
+  try {
+    await db.update(agents).set({ status: 'active' }).where(eq(agents.id, agentId));
+    await db.update(agentRuntimeSessions)
+      .set({ status: 'running' })
+      .where(and(eq(agentRuntimeSessions.agentId, agentId), eq(agentRuntimeSessions.status, 'starting')));
+  } finally {
+    await closeDatabase(db);
+  }
 }
 
 /**

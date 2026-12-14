@@ -1,21 +1,18 @@
 /**
- * Journey 5: Agent lifecycle — start, see status change, stop
+ * Journey 5: Agent start lifecycle
  *
- * Verifies the start/stop lifecycle from the UI.  Pause and resume require the
- * agent to reach 'active' status, which only happens when the worker promotes it
- * from 'starting'.  Without a running worker those transitions cannot be driven
- * from the UI, so this test covers the start → starting → stop → stopped path,
- * which is fully exercisable against the API alone.
+ * Verifies that a user can start an agent and see it starting. Pause needs the agent to reach 'active', which only
+ * happens when the worker promotes it from 'starting'. The UI has no Stop: Shutdown is hidden and only Delete uses it.
  */
 
-import { registerUser, ensureUserAiModelSettings } from '../helpers.js';
+import { registerUser, ensureUserAiModelSettings, seedActiveAgent } from '../helpers.js';
 import { test, expect } from '@playwright/test';
 
 const EMAIL = `j5-${Date.now()}@e2e.local`;
 const PASSWORD = 'E2ePassword5!';
 
-test.describe('Journey 5: Agent start / stop lifecycle', () => {
-  test('user can start an agent and then stop it', async ({ page, request }) => {
+test.describe('Journey 5: Agent start lifecycle', () => {
+  test('user can start an agent and see it starting, with no Stop offered', async ({ page, request }) => {
     await registerUser(page, EMAIL, PASSWORD, 'E2E User J5');
 
     const token = await page.evaluate(() => localStorage.getItem('hb_session_token'));
@@ -51,13 +48,13 @@ test.describe('Journey 5: Agent start / stop lifecycle', () => {
     // Status should transition to 'starting'
     await expect(page.getByText(/starting/i).first()).toBeVisible({ timeout: 10_000 });
 
-    // The Stop button should now be visible (canStop includes 'starting')
-    await expect(page.getByRole('button', { name: /^stop$/i })).toBeVisible({ timeout: 5000 });
+    // Stop is not offered in the UI. Pause appears only once the agent is active.
+    await expect(page.getByRole('button', { name: /^stop$/i })).toHaveCount(0);
 
-    // Stop the agent via the UI button
-    await page.getByRole('button', { name: /^stop$/i }).click();
-
-    // Status should return to 'stopped'
-    await expect(page.getByText('stopped', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
+    // The worker promotes a started agent to active. E2E has no worker, so the journey seeds that state.
+    await seedActiveAgent(agentId);
+    await page.reload();
+    await expect(page.getByRole('button', { name: /^Pause$/ }).first()).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByRole('button', { name: /^stop$/i })).toHaveCount(0);
   });
 });

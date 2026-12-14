@@ -1,0 +1,1 @@
+ALTER TABLE "agents" ADD COLUMN "teardown_started_at" timestamp with time zone;

@@ -19,8 +19,9 @@ const OTHER_AGENT_JOB = 'agent-99999999-2222-3333-4444-555555555555-abcdef12';
 
 interface Call { method: string; path: string }
 
-/** Fake Nomad HTTP client. Only the promoted job exists. Every other job ID is a 404. */
+/** Fake Nomad HTTP client. Only the promoted job exists. Every other job ID is a 404. A purge stops the promoted job's allocation. */
 function fakeNomadClient(calls: Call[]): NomadClient {
+  let promotedPurged = false;
   const request = vi.fn(async (path: string, options: { method: string }) => {
     calls.push({ method: options.method, path });
     const json = (body: unknown, status = 200): Response =>
@@ -31,11 +32,12 @@ function fakeNomadClient(calls: Call[]): NomadClient {
     }
     const isPromoted = path.startsWith(`/v1/job/${encodeURIComponent(PROMOTED_JOB)}`);
     if (options.method === 'GET' && path.includes('/allocations')) {
-      return json(isPromoted ? [{ ID: 'alloc-1', ClientStatus: 'running' }] : []);
+      return json(isPromoted && !promotedPurged ? [{ ID: 'alloc-1', ClientStatus: 'running' }] : []);
     }
     if (options.method === 'GET') {
       return isPromoted ? json({ ID: PROMOTED_JOB, Meta: { 'herobids.agentId': AGENT_ID, 'herobids.sessionId': SESSION_ID } }) : json({}, 404);
     }
+    if (options.method === 'DELETE' && isPromoted && path.includes('purge=true')) promotedPurged = true;
     return json({});
   });
   return { request } as unknown as NomadClient;
