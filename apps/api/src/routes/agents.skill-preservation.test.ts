@@ -90,13 +90,17 @@ describe('agent routes skill preservation', () => {
           return makeChain([updatedAgent]);
         }
         if (selectCount === 10) {
-          // Transactional re-read verifies that active connections are unchanged.
+          // Transactional active-update lookup under the row lock: no update is active.
           return makeChain([]);
         }
         if (selectCount === 11) {
-          return makeChain([{ skillId: 'paid-skill', skillRevisionId: 'paid-skill:v2' }]);
+          // Transactional re-read verifies that active connections are unchanged.
+          return makeChain([]);
         }
         if (selectCount === 12) {
+          return makeChain([{ skillId: 'paid-skill', skillRevisionId: 'paid-skill:v2' }]);
+        }
+        if (selectCount === 13) {
           return makeChain([updatedAgent]);
         }
         return makeChain([{ skillId: 'paid-skill' }]);

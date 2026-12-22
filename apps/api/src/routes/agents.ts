@@ -722,6 +722,12 @@ class AgentNotEditableError extends Error {
   }
 }
 
+class AgentUpdateInProgressError extends Error {
+  constructor(readonly updateId: string) {
+    super('An update is in progress for this agent. Wait for it to finish or cancel it.');
+  }
+}
+
 function agentNotEditablePayload(status: string) {
   return errorPayload(
     'agent_not_editable',
@@ -2563,6 +2569,9 @@ export async function agentRoutes(
           throw new Error('agent changed before update could be committed');
         }
         if (isTeardownInProgress(currentAgent.teardownStartedAt, currentAgent.teardownFailedAt)) throw new AgentTeardownInProgressError();
+        // Checked under the same row lock, so an update created after this read waits for this commit (D7).
+        const activeUpdateId = await findActiveUpdateId(tx, id);
+        if (activeUpdateId) throw new AgentUpdateInProgressError(activeUpdateId);
         // The pre-transaction status check can be stale: a Resume may have committed since. Re-check under the lock.
         if (!['stopped', 'crashed', 'paused'].includes(currentAgent.status)) throw new AgentNotEditableError(currentAgent.status);
         const priorProfileConnections = await loadActiveTradingProfileConnections(tx, id);
@@ -2705,6 +2714,7 @@ export async function agentRoutes(
       if (error instanceof ConnectionValidationError) return reply.status(error.status).send(error.body);
       if (error instanceof AgentTeardownInProgressError) return reply.status(409).send(errorPayload('agent.teardown_in_progress', TEARDOWN_IN_PROGRESS_MESSAGE));
       if (error instanceof AgentNotEditableError) return reply.status(409).send(agentNotEditablePayload(error.status));
+      if (error instanceof AgentUpdateInProgressError) return reply.status(409).send(errorPayload('agent.update_in_progress', error.message, { updateId: error.updateId }));
       if (error instanceof TradingProfileCeilingViolationError) return reply.status(400).send({ error: 'validation_error', message: error.message });
       if (error instanceof TradingProfileScanValidationError) return reply.status(400).send({ error: 'validation_error', message: error.message });
       throw error;

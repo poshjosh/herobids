@@ -11,7 +11,7 @@ import type { Database } from '@herobids/db';
 import { AgentRepository, AgentDocumentsRepository, OutboundAttachmentAuditRepository, agents, agentConnections, chatAddresses, agentSkills, recordAgentAuditEvent, resolveSkillAssignmentsForUser, setChatAddress, syncAgentSkillAssignmentsInTx, isChatAddressClaimedByOtherUser, clearChatSuppression, users } from '@herobids/db';
 import { childAllowanceForNewAssignment } from '../agents/child-allowance-assignment.js';
 import { consumeTelegramLinkToken } from '../agents/telegram-link-token.js';
-import { DEFAULT_AGENT_UPDATE_TARGET, type AgentUpdateTarget } from '../services/agent-lifecycle-service.js';
+import { DEFAULT_AGENT_UPDATE_TARGET, findActiveUpdateId, type AgentUpdateTarget } from '../services/agent-lifecycle-service.js';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
 import type { InboundChatMessage, StagedOutboundCopies } from '@herobids/domain';
 import { DecisionApprovalRepository } from '@herobids/db';
@@ -124,6 +124,12 @@ function documentErrorStatus(code: string): number {
     case 'outbound_attachment.too_many':
     case 'outbound_attachment.duplicate': return 400;
     default: return 500;
+  }
+}
+
+class AgentUpdateInProgressError extends Error {
+  constructor(readonly updateId: string) {
+    super('An update is in progress for this agent. Wait for it to finish or cancel it.');
   }
 }
 
@@ -418,6 +424,9 @@ export async function agentInteractivityRoutes(
         },
         commitLocal: async (tx, markLocalCommitted) => {
           await assertNoTeardownInProgress(tx, id);
+          // Runs after the row lock taken by assertNoTeardownInProgress, so an update created after this read waits (D7).
+          const activeUpdateId = await findActiveUpdateId(tx, id);
+          if (activeUpdateId) throw new AgentUpdateInProgressError(activeUpdateId);
           await tx.update(agents).set(updateValues).where(and(eq(agents.id, id), eq(agents.userId, request.userId)));
           if (childAllowance) {
             await recordAgentAuditEvent(tx, {
@@ -438,6 +447,9 @@ export async function agentInteractivityRoutes(
     } catch (error) {
       if (error instanceof AgentTeardownInProgressError) {
         return reply.status(409).send({ error: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
+      }
+      if (error instanceof AgentUpdateInProgressError) {
+        return reply.status(409).send({ error: 'agent.update_in_progress', message: error.message, params: { updateId: error.updateId } });
       }
       if (error instanceof TradingProfileCeilingViolationError) {
         return reply.status(400).send({ error: 'validation_error', message: error.message });

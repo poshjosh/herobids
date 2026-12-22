@@ -3,7 +3,7 @@ import Fastify from 'fastify';
 import { agentInteractivityRoutes as registerAgentInteractivityRoutes, telegramWebhookHandler } from './agent-interactivity.js';
 import { ChatTypingIndicator } from './chat-typing-indicator.js';
 import { registerBackendRefFamilies } from './agent-config-helpers.js';
-import { chatSuppressions, type Database } from '@herobids/db';
+import { agentUpdates, chatSuppressions, type Database } from '@herobids/db';
 import type { ResolvedTelegramChatConfig } from '@herobids/domain';
 import { AlertsConfigSchema, MessagingConfigSchema, resolveTelegramChatConfig } from '@herobids/domain';
 import { AGENT_STREAM_MAXLEN } from '@herobids/domain';
@@ -43,11 +43,27 @@ function buildProfileSaga(db: Database) {
   };
 }
 
+/**
+ * The active-update lookup (agent_updates) that a PUT commit runs is answered as "no active update" here, and it is
+ * not counted in the sequenced select reads the tests queue, so those reads keep their positions.
+ */
+function skipActiveUpdateLookups(db: Database): Database {
+  const select = db.select;
+  (db as { select: unknown }).select = (...selectArgs: unknown[]) => ({
+    from: (table: unknown) => (
+      table === agentUpdates
+        ? makeChain([])
+        : (select as unknown as (...a: unknown[]) => { from: (t: unknown) => unknown }).apply(db, selectArgs).from(table)
+    ),
+  });
+  return db;
+}
+
 function agentInteractivityRoutes(
   ...args: Parameters<typeof registerAgentInteractivityRoutes>
 ): ReturnType<typeof registerAgentInteractivityRoutes> {
   return registerAgentInteractivityRoutes(
-    args[0], args[1], args[2], args[3], args[4], args[5], buildProfileSaga(args[1]) as never, args[7], args[8],
+    args[0], skipActiveUpdateLookups(args[1]), args[2], args[3], args[4], args[5], buildProfileSaga(args[1]) as never, args[7], args[8],
   );
 }
 

@@ -1800,6 +1800,41 @@ describe('agent routes config update (PATCH /agents/:id)', () => {
     expect(res.json().error).toBe('agent_not_editable');
   });
 
+  it('refuses PATCH with 409 agent.update_in_progress while an update is active, and writes nothing', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+      agentUpdateRows: [{ ...UPDATE_ROW_DEFAULTS, id: 'update-1', agentId: 'agent-1', state: 'requested' }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { name: 'new name' } });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.update_in_progress', params: { updateId: 'update-1' } });
+    expect(updateSets).not.toContainEqual(expect.objectContaining({ name: 'new name' }));
+  });
+
+  it('accepts PATCH when no update is active', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+      activeLinkRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'stopped', skillIds: [], name: 'new name', prompt: 'p' }],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { name: 'new name' } });
+
+    expect(res.statusCode).toBe(200);
+    expect(updateSets).toContainEqual(expect.objectContaining({ name: 'new name' }));
+  });
+
   it('rejects reserved Telegram broadcast names on update', async () => {
     const { agentRoutes } = await import('./agents.js');
     const { db } = buildDb({

@@ -145,3 +145,5 @@ All decisions D1 to D8 are accepted. Field coverage is complete; it adds three f
 - **p5 (target ref): DONE.** Pending-edit resume skips the same-image refusal, and uses the current image when no pin is configured. User-facing Update keeps both refusals.
 - **p6 (blueprint publish): DONE.** A successful apply-edits update publishes the baseline (blueprint revision and start snapshot) in the same transaction as the done write and the pause lift. A held baseline keeps the pause (`baseline_unpublished`). Migration 0100 does not backfill: a legacy paused agent takes the apply-edits path once on its first resume (one rebuild).
 - **Not verified:** the Docker manual run, and the Postgres DB integration suite for the last change set.
+
+- **p7 (edit lock): DONE.** PATCH and PUT return 409 `agent.update_in_progress` while an update is active. The check runs inside the locked transaction.
