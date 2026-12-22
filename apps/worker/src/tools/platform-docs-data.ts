@@ -294,6 +294,7 @@ Agents operate on a tick-based lifecycle:
 3. Paused: Agent stops ticking but retains all state (positions, memory, bots). Can be resumed.
    While paused there are no scout/judge ticks and no market or watch wakes; trade decisions are rejected.
    Bots keep running. User messages received while paused are kept and answered on the first tick after resume.
+   A paused agent can be edited. Trading profile changes apply immediately. Other edits apply on resume: the agent is rebuilt on the current or latest image through the update path, keeps its workspace files, then resumes. If the rebuild fails, the agent stays paused and the edits stay pending.
 4. Stopped: Agent is fully stopped. All bots stopped. Memory, settings, trading state and history are preserved, but workspace files are cleared. Can be restarted.
 
 Agent states:
@@ -306,7 +307,7 @@ Agent states:
 Lifecycle actions:
 - Start: Transitions from stopped → starting → active
 - Pause: Transitions to paused (takes effect by the next scheduled tick)
-- Resume: Transitions from paused → active (takes effect within the operator-configured pause poll interval)
+- Resume: Transitions from paused → active (takes effect within the operator-configured pause poll interval). With pending edits, resume first rebuilds the agent (the update path, workspace kept) and shows "applying your edits". The user can instead use "Resume without applying edits", which keeps the edits pending. A paused agent with no running container cannot apply pending edits: stop it and start it again.
 - Stop: Transitions from any running state → stopped. Clears workspace files
 - Restart: Stop then start. Clears workspace files
 - Update: The user moves a running agent to the latest agent version from its page in the web app. Workspace files are kept. Stopped and crashed agents cannot be updated
@@ -1414,6 +1415,12 @@ When a newer version of the agent software is available, open your agent's page 
 
 **Stop and restart clear the workspace files** (the files your agent wrote while running). Pause and Resume do not touch them. Use Update when you want the newest version and your files.
 
+## Can I edit my agent while it is paused?
+
+Yes. The agent stays paused. Trading profile changes apply immediately. Other changes apply when you resume: the agent is rebuilt on the current or latest image, keeps its workspace files, and then resumes. If the rebuild fails, the agent stays paused and your edits stay pending. Retry the resume, or use **Resume without applying edits** to resume on the old version and keep the edits pending.
+
+If a paused agent has no running container, it cannot apply pending edits. Stop it and start it again to apply them.
+
 ## What is the scout-judge model, and how does escalation work?
 
 OpenAIdom uses a two-stage LLM routing system to balance cost and decision quality:
@@ -1438,7 +1445,7 @@ OpenAIdom lets you set spending limits so you never get a surprise bill. There a
 You can set your own caps from the **Billing** page at any time. If you do not set any caps, no spending limits are enforced.
 
 See [Agent Billing Limits](/docs/agents/billing-limits) for the full explanation.`,
-    headings: ['How do approvals work?', 'How do I talk to my agent from Telegram?', 'How do I update my agent to the latest version?', 'What is the scout-judge model, and how does escalation work?', 'When does escalation happen?', 'What are billing limits, and what happens when I hit them?'],
+    headings: ['How do approvals work?', 'How do I talk to my agent from Telegram?', 'How do I update my agent to the latest version?', 'Can I edit my agent while it is paused?', 'What is the scout-judge model, and how does escalation work?', 'When does escalation happen?', 'What are billing limits, and what happens when I hit them?'],
     tags: ['faqs', 'help'],
   },
   {

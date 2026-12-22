@@ -53,7 +53,9 @@ When a newer version of the agent software is available, open your agent's page 
 
 ## Can I edit my agent while it is paused?
 
-Yes. Trading profile changes apply immediately. Other changes apply the next time you start the agent.
+Yes. The agent stays paused. Trading profile changes apply immediately. Other changes apply when you resume: the agent is rebuilt on the current or latest image, keeps its workspace files, and then resumes. If the rebuild fails, the agent stays paused and your edits stay pending. Retry the resume, or use **Resume without applying edits** to resume on the old version and keep the edits pending.
+
+If a paused agent has no running container, it cannot apply pending edits. Stop it and start it again to apply them.
 
 ## What is the scout-judge model, and how does escalation work?
 

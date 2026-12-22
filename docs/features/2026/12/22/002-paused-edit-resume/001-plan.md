@@ -154,3 +154,5 @@ All decisions D1 to D8 are accepted. Field coverage is complete; it adds three f
 - **p9 (billing gate, D8): DONE.** The billing check runs in the worker's candidate launch for apply-edits updates only (`meta.reason === 'apply_edits'`). A refusal before promotion keeps the user's pause and the pending edits. A user-paused agent with pending edits and no runtime session is refused with 409 `agent.update_not_running`, including with `skipPendingEdits`. Billing refusal codes show their own message on the web. Arabic and Hindi billing strings need a native-speaker check.
 - **Resolved decisions:** billing placement is in the worker candidate launch; no-session agents are refused (not plain-resumed).
 - **Known gap:** the web escape-hatch button still shows for a no-session user pause, and gets the 409.
+
+- **p10 (copy and docs): DONE.** Pending-changes copy, onboarding copy, FAQ, platform docs and CHANGELOG (Unreleased) match the MVP. The released v0.12.0 CHANGELOG line is unchanged. Arabic and Hindi strings need native review.

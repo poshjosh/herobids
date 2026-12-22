@@ -442,6 +442,7 @@ Agents operate on a tick-based lifecycle:
 3. Paused: Agent stops ticking but retains all state (positions, memory, bots). Can be resumed.
    While paused there are no scout/judge ticks and no market or watch wakes; trade decisions are rejected.
    Bots keep running. User messages received while paused are kept and answered on the first tick after resume.
+   A paused agent can be edited. Trading profile changes apply immediately. Other edits apply on resume: the agent is rebuilt on the current or latest image through the update path, keeps its workspace files, then resumes. If the rebuild fails, the agent stays paused and the edits stay pending.
 4. Stopped: Agent is fully stopped. All bots stopped. Memory, settings, trading state and history are preserved, but workspace files are cleared. Can be restarted.
 
 Agent states:
@@ -454,7 +455,7 @@ Agent states:
 Lifecycle actions:
 - Start: Transitions from stopped → starting → active
 - Pause: Transitions to paused (takes effect by the next scheduled tick)
-- Resume: Transitions from paused → active (takes effect within the operator-configured pause poll interval)
+- Resume: Transitions from paused → active (takes effect within the operator-configured pause poll interval). With pending edits, resume first rebuilds the agent (the update path, workspace kept) and shows "applying your edits". The user can instead use "Resume without applying edits", which keeps the edits pending. A paused agent with no running container cannot apply pending edits: stop it and start it again.
 - Stop: Transitions from any running state → stopped. Clears workspace files
 - Restart: Stop then start. Clears workspace files
 - Update: The user moves a running agent to the latest agent version from its page in the web app. Workspace files are kept. Stopped and crashed agents cannot be updated
