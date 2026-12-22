@@ -364,6 +364,83 @@ describe.skipIf(!BASE_URL)('AgentRepository update pause and resume (integration
   });
 });
 
+describe.skipIf(!BASE_URL)('AgentRepository.completeApplyEditsUpdate (integration)', () => {
+  let scratch: ScratchDatabase;
+  let pool: postgres.Sql;
+  let repo: AgentRepository;
+
+  beforeAll(async () => {
+    scratch = await createScratchDatabase(BASE_URL!, ALL_MIGRATIONS);
+    const { host, port, user, pass, database } = scratch.sql.options;
+    pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
+    repo = new AgentRepository(drizzle(pool, { schema }));
+  }, 120_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await scratch?.drop();
+  });
+
+  beforeEach(async () => {
+    await truncate(scratch.sql, 'agent_updates', 'agents', 'users');
+    await scratch.sql`INSERT INTO users (id, username, display_name, email) VALUES
+      ('user-1', 'owner', 'Owner', 'owner@example.test')`;
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status, pause_state) VALUES
+      ('agent-1', 'user-1', 'Momo', 'p', 'paused', ${scratch.sql.json(userPause)})`;
+    await scratch.sql`INSERT INTO agent_updates (id, agent_id, state) VALUES ('upd-1', 'agent-1', 'retiring')`;
+  });
+
+  const userPause = { reason: 'user', requestedBy: 'user-1', pausedAt: '2026-12-01T10:00:00.000Z' };
+  const donePatch = { promotedAt: new Date('2026-12-22T10:00:00Z'), meta: { sourceRetired: true } };
+
+  async function readAgent() {
+    const [row] = await scratch.sql`SELECT status, pause_state FROM agents WHERE id = 'agent-1'`;
+    return { status: row!.status as string, pauseState: row!.pause_state as Record<string, string> | null };
+  }
+
+  async function readUpdateState() {
+    const [row] = await scratch.sql`SELECT state FROM agent_updates WHERE id = 'upd-1'`;
+    return row!.state as string;
+  }
+
+  it('closes the row as done and lifts the user pause it snapshotted', async () => {
+    const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
+
+    expect(outcome).toEqual({ done: true, lift: 'lifted' });
+    expect(await readUpdateState()).toBe('done');
+    expect(await readAgent()).toEqual({ status: 'active', pauseState: null });
+  });
+
+  it('leaves the pause in place and still closes the row when the pause changed', async () => {
+    const other = { reason: 'user', requestedBy: 'user-2', pausedAt: '2026-12-01T11:00:00.000Z' };
+    await scratch.sql`UPDATE agents SET pause_state = ${scratch.sql.json(other)} WHERE id = 'agent-1'`;
+
+    const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
+
+    expect(outcome).toEqual({ done: true, lift: 'pause_changed' });
+    expect(await readUpdateState()).toBe('done');
+    expect(await readAgent()).toEqual({ status: 'paused', pauseState: other });
+  });
+
+  it('reports not_paused when a user already resumed the agent, and still closes the row', async () => {
+    await scratch.sql`UPDATE agents SET status = 'active', pause_state = NULL WHERE id = 'agent-1'`;
+
+    const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
+
+    expect(outcome).toEqual({ done: true, lift: 'not_paused' });
+    expect(await readUpdateState()).toBe('done');
+    expect(await readAgent()).toEqual({ status: 'active', pauseState: null });
+  });
+
+  it('writes nothing when the row is no longer in the expected state', async () => {
+    const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'transferring', donePatch, userPause);
+
+    expect(outcome).toEqual({ done: false });
+    expect(await readUpdateState()).toBe('retiring');
+    expect(await readAgent()).toEqual({ status: 'paused', pauseState: userPause });
+  });
+});
+
 describe.skipIf(!BASE_URL)('AgentRepository.repinSystemSkillAssignments (integration)', () => {
   let scratch: ScratchDatabase;
   let pool: postgres.Sql;

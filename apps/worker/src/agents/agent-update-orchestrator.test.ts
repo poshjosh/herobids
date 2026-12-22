@@ -3,8 +3,9 @@ import { AgentUpdateOrchestrator, isAgentUpdateLive } from './agent-update-orche
 
 const logError = vi.hoisted(() => vi.fn());
 const logWarn = vi.hoisted(() => vi.fn());
+const logInfo = vi.hoisted(() => vi.fn());
 vi.mock('../logger.js', () => ({
-  createLogger: () => ({ error: logError, warn: logWarn, info: vi.fn(), debug: vi.fn() }),
+  createLogger: () => ({ error: logError, warn: logWarn, info: logInfo, debug: vi.fn() }),
 }));
 
 const AGENT = 'agent-001';
@@ -46,7 +47,7 @@ function makeRepository() {
   const sessions = new Map<string, Session>();
   const updates = new Map<string, UpdateRow>();
   /** The agent row's pause facts. Pause and resume mirror the repository's compare-and-set rules. */
-  const agent: { status: string; pauseState: { reason: string; requestedBy: string } | null } = {
+  const agent: { status: string; pauseState: { reason: string; requestedBy: string; pausedAt?: string } | null } = {
     status: 'active', pauseState: null,
   };
   let seq = 0;
@@ -78,6 +79,28 @@ function makeRepository() {
       agent.status = 'active';
       agent.pauseState = null;
       return true;
+    }),
+    getUserPauseState: vi.fn(async () => {
+      const pause = agent.pauseState;
+      if (agent.status !== 'paused' || !pause || pause.requestedBy !== 'user') return null;
+      return { ...pause };
+    }),
+    // Mirrors the repository transaction: the `done` transition and the pause lift apply together or not at all.
+    completeApplyEditsUpdate: vi.fn(async (
+      id: string, _agentId: string, from: string,
+      patch: Partial<UpdateRow> & { meta?: Record<string, unknown> },
+      snapshot: { reason: string; requestedBy: string; pausedAt: string },
+    ) => {
+      const row = updates.get(id);
+      if (!row || row.state !== from) return { done: false as const };
+      const { meta, ...fields } = patch;
+      Object.assign(row, fields, { state: 'done', updatedAt: new Date() }, meta ? { meta: { ...row.meta, ...meta } } : {});
+      if (agent.status === 'paused' && JSON.stringify(agent.pauseState) === JSON.stringify(snapshot)) {
+        agent.status = 'active';
+        agent.pauseState = null;
+        return { done: true as const, lift: 'lifted' as const };
+      }
+      return { done: true as const, lift: agent.status === 'paused' ? 'pause_changed' as const : 'not_paused' as const };
     }),
     createSession: vi.fn(async (input: { agentId: string; status: string }) => {
       const id = `sess-${++seq}`;
@@ -1519,5 +1542,190 @@ describe('AgentUpdateOrchestrator pause during an update', () => {
       );
       expect(isAgentUpdateLive(updateId)).toBe(false);
     });
+  });
+});
+
+describe('AgentUpdateOrchestrator apply-edits from a user pause', () => {
+  const USER_PAUSE = { reason: 'user', requestedBy: 'user', pausedAt: '2026-12-22T10:00:00.000Z' };
+  let ctx: ReturnType<typeof setup>;
+
+  beforeEach(() => {
+    ctx = setup();
+    ctx.repository.agent.status = 'paused';
+    ctx.repository.agent.pauseState = { ...USER_PAUSE };
+  });
+
+  /** Creates the row the API writes for an apply-edits request: the user's pause snapshot, no pause of the update's own. */
+  async function requestApplyEdits(pausedUserState: typeof USER_PAUSE | null = USER_PAUSE): Promise<string> {
+    const id = 'update-edits-1';
+    await ctx.repository.createAgentUpdate({
+      id, agentId: AGENT, sourceSessionId: 'sess-old', targetImageRef: NEW_TAG_REF,
+      meta: {
+        requestedBy: 'user-1', sourceKind: 'paused', runtimeBackend: 'docker', reason: 'apply_edits',
+        ...(pausedUserState ? { pausedUserState } : {}),
+      },
+    });
+    return id;
+  }
+
+  it('leaves the active update path unchanged: a software_update pause and no edit marker', async () => {
+    ctx.repository.agent.status = 'active';
+    ctx.repository.agent.pauseState = null;
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(final?.state).toBe('done');
+    expect(ctx.repository.pauseAgentForUpdate).toHaveBeenCalledWith(AGENT);
+    expect(ctx.repository.getUserPauseState).not.toHaveBeenCalled();
+    expect(ctx.repository.completeApplyEditsUpdate).not.toHaveBeenCalled();
+    expect(final?.meta).not.toHaveProperty('pausedUserState');
+    expect(ctx.repository.agent).toEqual({ status: 'active', pauseState: null });
+  });
+
+  it('keeps the user pause untouched while the update runs and never writes the update pause', async () => {
+    const seen: Record<string, unknown> = {};
+    const realManifest = ctx.runtime.computeWorkspaceManifest.getMockImplementation()!;
+    ctx.runtime.computeWorkspaceManifest.mockImplementationOnce(async (...args: Parameters<typeof realManifest>) => {
+      seen.preCheck = ctx.repository.agent.pauseState;
+      return realManifest(...args);
+    });
+    const realStart = ctx.runtime.startCandidate.getMockImplementation()!;
+    ctx.runtime.startCandidate.mockImplementationOnce(async (...args: Parameters<typeof realStart>) => {
+      seen.startCandidate = ctx.repository.agent.pauseState;
+      return realStart(...args);
+    });
+
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits());
+
+    expect(seen).toEqual({ preCheck: USER_PAUSE, startCandidate: USER_PAUSE });
+    expect(ctx.repository.pauseAgentForUpdate).not.toHaveBeenCalled();
+    expect(ctx.repository.getUserPauseState).toHaveBeenCalledWith(AGENT);
+    expect(final?.meta).toMatchObject({ pausedUserState: USER_PAUSE });
+  });
+
+  it('returns a pre-promotion failure to the user pause with its original record', async () => {
+    ctx.runtime.transferWorkspace.mockImplementation((async () => ({
+      ok: false as const, error: { code: 'docker.copy_failed', message: 'copy refused' },
+    })) as never);
+
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits());
+
+    expect(final?.state).toBe('failed');
+    expect(final?.failureReason).toBe('agent.update_workspace_transfer_failed');
+    expect(ctx.repository.agent).toEqual({ status: 'paused', pauseState: USER_PAUSE });
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+    expect(ctx.repository.completeApplyEditsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('ends active and lifts the user pause when the edited runtime is promoted', async () => {
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits());
+
+    expect(final?.state).toBe('done');
+    expect(ctx.repository.agent).toEqual({ status: 'active', pauseState: null });
+    expect(ctx.repository.completeApplyEditsUpdate).toHaveBeenCalledWith(
+      final!.id, AGENT, 'retiring', expect.objectContaining({ promotedSessionId: expect.any(String) }), USER_PAUSE,
+    );
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+    // The done write and the lift share one transaction, so no separate done transition runs on this path.
+    expect(ctx.repository.transitionAgentUpdate).not.toHaveBeenCalledWith(final!.id, expect.anything(), 'done', expect.anything());
+    expect(logInfo).not.toHaveBeenCalledWith(expect.anything(), expect.stringContaining('nothing to lift'));
+  });
+
+  it('logs at info, not as an operator alert, when a user resumed the agent before the lift', async () => {
+    const realComplete = ctx.repository.completeApplyEditsUpdate.getMockImplementation()!;
+    ctx.repository.completeApplyEditsUpdate.mockImplementationOnce(async (...args: Parameters<typeof realComplete>) => {
+      ctx.repository.agent.status = 'active';
+      ctx.repository.agent.pauseState = null;
+      return realComplete(...args);
+    });
+
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits());
+
+    expect(final?.state).toBe('done');
+    expect(logInfo).toHaveBeenCalledWith(expect.objectContaining({ updateId: final!.id }), expect.stringContaining('nothing to lift'));
+    expect(logError).not.toHaveBeenCalledWith(expect.objectContaining({ alert: 'operator_action_required', updateId: final!.id }), expect.anything());
+  });
+
+  it('does not lift the user pause when a promoted apply-edits update is rolled back to failed', async () => {
+    // The forward rename fails after promotion on every attempt, so the reverse handover runs and the row ends failed.
+    let forwardRenameFailures = 3;
+    ctx.runtime.rename.mockImplementation(async (ref: string, name: string) => {
+      if (name === CANONICAL && forwardRenameFailures > 0) {
+        forwardRenameFailures -= 1;
+        return { ok: false as const, error: { code: 'docker.rename_failed', message: 'rename refused' } };
+      }
+      ctx.workspaces.set(name, ctx.workspaces.get(ref) ?? []);
+      ctx.workspaces.delete(ref);
+      return { ok: true as const, data: undefined };
+    });
+
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits());
+
+    expect(final?.state).toBe('failed');
+    expect(final?.failureReason).toBe('rolled_back_after_rename');
+    expect(ctx.repository.completeApplyEditsUpdate).not.toHaveBeenCalled();
+    expect(ctx.repository.agent).toEqual({ status: 'paused', pauseState: USER_PAUSE });
+  });
+
+  it('keeps the user pause and refuses the run when the row carries no user-pause snapshot', async () => {
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits(null));
+
+    expect(final).toMatchObject({ state: 'failed', failureReason: 'agent.update_not_running' });
+    expect(ctx.repository.agent).toEqual({ status: 'paused', pauseState: USER_PAUSE });
+    expect(ctx.repository.completeApplyEditsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('leaves a pause that replaced the user pause during the update in place', async () => {
+    const other = { reason: 'user', requestedBy: 'user-2', pausedAt: '2026-12-22T11:00:00.000Z' };
+    ctx.runtime.transferWorkspace.mockImplementationOnce(async (src: string, dst: string) => {
+      ctx.workspaces.set(dst, [...(ctx.workspaces.get(src) ?? [])]);
+      ctx.repository.agent.pauseState = other;
+      return { ok: true as const, data: { bytes: 10 } };
+    });
+
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits());
+
+    expect(final?.state).toBe('done');
+    expect(ctx.repository.completeApplyEditsUpdate).toHaveBeenCalledWith(final!.id, AGENT, 'retiring', expect.anything(), USER_PAUSE);
+    expect(ctx.repository.agent).toEqual({ status: 'paused', pauseState: other });
+    expect(logError).toHaveBeenCalledWith(
+      expect.objectContaining({ alert: 'operator_action_required', updateId: final!.id }), expect.stringContaining('changed'),
+    );
+  });
+
+  it('keeps the user pause and fails closed when the done write loses its compare-and-set', async () => {
+    ctx.repository.completeApplyEditsUpdate.mockImplementationOnce(async () => ({ done: false as const }));
+
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits());
+
+    expect(final?.state).toBe('update_failed');
+    expect(final?.failureReason).toBe('done_transition_lost');
+    expect(ctx.repository.agent).toEqual({ status: 'paused', pauseState: USER_PAUSE });
+  });
+
+  it('keeps the user pause and holds the row when the combined write throws', async () => {
+    ctx.repository.completeApplyEditsUpdate.mockImplementationOnce(async () => { throw new Error('connection reset'); });
+
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits());
+
+    expect(final?.state).toBe('update_failed');
+    expect(final?.failureReason).toBe('crashed_after_promotion');
+    expect(ctx.repository.agent).toEqual({ status: 'paused', pauseState: USER_PAUSE });
+  });
+
+  it('refuses an apply-edits update for an agent with no user pause, with no side effect', async () => {
+    ctx.repository.agent.status = 'active';
+    ctx.repository.agent.pauseState = null;
+
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits());
+
+    expect(final).toMatchObject({ state: 'failed', failureReason: 'agent.update_not_running' });
+    expect(ctx.repository.agent).toEqual({ status: 'active', pauseState: null });
+    expect(ctx.repository.pauseAgentForUpdate).not.toHaveBeenCalled();
+    expect(ctx.repository.createSession).not.toHaveBeenCalled();
+    expect(ctx.repository.completeApplyEditsUpdate).not.toHaveBeenCalled();
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
   });
 });

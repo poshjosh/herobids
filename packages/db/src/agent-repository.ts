@@ -473,6 +473,13 @@ export interface AgentUpdatePatch {
 /**
  * Repository for agent-related persistence.
  */
+export type AgentPauseState = { reason: string; requestedBy: string; pausedAt: string };
+
+/** True only for a pause the user requested. Guardrail, agent and system pauses are never lifted by an apply-edits resume. */
+export function isUserPauseState(pauseState: AgentPauseState | null | undefined): pauseState is AgentPauseState {
+  return pauseState != null && pauseState.requestedBy === 'user';
+}
+
 export class AgentRepository {
   constructor(
     private readonly db: Database | DatabaseTransaction,
@@ -603,6 +610,59 @@ export class AgentRepository {
       sql`${agents.pauseState}->>'requestedBy' = 'system'`,
     )).returning({ id: agents.id });
     return updated.length > 0;
+  }
+
+  /**
+   * The user's own pause, read for an apply-edits update that starts from `paused`. Null when the agent is not
+   * paused, or when its pause is the update system's (`software_update` by `system`), which no edit update keeps.
+   */
+  async getUserPauseState(id: string): Promise<AgentPauseState | null> {
+    const [row] = await this.db.select({ status: agents.status, pauseState: agents.pauseState })
+      .from(agents).where(eq(agents.id, id)).limit(1);
+    if (!row || row.status !== 'paused' || !isUserPauseState(row.pauseState)) return null;
+    return row.pauseState;
+  }
+
+  /**
+   * Lifts the user's pause after an apply-edits update succeeded. Compare-and-set on the pause snapshot taken when
+   * the update started: a pause that differs from it is left in place. Returns false when nothing changed.
+   */
+  async resumeAgentAfterEditUpdate(
+    id: string,
+    pausedUserState: { reason: string; requestedBy: string; pausedAt: string },
+  ): Promise<boolean> {
+    const updated = await this.db.update(agents).set({
+      status: 'active',
+      pauseState: null,
+      updatedAt: new Date(),
+    }).where(and(
+      eq(agents.id, id),
+      eq(agents.status, 'paused'),
+      sql`${agents.pauseState} = ${JSON.stringify(pausedUserState)}::jsonb`,
+    )).returning({ id: agents.id });
+    return updated.length > 0;
+  }
+
+  /**
+   * Closes an apply-edits update as `done` and lifts the user's pause in one transaction, so no terminal row is left
+   * with the agent still paused and no new update can start in between. The agent row is locked first, as in
+   * {@link withAgentLock}. A pause that is already gone or was replaced is reported in `lift` and does not undo
+   * `done`; a thrown error rolls back both writes. `skipped` means the row was not in `from` and nothing was written.
+   */
+  async completeApplyEditsUpdate(
+    id: string,
+    agentId: string,
+    from: AgentUpdateState,
+    patch: AgentUpdatePatch,
+    pausedUserState: AgentPauseState,
+  ): Promise<{ done: false } | { done: true; lift: 'lifted' | 'not_paused' | 'pause_changed' }> {
+    return this.withAgentLock(agentId, async (locked) => {
+      const done = await locked.transitionAgentUpdate(id, from, 'done', patch);
+      if (!done) return { done: false as const };
+      if (await locked.resumeAgentAfterEditUpdate(agentId, pausedUserState)) return { done: true as const, lift: 'lifted' as const };
+      const agent = await locked.getAgent(agentId);
+      return { done: true as const, lift: agent?.status === 'paused' ? 'pause_changed' as const : 'not_paused' as const };
+    });
   }
 
   /**

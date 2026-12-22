@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { eq, and, asc, inArray, notInArray } from 'drizzle-orm';
 import type { Database, DatabaseTransaction, AgentUpdateRow } from '@herobids/db';
-import { agents, agentRuntimeSessions, agentUpdates, users, AgentRepository, AGENT_UPDATE_TERMINAL_STATES, isTeardownInProgress, TEARDOWN_IN_PROGRESS_MESSAGE } from '@herobids/db';
+import { agents, agentRuntimeSessions, agentUpdates, users, AgentRepository, AGENT_UPDATE_TERMINAL_STATES, isTeardownInProgress, isUserPauseState, TEARDOWN_IN_PROGRESS_MESSAGE } from '@herobids/db';
 import { isPinnedImageRef, normalizePersistedAiModelConfig, resolveEffectiveLlmSelection, type ModelDefaults } from '@herobids/domain';
 import { ok, err, type Result } from '@herobids/domain';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
@@ -523,17 +523,26 @@ export function validateAgentUpdatePin(ref: string | null | undefined): string |
  * `created: false`. The agent row lock makes the checks and the insert atomic against Start, Stop, Pause and Resume.
  * An agent that is not `active` (stopped, crashed, or paused by the user) or has no current session is refused
  * with `agent.update_not_running`: the update pauses the agent itself and never takes over a user's pause.
+ * With `applyPendingEdits` the path starts from the user's `paused` instead: the update keeps that pause and
+ * lifts it only on success (the worker records the update as `meta.reason: 'apply_edits'`).
  */
 export async function requestAgentUpdate(
   db: Database,
   agentId: string,
   userId: string,
   target: AgentUpdateTarget,
+  options: { applyPendingEdits?: boolean } = {},
 ): Promise<Result<{ update: AgentUpdateRow; created: boolean }, AgentLifecycleError>> {
+  const applyEdits = options.applyPendingEdits === true;
   try {
     return await db.transaction(async (tx) => {
       const [agent] = await tx
-        .select({ status: agents.status, teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt })
+        .select({
+          status: agents.status,
+          pauseState: agents.pauseState,
+          teardownStartedAt: agents.teardownStartedAt,
+          teardownFailedAt: agents.teardownFailedAt,
+        })
         .from(agents)
         .where(and(eq(agents.id, agentId), eq(agents.userId, userId)))
         .for('update');
@@ -551,9 +560,15 @@ export async function requestAgentUpdate(
       }
 
       // The update pauses the agent itself, so only an active agent can start one. A paused agent is a user
-      // pause (the update's own pause belongs to an active update, returned above) and is never taken over.
+      // pause (the update's own pause belongs to an active update, returned above) and is never taken over,
+      // unless the caller asks for the apply-edits path, which keeps that pause. That path needs a user pause:
+      // the update system's own hold is refused here, with the same predicate the worker applies.
       const current = await repo.getCurrentSession(agentId);
-      if (agent.status !== 'active' || !current) {
+      const userPause = applyEdits && agent.status === 'paused' && isUserPauseState(agent.pauseState)
+        ? agent.pauseState
+        : null;
+      const startable = applyEdits ? userPause !== null : agent.status === 'active';
+      if (!startable || !current) {
         return err({ code: 'agent.update_not_running', message: 'update is available only while the agent is active' });
       }
       if (!target.latestImageRef) {
@@ -568,7 +583,16 @@ export async function requestAgentUpdate(
         agentId,
         sourceSessionId: current.id,
         targetImageRef: target.latestImageRef,
-        meta: { requestedBy: userId, sourceKind: 'active', runtimeBackend: target.runtimeBackend },
+        // The user's pause is captured here, under the row lock, so the worker compares against what was paused.
+        meta: userPause
+          ? {
+            requestedBy: userId,
+            sourceKind: 'paused',
+            runtimeBackend: target.runtimeBackend,
+            reason: 'apply_edits',
+            pausedUserState: userPause,
+          }
+          : { requestedBy: userId, sourceKind: 'active', runtimeBackend: target.runtimeBackend },
       }));
     });
   } catch (cause) {

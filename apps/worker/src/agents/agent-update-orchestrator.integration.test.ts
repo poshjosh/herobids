@@ -6,6 +6,7 @@
  * Runs in a scratch database it creates and drops, and only against a local Postgres (DATABASE_URL on localhost).
  * Skipped otherwise.
  */
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentRepository, closeDatabase, createDatabase, type Database } from '@herobids/db';
 import {
@@ -242,5 +243,55 @@ describe.skipIf(!BASE_URL)('AgentUpdateOrchestrator on a real database (integrat
     expect(await updateRow(updateId)).toMatchObject({ state: 'done', meta: { sourceStillRunning: true } });
     expect(ctx.runtime.stop).not.toHaveBeenCalled();
     expect(await sessionStatus(SOURCE_SESSION)).toBe('stopped');
+  });
+
+  describe('apply-edits from a user pause', () => {
+    // A user pause is written with requestedBy 'user' (agent-lifecycle-service pauseAgent); getUserPauseState only accepts that.
+    const userPause = { reason: 'user_requested', requestedBy: 'user', pausedAt: '2026-12-01T10:00:00.000Z' };
+
+    /** The row the API writes for an apply-edits request: the update starts from the user's pause, snapshotted on it. */
+    async function requestApplyEdits(): Promise<string> {
+      const id = randomUUID();
+      await repository.createAgentUpdate({
+        id,
+        agentId: AGENT_ID,
+        sourceSessionId: SOURCE_SESSION,
+        targetImageRef: null,
+        meta: {
+          requestedBy: USER_ID, sourceKind: 'paused', runtimeBackend: 'docker', reason: 'apply_edits', pausedUserState: userPause,
+        },
+      });
+      return id;
+    }
+
+    it('keeps the user pause while the update runs and ends active when it succeeds', async () => {
+      await seedAgent('paused', userPause);
+      const ctx = makeRuntime();
+      const orchestrator = makeOrchestrator(ctx.runtime);
+      const updateId = await requestApplyEdits();
+
+      await orchestrator.executeUpdate(updateId);
+
+      for (const call of ['startCandidate', 'transferWorkspace', 'retire']) {
+        expect(ctx.observed[call]?.status, call).toBe('paused');
+        expect(ctx.observed[call]?.pause_state, call).toEqual(userPause);
+      }
+      expect(await agentFacts()).toEqual({ status: 'active', pause_state: null });
+      expect(await updateRow(updateId)).toMatchObject({ state: 'done', failure_reason: null });
+    });
+
+    it('returns to the user pause with its original record when the update fails before promotion', async () => {
+      await seedAgent('paused', userPause);
+      const ctx = makeRuntime();
+      ctx.runtime.transferWorkspace.mockImplementation((async () => ctx.failure('docker.copy_failed')) as never);
+      const orchestrator = makeOrchestrator(ctx.runtime);
+      const updateId = await requestApplyEdits();
+
+      await orchestrator.executeUpdate(updateId);
+
+      expect(await agentFacts()).toEqual({ status: 'paused', pause_state: userPause });
+      expect(await updateRow(updateId)).toMatchObject({ state: 'failed', failure_reason: 'agent.update_workspace_transfer_failed' });
+      expect(await sessionStatus(SOURCE_SESSION)).toBe('running');
+    });
   });
 });

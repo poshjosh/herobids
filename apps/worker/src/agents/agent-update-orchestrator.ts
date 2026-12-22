@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { type AgentRepository, type AgentUpdateRow, type AgentUpdateState, type SkillPinMove } from '@herobids/db';
+import { type AgentPauseState, type AgentRepository, type AgentUpdateRow, type AgentUpdateState, isUserPauseState, type SkillPinMove } from '@herobids/db';
 import type { Result, RuntimeCandidateLaunchConfig } from '@herobids/domain';
 import { err, ok, RUNTIME_ERROR_CODES, SYSTEM_SKILLS } from '@herobids/domain';
 import { createLogger } from '../logger.js';
@@ -61,6 +61,8 @@ type OrchestratorRepository = HandoverDeps['repository'] & Pick<
   | 'withAgentLock'
   | 'pauseAgentForUpdate'
   | 'resumeAgentAfterUpdate'
+  | 'getUserPauseState'
+  | 'completeApplyEditsUpdate'
   | 'repinSystemSkillAssignments'
   | 'restoreSkillAssignments'
   | 'recordSkillPinMoves'
@@ -94,6 +96,16 @@ const STAGE_TRANSITIONS: Partial<Record<HandoverStage, { from: AgentUpdateState;
 const PRE_PROMOTION_STATES: ReadonlySet<AgentUpdateState> = new Set([
   'requested', 'starting_candidate', 'transferring', 'verifying', 'promoting',
 ]);
+
+/** `meta.reason` of an update started from the user's pause to apply pending edits. It keeps that pause (see run). */
+const APPLY_EDITS_REASON = 'apply_edits';
+
+/** Outcome of lifting an apply-edits update's user pause in the same transaction as its `done` transition. */
+type EditPauseLift = 'lifted' | 'not_paused' | 'pause_changed';
+
+function isApplyEdits(row: Pick<AgentUpdateRow, 'meta'>): boolean {
+  return row.meta?.['reason'] === APPLY_EDITS_REASON;
+}
 
 /** Short, collision-resistant suffix for candidate container names. */
 function updateShortId(updateId: string): string {
@@ -256,7 +268,12 @@ export class AgentUpdateOrchestrator {
     // The pause comes first so the old runtime stops taking work before anything else happens. A pause that
     // changed no row means the agent is not active (stopped, crashed or paused by the user): refuse with no side
     // effect, and never resume (there is no pause of ours to lift).
-    if (!(await repository.pauseAgentForUpdate(row.agentId))) {
+    // An apply-edits update starts from the user's pause and never takes over agents.pauseState. The pause it keeps
+    // is the snapshot the API wrote on the row; the agent must still hold exactly that pause.
+    const paused = isApplyEdits(row)
+      ? await this.userPauseStillHeld(row)
+      : await repository.pauseAgentForUpdate(row.agentId);
+    if (!paused) {
       return this.failBeforePromotion(id, 'agent.update_not_running', {}, undefined, false);
     }
 
@@ -308,7 +325,8 @@ export class AgentUpdateOrchestrator {
     if (handover.ok) {
       const result = handover.data;
       // Resume while the single-flight lock is still held (the row is not terminal yet), so a new update cannot
-      // pause the agent between this resume and the terminal transition.
+      // pause the agent between this resume and the terminal transition. An apply-edits update lifts the user's
+      // pause only after its row is done (below), so a failed or held row never leaves the agent active.
       await this.settlePause(
         row,
         !result.sourceStillRunning,
@@ -323,19 +341,33 @@ export class AgentUpdateOrchestrator {
         return repository.getAgentUpdate(id);
       }
       const now = new Date();
-      const done = await repository.transitionAgentUpdate(id, current.state, 'done', {
+      const patch = {
         candidateSessionId: result.candidateSessionId,
         promotedSessionId: result.candidateSessionId,
         promotedAt: now,
         targetImageDigest: result.imageDigest,
         meta: { sourceRetired: result.sourceRetired, sourceStillRunning: result.sourceStillRunning },
-      });
+      };
+      // A successful apply-edits update closes its row and lifts the user's pause in one transaction, so a crash
+      // cannot leave a terminal row with the agent still paused. A held outcome (source still running) keeps the pause.
+      const liftsEditPause = isApplyEdits(row) && !result.sourceStillRunning;
+      const pausedUserState = row.meta?.['pausedUserState'] as AgentPauseState | undefined;
+      let done: boolean;
+      let editLift: EditPauseLift | undefined;
+      if (liftsEditPause && isUserPauseState(pausedUserState)) {
+        const outcome = await repository.completeApplyEditsUpdate(id, row.agentId, current.state, patch, pausedUserState);
+        done = outcome.done;
+        if (outcome.done) editLift = outcome.lift;
+      } else {
+        done = await repository.transitionAgentUpdate(id, current.state, 'done', patch);
+      }
       if (!done) {
         // Promotion succeeded but the row could not be closed. Fail closed so the lock is released.
         logger.error({ alert: 'operator_action_required', updateId: id, agentId: row.agentId }, 'done transition lost');
         return this.recordTerminal(id, await repository.getAgentUpdate(id), 'update_failed', 'done_transition_lost');
       }
       logger.info({ updateId: id, agentId: row.agentId, candidateSessionId: result.candidateSessionId }, 'agent update done');
+      if (liftsEditPause) this.reportEditPauseLift(row, editLift);
       return repository.getAgentUpdate(id);
     }
 
@@ -369,6 +401,20 @@ export class AgentUpdateOrchestrator {
       return this.failBeforePromotion(id, code, { stage: failure.stage, errorCode: failure.code, message: failure.message });
     }
     return this.reverseAfterPromotion(row, failure, source.id);
+  }
+
+  /**
+   * True when the agent still holds the user pause the API snapshotted on the row (`meta.pausedUserState`). False
+   * otherwise, so the update is refused like a non-active start. Nothing on the agent changes.
+   */
+  private async userPauseStillHeld(row: AgentUpdateRow): Promise<boolean> {
+    const snapshot = row.meta?.['pausedUserState'] as AgentPauseState | undefined;
+    if (!isUserPauseState(snapshot)) return false;
+    const held = await this.deps.repository.getUserPauseState(row.agentId);
+    return held !== null
+      && held.reason === snapshot.reason
+      && held.requestedBy === snapshot.requestedBy
+      && held.pausedAt === snapshot.pausedAt;
   }
 
   /**
@@ -610,13 +656,14 @@ export class AgentUpdateOrchestrator {
   }
 
   /**
-   * The one place that decides whether the update's pause is lifted. `resume` is true only when exactly one
+   * The one place that decides whether the update's own pause is lifted. `resume` is true only when exactly one
    * runtime is safely current; otherwise the agent stays paused and the operator is alerted. The repository
    * resumes only a pause with reason `software_update` requested by `system`, so a user's pause is never lifted.
-   * Never throws: a failed resume is logged and leaves the agent paused.
+   * An apply-edits update has no pause of its own: its user pause is lifted only together with the `done` transition
+   * (`completeApplyEditsUpdate`). Never throws: a failed resume is logged and leaves the agent paused.
    */
   private async settlePause(
-    row: Pick<AgentUpdateRow, 'id' | 'agentId'>,
+    row: Pick<AgentUpdateRow, 'id' | 'agentId' | 'meta'>,
     resume: boolean,
     reason: string,
   ): Promise<void> {
@@ -625,12 +672,36 @@ export class AgentUpdateOrchestrator {
       logger.error({ alert: 'operator_action_required', ...ids }, 'agent left paused after update; no runtime is safely current');
       return;
     }
+    if (isApplyEdits(row)) {
+      logger.info(ids, 'apply-edits update keeps the user pause until its row is done');
+      return;
+    }
     try {
       const resumed = await this.deps.repository.resumeAgentAfterUpdate(row.agentId);
       if (!resumed) logger.warn(ids, 'agent not resumed: it is not paused by this update');
     } catch (cause) {
       logger.error({ alert: 'operator_action_required', ...ids, error: errorKind(cause) }, 'agent resume failed; agent left paused');
     }
+  }
+
+  /**
+   * Reports how the user pause of an apply-edits update was lifted. The lift itself runs in the same transaction as
+   * the `done` transition (`completeApplyEditsUpdate`), so this only logs. `undefined` means the row had no valid
+   * user-pause snapshot, so nothing was lifted and the agent stays paused for the operator.
+   */
+  private reportEditPauseLift(row: Pick<AgentUpdateRow, 'id' | 'agentId'>, lift: EditPauseLift | undefined): void {
+    const ids = { updateId: row.id, agentId: row.agentId };
+    if (lift === 'lifted') return;
+    if (lift === 'not_paused') {
+      // A user resumed the agent while the update ran. The row is done and the agent is active, so nothing is wrong.
+      logger.info(ids, 'apply-edits update done; agent was no longer paused, nothing to lift');
+      return;
+    }
+    if (lift === 'pause_changed') {
+      logger.error({ alert: 'operator_action_required', ...ids }, 'agent pause changed during apply-edits update; agent left paused');
+      return;
+    }
+    logger.error({ alert: 'operator_action_required', ...ids }, 'apply-edits update has no recorded user pause; agent left paused');
   }
 
   private async recordTerminal(
