@@ -5,7 +5,7 @@ import { agents, agentRuntimeSessions, agentUpdates, users, AgentRepository, AGE
 import { isPinnedImageRef, normalizePersistedAiModelConfig, resolveEffectiveLlmSelection, type ModelDefaults } from '@herobids/domain';
 import { ok, err, type Result } from '@herobids/domain';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
-import { captureStartedConfigSnapshot, ensurePublishedBlueprintForAgent } from './agent-blueprint-sync-service.js';
+import { captureAppliedBaseline, captureStartedConfigSnapshot, ensurePublishedBlueprintForAgent, hasUnappliedAgentChanges } from './agent-blueprint-sync-service.js';
 import { recomputeBlueprintPerformanceScore } from './blueprint-performance-scorer.js';
 
 // ── Error types ───────────────────────────────────────────────────────────
@@ -308,15 +308,27 @@ export async function pauseAgent(
 
 // ── Resume ────────────────────────────────────────────────────────────────
 
+export type ResumeAgentOutcome =
+  | { kind: 'resumed'; status: 'active' }
+  | { kind: 'applying_edits'; updateId: string };
+
+/**
+ * Resumes a user-paused agent. When the agent has edits its container has not loaded, resume starts the apply-edits
+ * update instead and returns `applying_edits`; the user's pause stays until that update succeeds. The pending check
+ * runs under the same row lock as the status check, and the apply-edits start runs in that transaction too, so the
+ * branch cannot be decided on a stale read. An in-flight update is never joined here, so resume still reports
+ * update_in_progress.
+ */
 export async function resumeAgent(
   db: Database,
   agentId: string,
   userId: string,
-): Promise<Result<{ status: string }, AgentLifecycleError>> {
+  target: AgentUpdateTarget,
+): Promise<Result<ResumeAgentOutcome, AgentLifecycleError>> {
   try {
     const result = await db.transaction(async (tx) => {
       const [agent] = await tx
-        .select({ status: agents.status })
+        .select()
         .from(agents)
         .where(and(eq(agents.id, agentId), eq(agents.userId, userId)))
         .for('update');
@@ -332,6 +344,11 @@ export async function resumeAgent(
 
       if (agent.status !== 'paused') {
         return { kind: 'not_paused' as const, currentStatus: agent.status };
+      }
+
+      if (isUserPauseState(agent.pauseState) && await hasUnappliedAgentChanges(tx, agent)) {
+        const started = await startAgentUpdateInTx(tx, agentId, userId, target, { applyPendingEdits: true });
+        return { kind: 'applying_edits' as const, started };
       }
 
       await tx
@@ -362,7 +379,17 @@ export async function resumeAgent(
       });
     }
 
-    return ok({ status: 'active' });
+    if (result.kind === 'applying_edits') {
+      if (!result.started.ok) return err(result.started.error);
+      // An update that appeared after the pre-read is returned, not created. It may be a system update, so refuse
+      // rather than report that this resume's edits are applying.
+      if (!result.started.data.created) {
+        return err({ code: 'agent.update_in_progress', message: UPDATE_IN_PROGRESS_MESSAGE, updateId: result.started.data.update.id });
+      }
+      return ok({ kind: 'applying_edits', updateId: result.started.data.update.id });
+    }
+
+    return ok({ kind: 'resumed', status: 'active' });
   } catch (cause) {
     return err({
       code: 'agent.internal_error',
@@ -509,6 +536,9 @@ export interface AgentUpdateTarget {
   latestImageRef: string | null;
 }
 
+/** Target used when the API has no operator image pin configured (the Docker default). */
+export const DEFAULT_AGENT_UPDATE_TARGET: AgentUpdateTarget = { runtimeBackend: 'docker', latestImageRef: null };
+
 /**
  * Returns the pin unchanged when it names a digest or a non-latest tag. Returns null for an untagged or `latest`
  * ref, so an update has no target rather than a floating one. The tag is read after the last path segment because
@@ -524,7 +554,8 @@ export function validateAgentUpdatePin(ref: string | null | undefined): string |
  * An agent that is not `active` (stopped, crashed, or paused by the user) or has no current session is refused
  * with `agent.update_not_running`: the update pauses the agent itself and never takes over a user's pause.
  * With `applyPendingEdits` the path starts from the user's `paused` instead: the update keeps that pause and
- * lifts it only on success (the worker records the update as `meta.reason: 'apply_edits'`).
+ * lifts it only on success (the worker records the update as `meta.reason: 'apply_edits'`). That path rebuilds
+ * on the same image, and with no pin it targets the session's current image rather than refusing.
  */
 export async function requestAgentUpdate(
   db: Database,
@@ -533,74 +564,91 @@ export async function requestAgentUpdate(
   target: AgentUpdateTarget,
   options: { applyPendingEdits?: boolean } = {},
 ): Promise<Result<{ update: AgentUpdateRow; created: boolean }, AgentLifecycleError>> {
-  const applyEdits = options.applyPendingEdits === true;
   try {
-    return await db.transaction(async (tx) => {
-      const [agent] = await tx
-        .select({
-          status: agents.status,
-          pauseState: agents.pauseState,
-          teardownStartedAt: agents.teardownStartedAt,
-          teardownFailedAt: agents.teardownFailedAt,
-        })
-        .from(agents)
-        .where(and(eq(agents.id, agentId), eq(agents.userId, userId)))
-        .for('update');
-      if (!agent) {
-        return err({ code: 'agent.not_found', message: 'Agent not found' });
-      }
-      if (isTeardownInProgress(agent.teardownStartedAt, agent.teardownFailedAt)) {
-        return err({ code: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
-      }
-
-      const repo = new AgentRepository(tx);
-      const active = await repo.getActiveAgentUpdate(agentId);
-      if (active) {
-        return ok({ update: active, created: false });
-      }
-
-      // The update pauses the agent itself, so only an active agent can start one. A paused agent is a user
-      // pause (the update's own pause belongs to an active update, returned above) and is never taken over,
-      // unless the caller asks for the apply-edits path, which keeps that pause. That path needs a user pause:
-      // the update system's own hold is refused here, with the same predicate the worker applies.
-      const current = await repo.getCurrentSession(agentId);
-      const userPause = applyEdits && agent.status === 'paused' && isUserPauseState(agent.pauseState)
-        ? agent.pauseState
-        : null;
-      const startable = applyEdits ? userPause !== null : agent.status === 'active';
-      if (!startable || !current) {
-        return err({ code: 'agent.update_not_running', message: 'update is available only while the agent is active' });
-      }
-      if (!target.latestImageRef) {
-        return err({ code: 'agent.update_no_target', message: 'no operator image pin is configured for this backend' });
-      }
-      if (current.imageRef === target.latestImageRef) {
-        return err({ code: 'agent.update_not_available', message: 'agent already runs the latest image' });
-      }
-
-      return ok(await repo.createAgentUpdate({
-        id: crypto.randomUUID(),
-        agentId,
-        sourceSessionId: current.id,
-        targetImageRef: target.latestImageRef,
-        // The user's pause is captured here, under the row lock, so the worker compares against what was paused.
-        meta: userPause
-          ? {
-            requestedBy: userId,
-            sourceKind: 'paused',
-            runtimeBackend: target.runtimeBackend,
-            reason: 'apply_edits',
-            pausedUserState: userPause,
-          }
-          : { requestedBy: userId, sourceKind: 'active', runtimeBackend: target.runtimeBackend },
-      }));
-    });
+    return await db.transaction((tx) => startAgentUpdateInTx(tx, agentId, userId, target, options));
   } catch (cause) {
     return err({
       code: 'agent.internal_error',
       message: cause instanceof Error ? cause.message : 'Unexpected error requesting agent update',
     });
   }
+}
+
+/**
+ * Starts an update, or returns the active one, inside the caller's transaction. Locks the agent row first, so a caller
+ * that already holds it (resume) re-locks it at no cost and decides on the same state it sees here.
+ */
+async function startAgentUpdateInTx(
+  tx: DatabaseTransaction,
+  agentId: string,
+  userId: string,
+  target: AgentUpdateTarget,
+  options: { applyPendingEdits?: boolean },
+): Promise<Result<{ update: AgentUpdateRow; created: boolean }, AgentLifecycleError>> {
+  const applyEdits = options.applyPendingEdits === true;
+  const [agent] = await tx
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.userId, userId)))
+    .for('update');
+  if (!agent) {
+    return err({ code: 'agent.not_found', message: 'Agent not found' });
+  }
+  if (isTeardownInProgress(agent.teardownStartedAt, agent.teardownFailedAt)) {
+    return err({ code: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
+  }
+
+  const repo = new AgentRepository(tx);
+  const active = await repo.getActiveAgentUpdate(agentId);
+  if (active) {
+    return ok({ update: active, created: false });
+  }
+
+  // The update pauses the agent itself, so only an active agent can start one. A paused agent is a user
+  // pause (the update's own pause belongs to an active update, returned above) and is never taken over,
+  // unless the caller asks for the apply-edits path, which keeps that pause. That path needs a user pause:
+  // the update system's own hold is refused here, with the same predicate the worker applies.
+  const current = await repo.getCurrentSession(agentId);
+  const userPause = applyEdits && agent.status === 'paused' && isUserPauseState(agent.pauseState)
+    ? agent.pauseState
+    : null;
+  const startable = applyEdits ? userPause !== null : agent.status === 'active';
+  if (!startable || !current) {
+    return err({ code: 'agent.update_not_running', message: 'update is available only while the agent is active' });
+  }
+  // The user-facing Update refuses a missing pin and a same-image rebuild. The apply-edits path rebuilds the
+  // agent's pending edits on its current image when no pin exists (D1), so it skips both refusals.
+  if (!applyEdits) {
+    if (!target.latestImageRef) {
+      return err({ code: 'agent.update_no_target', message: 'no operator image pin is configured for this backend' });
+    }
+    if (current.imageRef === target.latestImageRef) {
+      return err({ code: 'agent.update_not_available', message: 'agent already runs the latest image' });
+    }
+  }
+  const targetImageRef = target.latestImageRef ?? current.imageRef;
+  if (!targetImageRef) {
+    return err({ code: 'agent.update_no_target', message: 'no operator image pin is configured for this backend' });
+  }
+
+  return ok(await repo.createAgentUpdate({
+    id: crypto.randomUUID(),
+    agentId,
+    sourceSessionId: current.id,
+    targetImageRef,
+    // The user's pause is captured here, under the row lock, so the worker compares against what was paused.
+    meta: userPause
+      ? {
+        requestedBy: userId,
+        sourceKind: 'paused',
+        runtimeBackend: target.runtimeBackend,
+        reason: 'apply_edits',
+        pausedUserState: userPause,
+        // Captured under the same row lock, so the baseline matches the config the update starts from.
+        appliedBaseline: await captureAppliedBaseline(tx, agent),
+      }
+      : { requestedBy: userId, sourceKind: 'active', runtimeBackend: target.runtimeBackend },
+  }));
 }
 
 /** Reads an update owned by the user's agent. Returns `agent.update_not_found` for another agent's update. */

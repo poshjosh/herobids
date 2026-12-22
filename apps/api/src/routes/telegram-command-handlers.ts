@@ -39,6 +39,7 @@ import {
   pauseAgent,
   resumeAgent,
   shutdownAgent,
+  type AgentUpdateTarget,
 } from '../services/agent-lifecycle-service.js';
 import type { TradingProfileReconciliationSaga } from '../agents/trading-profile-reconciliation-saga.js';
 import { loadActiveTradingProfileConnections } from '../agents/trading-profile-reconciliation-adapter.js';
@@ -673,6 +674,7 @@ export async function handleResume(
   db: Database,
   userId: string,
   args: string[],
+  target: AgentUpdateTarget,
 ): Promise<string> {
   try {
     if (!userId) return 'Please bind your Telegram account first.';
@@ -685,16 +687,22 @@ export async function handleResume(
 
     const results: string[] = [];
     for (const agent of resolved.agents) {
-      const result = await resumeAgent(db, agent.id, userId);
+      const result = await resumeAgent(db, agent.id, userId, target);
 
       if (result.ok) {
-        results.push(`Resumed ${agent.name}.`);
+        results.push(result.data.kind === 'applying_edits'
+          ? `${agent.name} is applying its edits. It resumes when the update finishes.`
+          : `Resumed ${agent.name}.`);
       } else {
         const err_ = result.error;
         if (err_.code === 'agent.not_found' || err_.code === 'agent.not_owned') {
           results.push(`${agent.name}: not found.`);
         } else if (err_.code === 'agent.invalid_status') {
           results.push(`${agent.name}: cannot resume (${err_.currentStatus}).`);
+        } else if (err_.code === 'agent.update_not_running') {
+          results.push(`${agent.name}: cannot apply edits in its current state.`);
+        } else if (err_.code === 'agent.update_no_target') {
+          results.push(`${agent.name}: cannot apply edits, no image is available to rebuild on.`);
         } else {
           results.push(`${agent.name}: failed to resume.`);
         }

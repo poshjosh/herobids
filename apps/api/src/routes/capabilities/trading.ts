@@ -22,7 +22,9 @@ import {
   pauseAgent,
   resumeAgent,
   shutdownAgent,
+  DEFAULT_AGENT_UPDATE_TARGET,
   type AgentLifecycleError,
+  type AgentUpdateTarget,
 } from '../../services/agent-lifecycle-service.js';
 import { captureStartedConfigSnapshot } from '../../services/agent-blueprint-sync-service.js';
 import {
@@ -272,6 +274,9 @@ function sendLifecycleError(reply: FastifyReply, error: AgentLifecycleError) {
     case 'agent.update_in_progress':
       return reply.status(409).send(errorPayload(error.code, error.message, { updateId: error.updateId }));
     case 'agent.teardown_in_progress':
+    case 'agent.update_no_target':
+    case 'agent.update_not_running':
+    case 'agent.update_not_available':
       return reply.status(409).send(errorPayload(error.code, error.message));
     default:
       return reply.status(500).send({ error: error.code, message: error.message });
@@ -286,6 +291,7 @@ export async function tradingCapabilityRoutes(
   _redisClient?: Redis,
   tradertonReadClient?: ExternalBackendClient,
   tradertonReadTimeoutMs?: number,
+  agentUpdateTarget: AgentUpdateTarget = DEFAULT_AGENT_UPDATE_TARGET,
 ): Promise<void> {
   const readDeadlineMs = tradertonReadTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
 
@@ -1570,7 +1576,7 @@ export async function tradingCapabilityRoutes(
       }
 
       if (action === 'resume') {
-        const resumed = await resumeAgent(db, agentId, request.userId);
+        const resumed = await resumeAgent(db, agentId, request.userId, agentUpdateTarget);
         if (!resumed.ok) {
           if (resumed.error.code === 'agent.invalid_status') {
             return reply.status(409).send({ error: 'agent.not_paused', message: 'Agent is not paused' });
@@ -1578,6 +1584,9 @@ export async function tradingCapabilityRoutes(
           return sendLifecycleError(reply, resumed.error);
         }
 
+        if (resumed.data.kind === 'applying_edits') {
+          return reply.status(202).send({ action: 'resume', agentId, status: 'applying_edits', updateId: resumed.data.updateId });
+        }
         return reply.send({ action: 'resume', agentId, status: 'active' });
       }
 

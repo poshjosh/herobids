@@ -89,7 +89,7 @@ import type { UnifiedAgentConfig } from '@herobids/domain';
 import { AgentStyleSchema, deriveStyleMaxHoldDurationMs, resolveTradingTickIntervalMs, userAgentConversationId } from '@herobids/domain';
 import { errorPayload } from '../error-payload.js';
 import { toAgentUpdateDto } from '../services/agent-update-dto.js';
-import { startAgent, pauseAgent, resumeAgent, shutdownAgent, requestAgentUpdate, getAgentUpdateForUser, cancelAgentUpdate, findActiveUpdateId, beginTeardown, endTeardown, markTeardownFailed, type AgentLifecycleError, type AgentUpdateTarget } from '../services/agent-lifecycle-service.js';
+import { startAgent, pauseAgent, resumeAgent, shutdownAgent, requestAgentUpdate, getAgentUpdateForUser, cancelAgentUpdate, findActiveUpdateId, beginTeardown, endTeardown, markTeardownFailed, DEFAULT_AGENT_UPDATE_TARGET, type AgentLifecycleError, type AgentUpdateTarget } from '../services/agent-lifecycle-service.js';
 import { isTeardownInProgress, TEARDOWN_IN_PROGRESS_MESSAGE, AgentTeardownInProgressError } from '@herobids/db';
 import { hasUnappliedAgentChanges } from '../services/agent-blueprint-sync-service.js';
 import { startCreatedChild } from '../agents/child-start.js';
@@ -862,7 +862,7 @@ export async function agentRoutes(
   agentCreation: AgentCreationConfig = AgentCreationConfigSchema.parse({}),
   startupProgressGate: StartupProgressGate | null = null,
   // Operator image pin for the update flow (Q5). Compared only against the current runtime of the same backend.
-  agentUpdateTarget: AgentUpdateTarget = { runtimeBackend: 'docker', latestImageRef: null },
+  agentUpdateTarget: AgentUpdateTarget = DEFAULT_AGENT_UPDATE_TARGET,
   // How long Delete waits for the worker to confirm each deleted agent's runtime is removed (api.runtimeRemovalTimeoutMs).
   // The wiring always passes it. TypeScript cannot make it required after the optional parameters above, so an absent
   // value refuses Delete with 503 instead of guessing a timeout.
@@ -3115,7 +3115,7 @@ export async function agentRoutes(
   app.post<{ Params: { id: string } }>('/agents/:id/resume', { preHandler: requireUserCaller }, async (request, reply) => {
     const { id } = request.params;
 
-    const result = await resumeAgent(db, id, request.userId);
+    const result = await resumeAgent(db, id, request.userId, agentUpdateTarget);
     if (!result.ok) {
       if (result.error.code === 'agent.not_found') {
         return reply.status(404).send({ error: 'not_found' });
@@ -3126,9 +3126,16 @@ export async function agentRoutes(
       if (result.error.code === 'agent.update_in_progress') {
         return reply.status(409).send(errorPayload('agent.update_in_progress', result.error.message, { updateId: result.error.updateId }));
       }
+      // The apply-edits refusals (no target, not available, not running, teardown) use the update route's mapping.
+      if (result.error.code.startsWith('agent.update_') || result.error.code === 'agent.teardown_in_progress') {
+        return sendAgentUpdateError(reply, result.error);
+      }
       return reply.status(500).send({ error: result.error.code, message: result.error.message });
     }
 
+    if (result.data.kind === 'applying_edits') {
+      return reply.status(202).send({ status: 'applying_edits', updateId: result.data.updateId });
+    }
     return reply.send({ status: result.data.status });
   });
 

@@ -50,7 +50,7 @@ import {
 import type { TradingProfilePlannerInput, TradingProfileReconciliationSaga } from '../agents/trading-profile-reconciliation-saga.js';
 import { registerBackendRefFamilies } from './agent-config-helpers.js';
 import { compareImageDigests, isUpdateAvailable } from './agents.js';
-import { shutdownAgent, validateAgentUpdatePin, markTeardownFailed, endTeardown } from '../services/agent-lifecycle-service.js';
+import { shutdownAgent, resumeAgent, validateAgentUpdatePin, markTeardownFailed, endTeardown } from '../services/agent-lifecycle-service.js';
 import { ok, err } from '@herobids/domain';
 import { seedTestPresetCatalog } from '../__tests__/helpers/preset-catalog.js';
 
@@ -60,6 +60,7 @@ vi.mock('../services/agent-lifecycle-service.js', async (importOriginal) => {
   return {
     ...actual,
     shutdownAgent: vi.fn(actual.shutdownAgent),
+    resumeAgent: vi.fn(actual.resumeAgent),
     markTeardownFailed: vi.fn(actual.markTeardownFailed),
     endTeardown: vi.fn(actual.endTeardown),
   };
@@ -5134,6 +5135,21 @@ describe('agent update guards and update routes', () => {
     expect(res.json()).toMatchObject({ error: 'agent.update_in_progress', params: { updateId: 'update-1' } });
     expect(updateSets).toEqual([]);
     expect(deletedTargets).toEqual([]);
+  });
+
+  it('answers 202 applying_edits with the update id when a paused agent starts its apply-edits update', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    vi.mocked(resumeAgent).mockResolvedValueOnce({ ok: true, data: { kind: 'applying_edits', updateId: 'update-9' } });
+    const { db } = buildDb({ agentRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'paused' }] });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, updateTarget);
+
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/resume' });
+
+    expect(res.statusCode).toBe(202);
+    expect(res.json()).toEqual({ status: 'applying_edits', updateId: 'update-9' });
+    expect(resumeAgent).toHaveBeenCalledWith(expect.anything(), 'agent-1', TEST_USER_ID, updateTarget);
   });
 
   it('refuses a Delete while an update is active only after claiming the teardown, and shuts nothing down', async () => {

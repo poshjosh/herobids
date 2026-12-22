@@ -11,6 +11,9 @@ import {
   agentSkills,
   agentUpdates,
   agents,
+  blueprintRevisionSkills,
+  blueprintRevisions,
+  blueprints,
   chatAddresses,
   chatSuppressions,
   conversationMessages,
@@ -20,9 +23,10 @@ import {
   skillUsageEvents,
   users,
   type AgentStartRefusal,
+  type AgentStartedConfigSnapshot,
 } from './schema/index.js';
 import { resolveRuntimeCapabilityDescriptor } from './agent-runtime-descriptor.js';
-import { normalizePersistedAiModelConfig, type PersistedAiModelConfig, type UnifiedAgentConfig, type ProvidersYaml, TechnicalConfigSchema, IntelligenceConfigSchema, type ChatAddress, type ChatAddressValue, type ChatProvider, isUserAgentChannel, type StartupDeadlineReason } from '@herobids/domain';
+import { normalizePersistedAiModelConfig, type AgentBlueprintRevisionPayload, type PersistedAiModelConfig, type UnifiedAgentConfig, type ProvidersYaml, TechnicalConfigSchema, IntelligenceConfigSchema, type ChatAddress, type ChatAddressValue, type ChatProvider, isUserAgentChannel, type StartupDeadlineReason } from '@herobids/domain';
 
 // --- Helpers ---
 
@@ -457,6 +461,57 @@ export interface InsertAgentUpdate {
   meta?: Record<string, unknown> | null;
 }
 
+/**
+ * The baseline an apply-edits update captures under the agent lock when it is requested (stored in
+ * `meta.appliedBaseline`). `completeApplyEditsUpdate` publishes it on `done`, so the blueprint revision and start
+ * snapshot match what the promoted container loads and the next resume is a plain resume.
+ */
+export interface AgentAppliedBaseline {
+  userId: string;
+  /** Null when the agent had no blueprint at request time; the publish creates one. */
+  blueprintId: string | null;
+  payload: AgentBlueprintRevisionPayload;
+  facets: {
+    name: string;
+    description: string;
+    tags: string[];
+    strategyType: string | null;
+    style: string | null;
+    venueType: string | null;
+  };
+  /** Ordered skill refs at request time. A revision the system repin moved is replaced with the live one on publish (see publishAppliedBaseline). */
+  skillRefs: Array<{ skillId: string; skillRevisionId: string; focus: boolean }>;
+  startedConfigSnapshot: AgentStartedConfigSnapshot;
+}
+
+function readAppliedBaseline(meta: Record<string, unknown> | null | undefined): AgentAppliedBaseline | null {
+  const raw = meta?.['appliedBaseline'];
+  if (!raw || typeof raw !== 'object') return null;
+  const baseline = raw as Partial<AgentAppliedBaseline>;
+  return typeof baseline.userId === 'string' && Array.isArray(baseline.skillRefs) && baseline.payload && baseline.facets && baseline.startedConfigSnapshot
+    ? baseline as AgentAppliedBaseline
+    : null;
+}
+
+/** Pins the system repin moved (`meta.skillPinMoves`). Malformed entries are dropped, so they can never justify a substitution. */
+function readSkillPinMoves(meta: Record<string, unknown> | null | undefined): SkillPinMove[] {
+  const raw = meta?.['skillPinMoves'];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((move: unknown): move is SkillPinMove => {
+    const pin = move as Partial<SkillPinMove> | null;
+    return typeof pin?.skillId === 'string' && typeof pin.fromRevisionId === 'string' && typeof pin.toRevisionId === 'string';
+  });
+}
+
+/** `failureReason` of an applied baseline that could not be published. The row ends `update_failed` and the pause stays. */
+const BASELINE_UNPUBLISHED_REASON = 'baseline_unpublished';
+
+/** Outcome of completing an apply-edits update. `held` means the row ended `update_failed` and the user pause was kept. */
+export type ApplyEditsCompletion =
+  | { outcome: 'lost' }
+  | { outcome: 'held'; failureReason: typeof BASELINE_UNPUBLISHED_REASON }
+  | { outcome: 'done'; lift: 'lifted' | 'not_paused' | 'pause_changed' };
+
 export interface AgentUpdatePatch {
   sourceSessionId?: string | null;
   candidateSessionId?: string | null;
@@ -644,10 +699,119 @@ export class AgentRepository {
   }
 
   /**
-   * Closes an apply-edits update as `done` and lifts the user's pause in one transaction, so no terminal row is left
-   * with the agent still paused and no new update can start in between. The agent row is locked first, as in
-   * {@link withAgentLock}. A pause that is already gone or was replaced is reported in `lift` and does not undo
-   * `done`; a thrown error rolls back both writes. `skipped` means the row was not in `from` and nothing was written.
+   * Publishes the baseline of an apply-edits update: a blueprint revision and the start snapshot. Runs under the agent
+   * lock inside the `done` transaction. The update repins system skills before it promotes, so a captured skill
+   * revision may be replaced with the live one only when `pinMoves` records that exact move. Any other difference in
+   * the skill set, order, focus or revision makes this return false, and nothing is written.
+   */
+  async publishAppliedBaseline(agentId: string, baseline: AgentAppliedBaseline, pinMoves: readonly SkillPinMove[]): Promise<boolean> {
+    const liveSkills = await this.db.select({
+      skillId: agentSkills.skillId,
+      skillRevisionId: agentSkills.skillRevisionId,
+      focusSource: agentSkills.focusSource,
+    }).from(agentSkills)
+      .where(eq(agentSkills.agentId, agentId))
+      .orderBy(asc(agentSkills.orderIndex));
+    if (liveSkills.length !== baseline.skillRefs.length) return false;
+    const skillRefs: Array<{ skillId: string; skillRevisionId: string; focus: boolean }> = [];
+    for (const [i, live] of liveSkills.entries()) {
+      const captured = baseline.skillRefs[i]!;
+      if (live.skillId !== captured.skillId || (live.focusSource === 'creator') !== captured.focus) return false;
+      const movedByRepin = pinMoves.some((move) => move.skillId === captured.skillId
+        && move.fromRevisionId === captured.skillRevisionId
+        && move.toRevisionId === live.skillRevisionId);
+      if (live.skillRevisionId !== captured.skillRevisionId && !movedByRepin) return false;
+      skillRefs.push({ skillId: live.skillId, skillRevisionId: live.skillRevisionId, focus: captured.focus });
+    }
+
+    const now = new Date();
+    const revisionId = crypto.randomUUID();
+    const facets = baseline.facets;
+    let blueprintId = baseline.blueprintId;
+    let version = 1;
+    if (blueprintId === null) {
+      blueprintId = crypto.randomUUID();
+      await this.db.insert(blueprints).values({
+        id: blueprintId,
+        authorId: baseline.userId,
+        publicationStatus: 'draft',
+        kind: 'agent',
+        name: facets.name,
+        description: facets.description,
+        strategyType: facets.strategyType,
+        style: facets.style,
+        tags: facets.tags,
+        venueType: facets.venueType,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } else {
+      // Row-locked so the version read and the pointer advance are not interleaved with another writer.
+      const [bp] = await this.db.select({ currentRevisionId: blueprints.currentRevisionId, kind: blueprints.kind })
+        .from(blueprints).where(eq(blueprints.id, blueprintId)).for('update').limit(1);
+      if (!bp?.currentRevisionId || bp.kind !== 'agent') return false;
+      const [current] = await this.db.select({ version: blueprintRevisions.version })
+        .from(blueprintRevisions).where(eq(blueprintRevisions.id, bp.currentRevisionId)).limit(1);
+      if (!current) return false;
+      version = current.version + 1;
+    }
+
+    // Revision before the pointer: fk_blueprints_current_revision needs the row to exist first.
+    await this.db.insert(blueprintRevisions).values({
+      id: revisionId,
+      blueprintId,
+      version,
+      kind: 'agent',
+      name: facets.name,
+      description: facets.description,
+      strategyType: facets.strategyType,
+      style: facets.style,
+      tags: facets.tags,
+      venueType: facets.venueType,
+      payload: baseline.payload as Record<string, unknown>,
+      changeSummary: 'Applied agent edits on resume',
+      createdByUserId: baseline.userId,
+      createdAt: now,
+    });
+    if (skillRefs.length > 0) {
+      await this.db.insert(blueprintRevisionSkills).values(skillRefs.map((s, i) => ({
+        blueprintRevisionId: revisionId,
+        skillId: s.skillId,
+        skillRevisionId: s.skillRevisionId,
+        orderIndex: i,
+        isFocus: s.focus,
+      })));
+    }
+    await this.db.update(blueprints).set({
+      currentRevisionId: revisionId,
+      publicationStatus: 'published',
+      publishedAt: now,
+      publishedRevisionId: revisionId,
+      delistedAt: null,
+      name: facets.name,
+      description: facets.description,
+      tags: facets.tags,
+      strategyType: facets.strategyType,
+      style: facets.style,
+      venueType: facets.venueType,
+      updatedAt: now,
+    }).where(eq(blueprints.id, blueprintId));
+    await this.db.update(agents).set({
+      blueprintId,
+      blueprintRevisionId: revisionId,
+      startedConfigSnapshot: baseline.startedConfigSnapshot,
+      updatedAt: now,
+    }).where(eq(agents.id, agentId));
+    return true;
+  }
+
+  /**
+   * Closes an apply-edits update and lifts the user's pause in one transaction, so no terminal row is left with the
+   * agent still paused and no new update can start in between. The agent row is locked first, as in
+   * {@link withAgentLock}. When the baseline cannot be published, the row ends `update_failed` with reason
+   * `baseline_unpublished` and the pause is kept (`held`). A pause that is already gone or was replaced is reported
+   * in `lift` and does not undo `done`. `lost` means the row was not in `from` and nothing was written. A thrown
+   * error, including a lost compare-and-set after the baseline write, rolls back both writes.
    */
   async completeApplyEditsUpdate(
     id: string,
@@ -655,13 +819,23 @@ export class AgentRepository {
     from: AgentUpdateState,
     patch: AgentUpdatePatch,
     pausedUserState: AgentPauseState,
-  ): Promise<{ done: false } | { done: true; lift: 'lifted' | 'not_paused' | 'pause_changed' }> {
+  ): Promise<ApplyEditsCompletion> {
     return this.withAgentLock(agentId, async (locked) => {
-      const done = await locked.transitionAgentUpdate(id, from, 'done', patch);
-      if (!done) return { done: false as const };
-      if (await locked.resumeAgentAfterEditUpdate(agentId, pausedUserState)) return { done: true as const, lift: 'lifted' as const };
+      const current = await locked.getAgentUpdate(id);
+      if (!current || current.state !== from) return { outcome: 'lost' as const };
+      // Same transaction as the row's terminal write: a crash cannot leave a done update without its baseline, or the baseline without done.
+      const baseline = readAppliedBaseline(current.meta);
+      const published = baseline === null
+        || await locked.publishAppliedBaseline(agentId, baseline, readSkillPinMoves(current.meta));
+      const closed = published
+        ? await locked.transitionAgentUpdate(id, from, 'done', patch)
+        : await locked.transitionAgentUpdate(id, from, 'update_failed', { ...patch, failureReason: BASELINE_UNPUBLISHED_REASON });
+      // Throwing rolls back the baseline write above, so a lost compare-and-set never leaves a baseline without its row.
+      if (!closed) throw new Error(`apply-edits update ${id} left state ${from} before its baseline was written`);
+      if (!published) return { outcome: 'held' as const, failureReason: BASELINE_UNPUBLISHED_REASON };
+      if (await locked.resumeAgentAfterEditUpdate(agentId, pausedUserState)) return { outcome: 'done' as const, lift: 'lifted' as const };
       const agent = await locked.getAgent(agentId);
-      return { done: true as const, lift: agent?.status === 'paused' ? 'pause_changed' as const : 'not_paused' as const };
+      return { outcome: 'done' as const, lift: agent?.status === 'paused' ? 'pause_changed' as const : 'not_paused' as const };
     });
   }
 

@@ -11,6 +11,7 @@ import type { Database } from '@herobids/db';
 import { AgentRepository, AgentDocumentsRepository, OutboundAttachmentAuditRepository, agents, agentConnections, chatAddresses, agentSkills, recordAgentAuditEvent, resolveSkillAssignmentsForUser, setChatAddress, syncAgentSkillAssignmentsInTx, isChatAddressClaimedByOtherUser, clearChatSuppression, users } from '@herobids/db';
 import { childAllowanceForNewAssignment } from '../agents/child-allowance-assignment.js';
 import { consumeTelegramLinkToken } from '../agents/telegram-link-token.js';
+import { DEFAULT_AGENT_UPDATE_TARGET, type AgentUpdateTarget } from '../services/agent-lifecycle-service.js';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
 import type { InboundChatMessage, StagedOutboundCopies } from '@herobids/domain';
 import { DecisionApprovalRepository } from '@herobids/db';
@@ -856,6 +857,8 @@ export async function telegramWebhookHandler(
   profileReconciliationSaga?: TradingProfileReconciliationSaga,
   typingTiming?: ChatTypingTiming,
   conversations: ConversationRouteDeps = createConversationRouteDeps(db),
+  // Operator image pin for the apply-edits resume (see agentUpdateTarget in index.ts).
+  agentUpdateTarget: AgentUpdateTarget = DEFAULT_AGENT_UPDATE_TARGET,
 ): Promise<void> {
   const botToken = telegram?.botToken ?? '';
   const webhookSecret = telegram?.webhookSecret ?? '';
@@ -1116,7 +1119,7 @@ export async function telegramWebhookHandler(
           return;
         }
         if (slashCmd.command === 'resume') {
-          const response = await handleResume(db, userId, slashCmd.args);
+          const response = await handleResume(db, userId, slashCmd.args, agentUpdateTarget);
           await sendTelegramText(chatId, response);
           return;
         }

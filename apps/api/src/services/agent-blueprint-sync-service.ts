@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { eq, and } from 'drizzle-orm';
-import type { Database, DatabaseTransaction, AgentStartedConfigSnapshot } from '@herobids/db';
+import type { Database, DatabaseTransaction, AgentStartedConfigSnapshot, AgentAppliedBaseline } from '@herobids/db';
 import { agents, agentConnections, agentSkills, blueprints, blueprintRevisions, blueprintRevisionSkills } from '@herobids/db';
 import { ok, err, type Result } from '@herobids/domain';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
@@ -77,7 +77,7 @@ function buildFingerprint(
  * Extract facets from a projected agent blueprint payload for
  * storing on blueprint / revision rows.
  */
-function extractBlueprintFacets(projected: ReturnType<typeof projectAgentToBlueprintPayload>) {
+export function extractBlueprintFacets(projected: ReturnType<typeof projectAgentToBlueprintPayload>) {
   return {
     name: projected.name,
     description: projected.description,
@@ -362,7 +362,7 @@ export async function captureStartedConfigSnapshot(
  * projection omits by design. Missing baselines count as pending, so an edit is applied, not dropped.
  */
 export async function hasUnappliedAgentChanges(
-  db: Database,
+  db: Database | DatabaseTransaction,
   agent: typeof agents.$inferSelect,
 ): Promise<boolean> {
   if (!agent.blueprintId || !agent.startedConfigSnapshot) return true;
@@ -419,6 +419,39 @@ export async function hasUnappliedAgentChanges(
   const currentConfig = await captureStartedConfigSnapshot(db, agent);
   return JSON.stringify(currentConfig, sortKeysReplacer)
     !== JSON.stringify(agent.startedConfigSnapshot, sortKeysReplacer);
+}
+
+/**
+ * The baseline an apply-edits update publishes on `done`, captured when the update is requested under the agent lock.
+ * Read by the worker (completeApplyEditsUpdate), which cannot reach the projection in this service.
+ */
+export async function captureAppliedBaseline(
+  db: Database | DatabaseTransaction,
+  agent: typeof agents.$inferSelect,
+): Promise<AgentAppliedBaseline> {
+  const skillRows = await db
+    .select({
+      skillId: agentSkills.skillId,
+      skillRevisionId: agentSkills.skillRevisionId,
+      focusSource: agentSkills.focusSource,
+    })
+    .from(agentSkills)
+    .where(eq(agentSkills.agentId, agent.id))
+    .orderBy(agentSkills.orderIndex);
+
+  const payload = projectAgentToBlueprintPayload(agent);
+  return {
+    userId: agent.userId,
+    blueprintId: agent.blueprintId ?? null,
+    payload,
+    facets: extractBlueprintFacets(payload),
+    skillRefs: skillRows.map((s) => ({
+      skillId: s.skillId,
+      skillRevisionId: s.skillRevisionId,
+      focus: s.focusSource === 'creator',
+    })),
+    startedConfigSnapshot: await captureStartedConfigSnapshot(db, agent),
+  };
 }
 
 // ── Internal: sync agent state with existing linked blueprint ────────────────

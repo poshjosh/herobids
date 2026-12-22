@@ -8,6 +8,7 @@ import type { CapabilityReadiness, PlansConfig, RuntimeBudgetPolicy } from '@her
 import { getRuntimeFamiliesForProvider, SYSTEM_SKILLS } from '@herobids/domain';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
 import { tradingCapabilityRoutes } from './trading.js';
+import { DEFAULT_AGENT_UPDATE_TARGET, type AgentUpdateTarget } from '../../services/agent-lifecycle-service.js';
 
 export async function capabilityRoutes(
   app: FastifyInstance,
@@ -26,6 +27,8 @@ export async function capabilityRoutes(
    * approved skill (whose placeholder/metadata row carries no family itself).
    */
   backendApprovedFamilyByRef: ReadonlyMap<string, string> = new Map(),
+  // Operator image pin for the apply-edits resume (see agentUpdateTarget in index.ts).
+  agentUpdateTarget: AgentUpdateTarget = DEFAULT_AGENT_UPDATE_TARGET,
 ): Promise<void> {
   // Deduped, sorted set of every advertised capability family: the families
   // declared by non-backend system skills (e.g. email) UNION the connection
@@ -176,5 +179,5 @@ export async function capabilityRoutes(
     },
   );
 
-  await tradingCapabilityRoutes(app, db, plansConfig, budgets, redisClient, tradertonReadClient, tradertonReadTimeoutMs);
+  await tradingCapabilityRoutes(app, db, plansConfig, budgets, redisClient, tradertonReadClient, tradertonReadTimeoutMs, agentUpdateTarget);
 }

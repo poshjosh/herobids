@@ -406,7 +406,7 @@ describe.skipIf(!BASE_URL)('AgentRepository.completeApplyEditsUpdate (integratio
   it('closes the row as done and lifts the user pause it snapshotted', async () => {
     const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
 
-    expect(outcome).toEqual({ done: true, lift: 'lifted' });
+    expect(outcome).toEqual({ outcome: 'done', lift: 'lifted' });
     expect(await readUpdateState()).toBe('done');
     expect(await readAgent()).toEqual({ status: 'active', pauseState: null });
   });
@@ -417,7 +417,7 @@ describe.skipIf(!BASE_URL)('AgentRepository.completeApplyEditsUpdate (integratio
 
     const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
 
-    expect(outcome).toEqual({ done: true, lift: 'pause_changed' });
+    expect(outcome).toEqual({ outcome: 'done', lift: 'pause_changed' });
     expect(await readUpdateState()).toBe('done');
     expect(await readAgent()).toEqual({ status: 'paused', pauseState: other });
   });
@@ -427,7 +427,7 @@ describe.skipIf(!BASE_URL)('AgentRepository.completeApplyEditsUpdate (integratio
 
     const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
 
-    expect(outcome).toEqual({ done: true, lift: 'not_paused' });
+    expect(outcome).toEqual({ outcome: 'done', lift: 'not_paused' });
     expect(await readUpdateState()).toBe('done');
     expect(await readAgent()).toEqual({ status: 'active', pauseState: null });
   });
@@ -435,9 +435,169 @@ describe.skipIf(!BASE_URL)('AgentRepository.completeApplyEditsUpdate (integratio
   it('writes nothing when the row is no longer in the expected state', async () => {
     const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'transferring', donePatch, userPause);
 
-    expect(outcome).toEqual({ done: false });
+    expect(outcome).toEqual({ outcome: 'lost' });
     expect(await readUpdateState()).toBe('retiring');
     expect(await readAgent()).toEqual({ status: 'paused', pauseState: userPause });
+  });
+});
+
+describe.skipIf(!BASE_URL)('AgentRepository.completeApplyEditsUpdate publishes the applied baseline (integration)', () => {
+  let scratch: ScratchDatabase;
+  let pool: postgres.Sql;
+  let repo: AgentRepository;
+
+  beforeAll(async () => {
+    scratch = await createScratchDatabase(BASE_URL!, ALL_MIGRATIONS);
+    const { host, port, user, pass, database } = scratch.sql.options;
+    pool = postgres({ host: host[0], port: port[0], user, pass: pass ?? undefined, database }, { max: 1 });
+    repo = new AgentRepository(drizzle(pool, { schema }));
+  }, 120_000);
+
+  afterAll(async () => {
+    await pool?.end();
+    await scratch?.drop();
+  });
+
+  const userPause = { reason: 'user', requestedBy: 'user-1', pausedAt: '2026-12-01T10:00:00.000Z' };
+  const oldSnapshot = { connectionIds: [], notificationPolicy: null, permissionLevel: 'standard' };
+  const newSnapshot = { connectionIds: ['conn-a'], notificationPolicy: null, permissionLevel: 'full' };
+  const facets = { name: 'Momo', description: '', tags: [], strategyType: null, style: null, venueType: null };
+  const donePatch = { promotedAt: new Date('2026-12-22T10:00:00Z'), meta: { sourceRetired: true } };
+
+  function baseline(overrides: Record<string, unknown> = {}) {
+    return {
+      appliedBaseline: {
+        userId: 'user-1',
+        blueprintId: 'bp-1',
+        payload: { kind: 'agent', name: 'Momo', prompt: 'edited prompt' },
+        facets,
+        skillRefs: [],
+        startedConfigSnapshot: newSnapshot,
+        ...overrides,
+      },
+    };
+  }
+
+  beforeEach(async () => {
+    await truncate(scratch.sql, 'agent_updates', 'agents', 'blueprints', 'blueprint_revisions', 'skills', 'users');
+    await scratch.sql`INSERT INTO users (id, username, display_name, email) VALUES
+      ('user-1', 'owner', 'Owner', 'owner@example.test')`;
+    await scratch.sql`INSERT INTO blueprints (id, author_id, publication_status, kind, name)
+      VALUES ('bp-1', 'user-1', 'draft', 'agent', 'Momo')`;
+    await scratch.sql`INSERT INTO blueprint_revisions (id, blueprint_id, version, kind, name, payload)
+      VALUES ('rev-1', 'bp-1', 1, 'agent', 'Momo', ${scratch.sql.json({ kind: 'agent', name: 'Momo', prompt: 'p' })})`;
+    await scratch.sql`UPDATE blueprints SET current_revision_id = 'rev-1', publication_status = 'published',
+      published_revision_id = 'rev-1', published_at = now() WHERE id = 'bp-1'`;
+    await scratch.sql`INSERT INTO agents (id, user_id, name, prompt, status, pause_state, blueprint_id, blueprint_revision_id, started_config_snapshot)
+      VALUES ('agent-1', 'user-1', 'Momo', 'edited prompt', 'paused', ${scratch.sql.json(userPause)}, 'bp-1', 'rev-1', ${scratch.sql.json(oldSnapshot)})`;
+  });
+
+  async function insertApplyingUpdate(meta: Record<string, unknown>) {
+    await scratch.sql`INSERT INTO agent_updates (id, agent_id, state, meta) VALUES ('upd-1', 'agent-1', 'retiring', ${scratch.sql.json(meta)})`;
+  }
+
+  async function readAgentBaseline() {
+    const [row] = await scratch.sql`SELECT blueprint_id, blueprint_revision_id, started_config_snapshot, status
+      FROM agents WHERE id = 'agent-1'`;
+    return {
+      blueprintId: row!.blueprint_id as string | null,
+      revisionId: row!.blueprint_revision_id as string | null,
+      snapshot: row!.started_config_snapshot as Record<string, unknown> | null,
+      status: row!.status as string,
+    };
+  }
+
+  it('publishes a new revision and the snapshot in the done transaction, then lifts the pause', async () => {
+    await insertApplyingUpdate(baseline());
+
+    const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
+
+    expect(outcome).toEqual({ outcome: 'done', lift: 'lifted' });
+    const agent = await readAgentBaseline();
+    expect(agent.status).toBe('active');
+    expect(agent.snapshot).toEqual(newSnapshot);
+    expect(agent.revisionId).not.toBe('rev-1');
+    const [revision] = await scratch.sql`SELECT version, payload FROM blueprint_revisions WHERE id = ${agent.revisionId}`;
+    expect(revision).toMatchObject({ version: 2, payload: { prompt: 'edited prompt' } });
+    const [bp] = await scratch.sql`SELECT current_revision_id, publication_status FROM blueprints WHERE id = 'bp-1'`;
+    expect(bp).toMatchObject({ current_revision_id: agent.revisionId, publication_status: 'published' });
+  });
+
+  it('creates the blueprint when the agent had none at request time', async () => {
+    await scratch.sql`UPDATE agents SET blueprint_id = NULL, blueprint_revision_id = NULL WHERE id = 'agent-1'`;
+    await insertApplyingUpdate(baseline({ blueprintId: null }));
+
+    await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
+
+    const agent = await readAgentBaseline();
+    expect(agent.blueprintId).not.toBeNull();
+    expect(agent.blueprintId).not.toBe('bp-1');
+    const [bp] = await scratch.sql`SELECT kind, publication_status, author_id, current_revision_id FROM blueprints WHERE id = ${agent.blueprintId}`;
+    expect(bp).toMatchObject({ kind: 'agent', publication_status: 'published', author_id: 'user-1', current_revision_id: agent.revisionId });
+    expect(agent.snapshot).toEqual(newSnapshot);
+  });
+
+  /** Skill `skill-a` with revisions 1 and 2, assigned to agent-1 at `liveRevision`. */
+  async function assignSkillA(liveRevision: string) {
+    await scratch.sql`INSERT INTO skills (id, author_id, slug, name, description, instructions)
+      VALUES ('skill-a', NULL, 'slug/skill-a', 'skill-a', 'd', 'i')`;
+    for (const version of [1, 2]) {
+      await scratch.sql`INSERT INTO skill_revisions (id, skill_id, version, name, description, instructions)
+        VALUES (${`skill-a:${version}`}, 'skill-a', ${version}, 'skill-a', 'd', 'i')`;
+    }
+    await scratch.sql`UPDATE skills SET current_revision_id = 'skill-a:2' WHERE id = 'skill-a'`;
+    await scratch.sql`INSERT INTO agent_skills (agent_id, skill_id, skill_revision_id, order_index, assignment_source, focus_source)
+      VALUES ('agent-1', 'skill-a', ${liveRevision}, 0, 'user_select', NULL)`;
+  }
+
+  const capturedSkillA = [{ skillId: 'skill-a', skillRevisionId: 'skill-a:1', focus: false }];
+  const repinSkillA = { skillId: 'skill-a', fromRevisionId: 'skill-a:1', toRevisionId: 'skill-a:2' };
+
+  async function readUpdate() {
+    const [row] = await scratch.sql`SELECT state, failure_reason FROM agent_updates WHERE id = 'upd-1'`;
+    return { state: row!.state as string, failureReason: row!.failure_reason as string | null };
+  }
+
+  async function readAgentPause() {
+    const [row] = await scratch.sql`SELECT status, pause_state FROM agents WHERE id = 'agent-1'`;
+    return { status: row!.status as string, pauseState: row!.pause_state as Record<string, string> | null };
+  }
+
+  it('publishes the live revision of a skill whose pin the system repin moved, as recorded on the update', async () => {
+    await assignSkillA('skill-a:2');
+    await insertApplyingUpdate({ ...baseline({ skillRefs: capturedSkillA }), skillPinMoves: [repinSkillA] });
+
+    const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
+
+    expect(outcome).toEqual({ outcome: 'done', lift: 'lifted' });
+    expect(await readUpdate()).toEqual({ state: 'done', failureReason: null });
+    const agent = await readAgentBaseline();
+    expect(agent.status).toBe('active');
+    const skills = await scratch.sql`SELECT skill_id, skill_revision_id FROM blueprint_revision_skills WHERE blueprint_revision_id = ${agent.revisionId}`;
+    expect(skills).toEqual([{ skill_id: 'skill-a', skill_revision_id: 'skill-a:2' }]);
+  });
+
+  it('holds the update and keeps the pause when a skill revision changed without a recorded repin move', async () => {
+    await assignSkillA('skill-a:2');
+    await insertApplyingUpdate(baseline({ skillRefs: capturedSkillA }));
+
+    const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
+
+    expect(outcome).toEqual({ outcome: 'held', failureReason: 'baseline_unpublished' });
+    expect(await readUpdate()).toEqual({ state: 'update_failed', failureReason: 'baseline_unpublished' });
+    expect(await readAgentPause()).toEqual({ status: 'paused', pauseState: userPause });
+    const [count] = await scratch.sql`SELECT count(*)::int AS n FROM blueprint_revisions WHERE blueprint_id = 'bp-1'`;
+    expect(count!.n).toBe(1);
+  });
+
+  it('holds the update when the recorded repin move does not start from the captured revision', async () => {
+    await assignSkillA('skill-a:2');
+    await insertApplyingUpdate({ ...baseline({ skillRefs: capturedSkillA }), skillPinMoves: [{ ...repinSkillA, fromRevisionId: 'skill-a:9' }] });
+
+    const outcome = await repo.completeApplyEditsUpdate('upd-1', 'agent-1', 'retiring', donePatch, userPause);
+
+    expect(outcome).toEqual({ outcome: 'held', failureReason: 'baseline_unpublished' });
+    expect(await readAgentPause()).toEqual({ status: 'paused', pauseState: userPause });
   });
 });
 

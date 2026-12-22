@@ -356,8 +356,16 @@ export class AgentUpdateOrchestrator {
       let editLift: EditPauseLift | undefined;
       if (liftsEditPause && isUserPauseState(pausedUserState)) {
         const outcome = await repository.completeApplyEditsUpdate(id, row.agentId, current.state, patch, pausedUserState);
-        done = outcome.done;
-        if (outcome.done) editLift = outcome.lift;
+        if (outcome.outcome === 'held') {
+          // The runtime is promoted but its edits are not recorded as the agent's baseline. The user pause stays.
+          logger.error(
+            { alert: 'operator_action_required', updateId: id, agentId: row.agentId, reason: outcome.failureReason },
+            'apply-edits update promoted but its baseline was not published; agent left paused',
+          );
+          return repository.getAgentUpdate(id);
+        }
+        done = outcome.outcome === 'done';
+        if (outcome.outcome === 'done') editLift = outcome.lift;
       } else {
         done = await repository.transitionAgentUpdate(id, current.state, 'done', patch);
       }
