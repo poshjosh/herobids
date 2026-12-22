@@ -37,15 +37,7 @@ export const agents = pgTable('agents', {
    * Agent-initiated email is handled via the dedicated send_email tool.
    * The sendMessage.email.enabled field is retained as legacy but is no longer used at runtime.
    */
-  notificationPolicy: jsonb('notification_policy').$type<{
-    sendMessage?: {
-      email?: {
-        enabled: boolean;
-        source: 'explicit_prompt' | 'explicit_update';
-        enabledAt?: string;
-      };
-    };
-  } | null>(),
+  notificationPolicy: jsonb('notification_policy').$type<AgentNotificationPolicy | null>(),
   maxBots: integer('max_bots'),                              // max concurrent bots (agent-level override)
   /** User-configured base cadence in milliseconds. Runtime may still widen this when idle or after failures. */
   tickIntervalMs: integer('tick_interval_ms'),
@@ -76,6 +68,12 @@ export const agents = pgTable('agents', {
   grantAnyConnectionToChildren: boolean('grant_any_connection_to_children').notNull().default(false),
   /** Why the last launch was refused (billing). Set by the worker on refusal, cleared on a successful launch. Read by the parent. */
   lastStartRefusal: jsonb('last_start_refusal').$type<AgentStartRefusal | null>(),
+  /**
+   * Config the agent was started with: active connection ids, notification policy and permission level.
+   * Written in the start claim under the row lock. Null until the next start, which makes the agent count as
+   * having pending edits. These fields are not in the blueprint payload, so the snapshot is the only baseline for them.
+   */
+  startedConfigSnapshot: jsonb('started_config_snapshot').$type<AgentStartedConfigSnapshot | null>(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
@@ -91,4 +89,27 @@ export interface AgentStartRefusal {
   code: string;
   message: string;
   at: string;
+}
+
+/**
+ * Notification delivery policy — controls delivery preferences for agent notifications.
+ * Note: email fanout from send_message has been removed (2026-07-17).
+ * Agent-initiated email is handled via the dedicated send_email tool.
+ * The sendMessage.email.enabled field is retained as legacy but is no longer used at runtime.
+ */
+export interface AgentNotificationPolicy {
+  sendMessage?: {
+    email?: {
+      enabled: boolean;
+      source: 'explicit_prompt' | 'explicit_update';
+      enabledAt?: string;
+    };
+  };
+}
+
+/** Instance config captured at start: sorted active connection ids plus the fields the projection omits. */
+export interface AgentStartedConfigSnapshot {
+  connectionIds: string[];
+  notificationPolicy: AgentNotificationPolicy | null;
+  permissionLevel: string;
 }

@@ -5,7 +5,7 @@ import { agents, agentRuntimeSessions, agentUpdates, users, AgentRepository, AGE
 import { isPinnedImageRef, normalizePersistedAiModelConfig, resolveEffectiveLlmSelection, type ModelDefaults } from '@herobids/domain';
 import { ok, err, type Result } from '@herobids/domain';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
-import { ensurePublishedBlueprintForAgent } from './agent-blueprint-sync-service.js';
+import { captureStartedConfigSnapshot, ensurePublishedBlueprintForAgent } from './agent-blueprint-sync-service.js';
 import { recomputeBlueprintPerformanceScore } from './blueprint-performance-scorer.js';
 
 // ── Error types ───────────────────────────────────────────────────────────
@@ -56,7 +56,7 @@ export async function startAgent(
   try {
     const result = await db.transaction(async (tx) => {
       const [agent] = await tx
-        .select({ status: agents.status, modelPolicy: agents.modelPolicy, teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt })
+        .select({ status: agents.status, modelPolicy: agents.modelPolicy, notificationPolicy: agents.notificationPolicy, permissionLevel: agents.permissionLevel, teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt })
         .from(agents)
         .where(and(eq(agents.id, agentId), eq(agents.userId, userId)))
         .for('update');
@@ -107,12 +107,15 @@ export async function startAgent(
         return { kind: 'model_selection_incomplete' as const };
       }
 
-      // Claim the agent atomically (stopped → starting)
+      // Claim the agent atomically (stopped → starting). The snapshot is written in the same statement
+      // so it reflects the config the container will load; the row lock keeps edits out until the claim.
+      const startedConfigSnapshot = await captureStartedConfigSnapshot(tx, { id: agentId, ...agent });
       const [claimedAgent] = await tx
         .update(agents)
         .set({
           status: 'starting',
           pauseState: null,
+          startedConfigSnapshot,
           updatedAt: now,
         })
         .where(
@@ -185,7 +188,7 @@ export async function startAgent(
       try {
         await db.transaction(async (tx) => {
           await tx.update(agents)
-            .set({ status: 'stopped', updatedAt: new Date() })
+            .set({ status: 'stopped', startedConfigSnapshot: null, updatedAt: new Date() })
             .where(and(eq(agents.id, agentId), eq(agents.status, 'starting')));
           await tx.update(agentRuntimeSessions)
             .set({ status: 'stopped', stoppedAt: new Date() })

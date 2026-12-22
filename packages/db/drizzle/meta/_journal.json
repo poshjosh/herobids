@@ -701,6 +701,13 @@
       "when": 1797093022283,
       "tag": "0099_agent_teardown_failed_at",
       "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "7",
+      "when": 1797971346603,
+      "tag": "0100_agent_started_config_snapshot",
+      "breakpoints": true
     }
   ]
 }

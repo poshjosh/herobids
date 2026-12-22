@@ -1,0 +1,1 @@
+ALTER TABLE "agents" ADD COLUMN "started_config_snapshot" jsonb;

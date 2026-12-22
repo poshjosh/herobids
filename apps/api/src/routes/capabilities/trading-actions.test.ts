@@ -29,7 +29,7 @@ function chainOf(rows: unknown[]) {
 function buildDb(options: { agentStatus: string; activeUpdate: boolean; teardownStartedAt?: Date | null }) {
   const updateSets: Array<Record<string, unknown>> = [];
   const insertedValues: unknown[] = [];
-  const agentRow = { id: AGENT_ID, userId: USER_ID, status: options.agentStatus, blueprintId: null, teardownStartedAt: options.teardownStartedAt ?? null };
+  const agentRow = { id: AGENT_ID, userId: USER_ID, status: options.agentStatus, blueprintId: null, notificationPolicy: null, permissionLevel: 'standard', teardownStartedAt: options.teardownStartedAt ?? null };
   const rowsFor = (table: unknown): unknown[] => {
     if (table === agents) return [agentRow];
     if (table === agentUpdates) return options.activeUpdate ? [{ id: 'update-1' }] : [];
@@ -115,6 +115,16 @@ describe('trading capability lifecycle actions and the update guard', () => {
     expect(res.json()).toEqual({ action: 'start', agentId: AGENT_ID, status: 'starting', sessionId: expect.any(String) });
     expect(updateSets).toContainEqual(expect.objectContaining({ status: 'starting', pauseState: null }));
     expect(insertedValues).toHaveLength(1);
+  });
+
+  it('writes the started config snapshot into the start claim', async () => {
+    const { res, updateSets } = await post({ agentStatus: 'stopped', activeUpdate: false }, 'start');
+
+    expect(res.statusCode).toBe(202);
+    expect(updateSets).toContainEqual(expect.objectContaining({
+      status: 'starting',
+      startedConfigSnapshot: { connectionIds: [], notificationPolicy: null, permissionLevel: 'standard' },
+    }));
   });
 
   it('refuses start with 409 agent.not_stopped for an agent that is not stopped', async () => {

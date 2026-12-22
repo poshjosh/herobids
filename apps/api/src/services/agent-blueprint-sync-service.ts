@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { eq, and } from 'drizzle-orm';
-import type { Database } from '@herobids/db';
-import { agents, agentSkills, blueprints, blueprintRevisions, blueprintRevisionSkills } from '@herobids/db';
+import type { Database, DatabaseTransaction, AgentStartedConfigSnapshot } from '@herobids/db';
+import { agents, agentConnections, agentSkills, blueprints, blueprintRevisions, blueprintRevisionSkills } from '@herobids/db';
 import { ok, err, type Result } from '@herobids/domain';
 import type { ExternalBackendClient } from '@herobids/domain/external-backend';
 import { projectAgentToBlueprintPayload } from './blueprint-projection.js';
@@ -334,28 +334,52 @@ async function createAndPublishBlueprint(
 }
 
 /**
- * True when the agent's stored config differs from the blueprint revision its last start published.
- * Read-only: unlike ensurePublishedBlueprintForAgent it never creates or publishes a revision.
+ * Capture the instance-only config a start freezes: active connection ids plus the fields the blueprint
+ * projection omits. Called under the start claim lock, so the snapshot matches what the container loads.
+ */
+export async function captureStartedConfigSnapshot(
+  db: Database | DatabaseTransaction,
+  agent: Pick<typeof agents.$inferSelect, 'id' | 'notificationPolicy' | 'permissionLevel'>,
+): Promise<AgentStartedConfigSnapshot> {
+  const rows = await db
+    .select({ connectionId: agentConnections.connectionId })
+    .from(agentConnections)
+    .where(and(eq(agentConnections.agentId, agent.id), eq(agentConnections.status, 'active')));
+
+  return {
+    connectionIds: rows.map((r) => r.connectionId).sort(),
+    notificationPolicy: agent.notificationPolicy ?? null,
+    permissionLevel: agent.permissionLevel,
+  };
+}
+
+/**
+ * True when the agent has edits its running container has not loaded yet. Read-only: unlike
+ * ensurePublishedBlueprintForAgent it never creates or publishes a revision.
+ *
+ * Fields are compared against two baselines. The blueprint revision covers the projected config.
+ * The start snapshot covers connections, notification policy and permission level, which the
+ * projection omits by design. Missing baselines count as pending, so an edit is applied, not dropped.
  */
 export async function hasUnappliedAgentChanges(
   db: Database,
   agent: typeof agents.$inferSelect,
 ): Promise<boolean> {
-  if (!agent.blueprintId) return false;
+  if (!agent.blueprintId || !agent.startedConfigSnapshot) return true;
 
   const [bp] = await db
     .select({ currentRevisionId: blueprints.currentRevisionId })
     .from(blueprints)
     .where(eq(blueprints.id, agent.blueprintId))
     .limit(1);
-  if (!bp?.currentRevisionId) return false;
+  if (!bp?.currentRevisionId) return true;
 
   const [revision] = await db
     .select({ payload: blueprintRevisions.payload })
     .from(blueprintRevisions)
     .where(eq(blueprintRevisions.id, bp.currentRevisionId))
     .limit(1);
-  if (!revision) return false;
+  if (!revision) return true;
 
   const currentSkillRows = await db
     .select({
@@ -387,8 +411,14 @@ export async function hasUnappliedAgentChanges(
     focus: s.isFocus,
   }));
 
-  return buildFingerprint(projectAgentToBlueprintPayload(agent), currentSkillRefs)
+  const blueprintChanged = buildFingerprint(projectAgentToBlueprintPayload(agent), currentSkillRefs)
     !== buildFingerprint(revision.payload, revisionSkillRefs);
+  if (blueprintChanged) return true;
+
+  // Key order differs between the stored jsonb and a fresh object, so compare with sorted keys.
+  const currentConfig = await captureStartedConfigSnapshot(db, agent);
+  return JSON.stringify(currentConfig, sortKeysReplacer)
+    !== JSON.stringify(agent.startedConfigSnapshot, sortKeysReplacer);
 }
 
 // ── Internal: sync agent state with existing linked blueprint ────────────────

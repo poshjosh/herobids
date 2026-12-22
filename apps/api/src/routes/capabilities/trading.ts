@@ -24,6 +24,7 @@ import {
   shutdownAgent,
   type AgentLifecycleError,
 } from '../../services/agent-lifecycle-service.js';
+import { captureStartedConfigSnapshot } from '../../services/agent-blueprint-sync-service.js';
 import {
   createTradertonReadBoundary,
   loadAgentEvidence,
@@ -1476,7 +1477,7 @@ export async function tradingCapabilityRoutes(
           // Lock the row, then read the update guard and the status under the lock (D7): an update can neither
           // be created between the check and the claim, nor be missed because `agent` was read earlier.
           const [locked] = await tx
-            .select({ status: agents.status, teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt })
+            .select({ status: agents.status, notificationPolicy: agents.notificationPolicy, permissionLevel: agents.permissionLevel, teardownStartedAt: agents.teardownStartedAt, teardownFailedAt: agents.teardownFailedAt })
             .from(agents)
             .where(and(eq(agents.id, agentId), eq(agents.userId, request.userId)))
             .for('update');
@@ -1496,9 +1497,10 @@ export async function tradingCapabilityRoutes(
             return { kind: 'not_stopped' as const };
           }
 
+          const startedConfigSnapshot = await captureStartedConfigSnapshot(tx, { id: agentId, ...locked });
           const [claimed] = await tx
             .update(agents)
-            .set({ status: 'starting', pauseState: null, updatedAt: now })
+            .set({ status: 'starting', pauseState: null, startedConfigSnapshot, updatedAt: now })
             .where(and(eq(agents.id, agentId), eq(agents.userId, request.userId), eq(agents.status, 'stopped')))
             .returning({ id: agents.id });
 

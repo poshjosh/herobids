@@ -467,11 +467,11 @@ export function resolveNotificationPolicy(
   };
 }
 
-export function decorateAgentResponse<T extends { modelPolicy?: Record<string, unknown> | null; style?: string | null; runtimePolicyOverrides?: Record<string, unknown> | null; maxDrawdown?: unknown; strategy?: unknown; risk?: unknown; executionDefaults?: unknown; skillIds?: string[] | null; tickIntervalMs?: number | null }>(
+export function decorateAgentResponse<T extends { modelPolicy?: Record<string, unknown> | null; style?: string | null; runtimePolicyOverrides?: Record<string, unknown> | null; maxDrawdown?: unknown; strategy?: unknown; risk?: unknown; executionDefaults?: unknown; skillIds?: string[] | null; tickIntervalMs?: number | null; startedConfigSnapshot?: unknown }>(
   agent: T,
   // Operator non-trading default; the response carries the effective tick and its source.
   tickDefaults: { nonTradingDefaultTickIntervalMs: number },
-): Omit<T, 'maxDrawdown'> & {
+): Omit<T, 'maxDrawdown' | 'startedConfigSnapshot'> & {
   provider: string | null;
   lightModel: string | null;
   heavyModel: string | null;
@@ -484,9 +484,11 @@ export function decorateAgentResponse<T extends { modelPolicy?: Record<string, u
   effectiveTickIntervalMs: number | null;
   tickIntervalSource: EffectiveTickIntervalSource;
 } {
+  // The start-time config snapshot is internal state and must not reach clients.
+  const { startedConfigSnapshot: _startedConfigSnapshot, ...rest } = agent;
   const modelPolicy = (agent.modelPolicy as Record<string, unknown> | null | undefined) ?? null;
   const result: Record<string, unknown> = {
-    ...agent,
+    ...rest,
     provider: typeof modelPolicy?.['provider'] === 'string' ? modelPolicy['provider'] : null,
     lightModel: typeof modelPolicy?.['lightModel'] === 'string' ? modelPolicy['lightModel'] : null,
     heavyModel: typeof modelPolicy?.['heavyModel'] === 'string' ? modelPolicy['heavyModel'] : null,
@@ -513,7 +515,7 @@ export function decorateAgentResponse<T extends { modelPolicy?: Record<string, u
   result['effectiveTickIntervalMs'] = effective.tickIntervalMs;
   result['tickIntervalSource'] = effective.source;
   delete result['maxDrawdown'];
-  return result as Omit<T, 'maxDrawdown'> & {
+  return result as Omit<T, 'maxDrawdown' | 'startedConfigSnapshot'> & {
     provider: string | null;
     lightModel: string | null;
     heavyModel: string | null;

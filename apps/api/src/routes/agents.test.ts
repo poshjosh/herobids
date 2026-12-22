@@ -31,13 +31,17 @@ vi.mock('../agents/trading-profile-reconciliation-adapter.js', () => ({
 
 vi.mock('../services/agent-blueprint-sync-service.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../services/agent-blueprint-sync-service.js')>();
-  return { ...actual, hasUnappliedAgentChanges: vi.fn(actual.hasUnappliedAgentChanges) };
+  return {
+    ...actual,
+    hasUnappliedAgentChanges: vi.fn(actual.hasUnappliedAgentChanges),
+    ensurePublishedBlueprintForAgent: vi.fn(actual.ensurePublishedBlueprintForAgent),
+  };
 });
 
 import {
   loadActiveTradingProfileConnections,
 } from '../agents/trading-profile-reconciliation-adapter.js';
-import { hasUnappliedAgentChanges } from '../services/agent-blueprint-sync-service.js';
+import { ensurePublishedBlueprintForAgent, hasUnappliedAgentChanges } from '../services/agent-blueprint-sync-service.js';
 import {
   planTradingProfileReconciliation,
   type TradingProfileConnection,
@@ -3318,6 +3322,92 @@ describe('POST /agents/:id/start — model selection validation', () => {
 
     expect(res.statusCode).toBe(202);
     expect(insertedValues).toContainEqual(expect.objectContaining({ agentId: 'agent-1', status: 'starting' }));
+  });
+});
+
+describe('POST /agents/:id/start — started config snapshot', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const stoppedAgent = {
+    id: 'agent-1',
+    status: 'stopped',
+    userId: TEST_USER_ID,
+    notificationPolicy: null,
+    permissionLevel: 'standard',
+  };
+  const userRows = [{ aiModelConfig: { provider: 'openai', lightModel: 'gpt-4o-mini', heavyModel: 'gpt-4o' } }];
+
+  it('writes the sorted active connection ids into the start claim', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateTableCalls } = buildDb({
+      agentRows: [stoppedAgent],
+      agentConnectionRows: [{ connectionId: 'conn-b' }, { connectionId: 'conn-a' }],
+      userRows,
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/start' });
+
+    expect(res.statusCode).toBe(202);
+    const claim = updateTableCalls.find((c) => c.table === agents && c.values['status'] === 'starting');
+    expect(claim?.values['startedConfigSnapshot']).toEqual({
+      connectionIds: ['conn-a', 'conn-b'],
+      notificationPolicy: null,
+      permissionLevel: 'standard',
+    });
+  });
+
+  it('clears the snapshot when a failed blueprint sync reverts the claim', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    vi.mocked(ensurePublishedBlueprintForAgent).mockResolvedValueOnce(
+      err({ code: 'blueprint.internal_error', message: 'sync failed' }),
+    );
+    const { db, updateTableCalls } = buildDb({
+      agentRows: [stoppedAgent],
+      agentConnectionRows: [{ connectionId: 'conn-a' }],
+      userRows,
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+    const res = await app.inject({ method: 'POST', url: '/agents/agent-1/start' });
+
+    expect(res.statusCode).not.toBe(202);
+    const claim = updateTableCalls.find((c) => c.table === agents && c.values['status'] === 'starting');
+    const revert = updateTableCalls.find((c) => c.table === agents && c.values['status'] === 'stopped');
+    expect(claim?.values['startedConfigSnapshot']).not.toBeNull();
+    expect(revert?.values).toHaveProperty('startedConfigSnapshot', null);
+  });
+
+  it('omits startedConfigSnapshot from GET /agents/:id and GET /agents', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const row = {
+      ...stoppedAgent,
+      prompt: 'p',
+      name: 'one',
+      skillIds: [],
+      modelPolicy: null,
+      pauseState: null,
+      startedConfigSnapshot: { connectionIds: ['conn-a'], notificationPolicy: null, permissionLevel: 'standard' },
+    };
+    const { db } = buildDb({ agentRows: [row] });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db);
+
+    const single = await app.inject({ method: 'GET', url: '/agents/agent-1' });
+    const list = await app.inject({ method: 'GET', url: '/agents' });
+
+    expect(single.statusCode).toBe(200);
+    expect(single.json()).not.toHaveProperty('startedConfigSnapshot');
+    expect(list.statusCode).toBe(200);
+    expect(list.json<Array<Record<string, unknown>>>()[0]).not.toHaveProperty('startedConfigSnapshot');
   });
 });
 

@@ -134,3 +134,5 @@ All decisions D1 to D8 are accepted. Field coverage is complete; it adds three f
 - **Paused guard covers connection pushes.** `agent-runtime-refresh.ts` skips connection grant and revoke pushes while paused. Confirmed safe: start reads active connections from the database (`agent-session-manager.ts:538`, `agent-runtime-descriptor.ts:262`). Connections are in the p2 fingerprint.
 - **Pending-change flag missing from PATCH response.** `hasPendingConfigChanges` is not returned by PATCH. The UI refetches, so it is harmless.
 - **No UI test for the paused Edit button or the pending note.** Needs visual verification in p12.
+
+- **p2 (pending-change detection): DONE.** Start-time snapshot column `started_config_snapshot` (migration 0100) stores connections, notification policy and permission level at start. `hasUnappliedAgentChanges` returns true for no blueprint, no revision, a null snapshot, or any difference. The snapshot is stripped from every agent response in `decorateAgentResponse`. Release note: paused agents started before this deploy have a null snapshot and show a pending-changes note until their next start.

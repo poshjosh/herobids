@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
+  captureStartedConfigSnapshot,
   ensurePublishedBlueprintForAgent,
   hasUnappliedAgentChanges,
 } from './agent-blueprint-sync-service.js';
@@ -45,6 +46,8 @@ function makeAgentRow(overrides: Partial<Record<string, unknown>> = {}) {
     toolPolicy: null,
     modelPolicy: null,
     notificationPolicy: null,
+    permissionLevel: 'standard',
+    startedConfigSnapshot: null,
     maxBots: null,
     tickIntervalMs: null,
     capital: null,
@@ -716,48 +719,122 @@ describe('hasUnappliedAgentChanges', () => {
     vi.clearAllMocks();
   });
 
-  it('returns false when the agent has no linked blueprint', async () => {
-    const tracker = makeInsertTracker();
-    const agent = makeAgentRow({ status: 'paused', blueprintId: null });
-    const db = buildMockDb([], tracker);
+  /** Start snapshot as the jsonb column returns it. */
+  function startedSnapshot(overrides: Partial<{ connectionIds: string[]; notificationPolicy: unknown; permissionLevel: string }> = {}) {
+    return { connectionIds: [], notificationPolicy: null, permissionLevel: 'standard', ...overrides };
+  }
 
-    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(false);
-  });
-
-  it('returns false when the stored config matches the published revision', async () => {
-    const tracker = makeInsertTracker();
-    const agent = makeAgentRow({ status: 'paused', blueprintId: 'bp-1', blueprintRevisionId: 'rev-1' });
+  /**
+   * Select order inside hasUnappliedAgentChanges: blueprint, revision, current skills, revision skills,
+   * then active connections (only reached when the blueprint fingerprint matches).
+   */
+  function unchangedBlueprintSelects(agent: ReturnType<typeof makeAgentRow>, activeConnectionIds: string[] = []) {
     const revision = makeRevisionRow({ payload: agentProjectedPayload(agent) as unknown as Record<string, unknown> });
-    const db = buildMockDb([
+    return [
       [makeBlueprintRow({ currentRevisionId: 'rev-1' })],
       [revision],
       [],
       [],
-    ], tracker);
+      activeConnectionIds.map((connectionId) => ({ connectionId })),
+    ];
+  }
+
+  const linkedAgent = (overrides: Partial<Record<string, unknown>> = {}) =>
+    makeAgentRow({ status: 'paused', blueprintId: 'bp-1', blueprintRevisionId: 'rev-1', ...overrides });
+
+  it('returns true when the agent has no linked blueprint', async () => {
+    const agent = makeAgentRow({ status: 'paused', blueprintId: null, startedConfigSnapshot: startedSnapshot() });
+    const db = buildMockDb([], makeInsertTracker());
+
+    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(true);
+  });
+
+  it('returns true when the blueprint has no current revision', async () => {
+    const agent = linkedAgent({ startedConfigSnapshot: startedSnapshot() });
+    const db = buildMockDb([[makeBlueprintRow({ currentRevisionId: null })]], makeInsertTracker());
+
+    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(true);
+  });
+
+  it('returns true when the agent has no start snapshot, so the baseline is pending', async () => {
+    const agent = linkedAgent({ startedConfigSnapshot: null });
+    const db = buildMockDb(unchangedBlueprintSelects(agent), makeInsertTracker());
+
+    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(true);
+  });
+
+  it('returns false when the blueprint and the start snapshot both match', async () => {
+    const agent = linkedAgent({ startedConfigSnapshot: startedSnapshot() });
+    const db = buildMockDb(unchangedBlueprintSelects(agent), makeInsertTracker());
 
     expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(false);
   });
 
-  it('returns true when the stored config differs from the published revision', async () => {
-    const tracker = makeInsertTracker();
-    const publishedAgent = makeAgentRow({ status: 'paused', blueprintId: 'bp-1', blueprintRevisionId: 'rev-1' });
+  it('returns true when the projected config differs from the published revision', async () => {
+    const publishedAgent = linkedAgent();
     const revision = makeRevisionRow({ payload: agentProjectedPayload(publishedAgent) as unknown as Record<string, unknown> });
-    const editedAgent = makeAgentRow({ status: 'paused', blueprintId: 'bp-1', blueprintRevisionId: 'rev-1', prompt: 'Edited prompt' });
+    const editedAgent = linkedAgent({ prompt: 'Edited prompt', startedConfigSnapshot: startedSnapshot() });
     const db = buildMockDb([
       [makeBlueprintRow({ currentRevisionId: 'rev-1' })],
       [revision],
       [],
       [],
-    ], tracker);
+    ], makeInsertTracker());
 
     expect(await hasUnappliedAgentChanges(db, editedAgent as never)).toBe(true);
   });
 
-  it('returns false when the blueprint has no current revision', async () => {
-    const tracker = makeInsertTracker();
-    const agent = makeAgentRow({ status: 'paused', blueprintId: 'bp-1' });
-    const db = buildMockDb([[makeBlueprintRow({ currentRevisionId: null })]], tracker);
+  it('returns true when an active connection was added after the start', async () => {
+    const agent = linkedAgent({ startedConfigSnapshot: startedSnapshot({ connectionIds: ['conn-a'] }) });
+    const db = buildMockDb(unchangedBlueprintSelects(agent, ['conn-a', 'conn-b']), makeInsertTracker());
+
+    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(true);
+  });
+
+  it('returns true when an active connection was revoked after the start', async () => {
+    const agent = linkedAgent({ startedConfigSnapshot: startedSnapshot({ connectionIds: ['conn-a', 'conn-b'] }) });
+    const db = buildMockDb(unchangedBlueprintSelects(agent, ['conn-a']), makeInsertTracker());
+
+    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(true);
+  });
+
+  it('returns true when the notification policy differs from the start snapshot', async () => {
+    const policy = { sendMessage: { email: { enabled: true, source: 'explicit_update' as const } } };
+    const agent = linkedAgent({ notificationPolicy: policy, startedConfigSnapshot: startedSnapshot() });
+    const db = buildMockDb(unchangedBlueprintSelects(agent), makeInsertTracker());
+
+    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(true);
+  });
+
+  it('returns true when the permission level differs from the start snapshot', async () => {
+    const agent = linkedAgent({ permissionLevel: 'full', startedConfigSnapshot: startedSnapshot({ permissionLevel: 'standard' }) });
+    const db = buildMockDb(unchangedBlueprintSelects(agent), makeInsertTracker());
+
+    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(true);
+  });
+
+  it('ignores object key order when comparing against the stored snapshot', async () => {
+    // jsonb does not preserve key order, so the stored snapshot can differ from a fresh object only by order.
+    const policy = { sendMessage: { email: { source: 'explicit_update' as const, enabled: false } } };
+    const agent = linkedAgent({ notificationPolicy: policy, startedConfigSnapshot: { permissionLevel: 'standard', notificationPolicy: { sendMessage: { email: { enabled: false, source: 'explicit_update' } } }, connectionIds: ['conn-a', 'conn-b'] } });
+    const db = buildMockDb(unchangedBlueprintSelects(agent, ['conn-a', 'conn-b']), makeInsertTracker());
 
     expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(false);
+  });
+});
+
+describe('captureStartedConfigSnapshot', () => {
+  it('sorts connection ids so the same set yields the same snapshot in any input order', async () => {
+    const agent = { id: 'agent-1', notificationPolicy: null, permissionLevel: 'standard' };
+    const snapshotFor = (ids: string[]) => captureStartedConfigSnapshot(
+      buildMockDb([ids.map((connectionId) => ({ connectionId }))], makeInsertTracker()),
+      agent,
+    );
+
+    const forward = await snapshotFor(['conn-a', 'conn-b', 'conn-c']);
+    const reversed = await snapshotFor(['conn-c', 'conn-a', 'conn-b']);
+
+    expect(forward.connectionIds).toEqual(['conn-a', 'conn-b', 'conn-c']);
+    expect(reversed).toEqual(forward);
   });
 });
