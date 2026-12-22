@@ -5184,7 +5184,7 @@ describe('agent update guards and update routes', () => {
 
     expect(res.statusCode).toBe(202);
     expect(res.json()).toEqual({ status: 'applying_edits', updateId: 'update-9' });
-    expect(resumeAgent).toHaveBeenCalledWith(expect.anything(), 'agent-1', TEST_USER_ID, updateTarget);
+    expect(resumeAgent).toHaveBeenCalledWith(expect.anything(), 'agent-1', TEST_USER_ID, updateTarget, { skipPendingEdits: false });
   });
 
   it('refuses a Delete while an update is active only after claiming the teardown, and shuts nothing down', async () => {

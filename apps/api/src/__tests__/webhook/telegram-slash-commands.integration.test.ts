@@ -22,6 +22,7 @@ vi.mock('../../services/agent-lifecycle-service.js', () => ({
   pauseAgent: vi.fn(),
   resumeAgent: vi.fn(),
   shutdownAgent: vi.fn(),
+  DEFAULT_AGENT_UPDATE_TARGET: { runtimeBackend: 'docker', latestImageRef: null },
 }));
 
 vi.mock('../../services/agent-config-service.js', () => ({

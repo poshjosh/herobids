@@ -50,9 +50,9 @@ describe('help FAQ update entry', () => {
     const loaded = await loadContent('help', 'faqs', locale);
     const html = renderToStaticMarkup(<ReactMarkdown remarkPlugins={[remarkGfm]}>{loaded?.content ?? ''}</ReactMarkdown>);
     const listItems = [...html.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((match) => match[1] ?? '');
-    const warningParagraph = html.match(/<p><strong>(?:Stop, Start and restart|الإيقاف والبدء|Stop, Start और)[^<]*<\/strong>/);
+    const warningParagraph = html.match(/<p><strong>(?:Stop and restart|Stop, Start and restart|الإيقاف والبدء|Stop, Start और)[^<]*<\/strong>/);
     expect(warningParagraph).not.toBeNull();
     // The bold line must be its own paragraph, not inside a bullet.
-    expect(listItems.some((item) => /Stop, Start and restart|الإيقاف والبدء|Stop, Start और/.test(item))).toBe(false);
+    expect(listItems.some((item) => /Stop and restart|Stop, Start and restart|الإيقاف والبدء|Stop, Start और/.test(item))).toBe(false);
   });
 });
