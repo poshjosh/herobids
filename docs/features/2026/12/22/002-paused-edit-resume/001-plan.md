@@ -156,3 +156,11 @@ All decisions D1 to D8 are accepted. Field coverage is complete; it adds three f
 - **Known gap:** the web escape-hatch button still shows for a no-session user pause, and gets the 409.
 
 - **p10 (copy and docs): DONE.** Pending-changes copy, onboarding copy, FAQ, platform docs and CHANGELOG (Unreleased) match the MVP. The released v0.12.0 CHANGELOG line is unchanged. Arabic and Hindi strings need native review.
+
+## Verification result (p11, p12)
+
+- Lint, typecheck and build: pass.
+- Unit suite (`pnpm test`): 11,523 passed, 2 failed, 1,003 skipped. The 2 failures are `capability-policy.test.ts` rate-limit tests, which also fail at `eac29219`.
+- DB integration (Postgres 16, migrations applied): agent-repository-updates 59, agent-repository-startup 29, agent-update-orchestrator 8, all pass.
+- Not run: Docker manual run, Nomad round trip, web e2e (`test:functional`), the full `test:integration` script.
+- Open: no-session refusal and the web escape-hatch button (the button still shows for a no-session user pause and gets the 409); native review of Arabic and Hindi strings.
