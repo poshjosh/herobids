@@ -8,8 +8,10 @@ import { leaveRecordedPins, reapplyPins, restoreRecordedPins } from './agent-upd
 import { canonicalContainerName } from './docker-agent-manager.js';
 import { agentJobId } from './nomad-runtime-adapter.js';
 import {
+  type BillingRefusalCode,
   errorKind,
   handoverAgentRuntime,
+  isBillingRefusalCode,
   UPDATE_AGENT_BUSY_CODE,
   UPDATE_TRANSFER_FAILED_CODE,
   type HandoverDeps,
@@ -36,7 +38,9 @@ export type AgentUpdateErrorCode =
   | 'agent.update_workspace_too_large'
   | 'agent.update_agent_busy'
   | 'agent.update_workspace_transfer_failed'
-  | 'agent.update_handover_failed';
+  | 'agent.update_handover_failed'
+  /** A candidate launch refused by billing (apply-edits updates only). The same codes a session start reports. */
+  | BillingRefusalCode;
 
 export interface AgentUpdateError {
   code: AgentUpdateErrorCode;
@@ -75,8 +79,12 @@ export interface AgentUpdateOrchestratorDeps {
   /** Runtime backend of this worker. Used for the audit trail. */
   runtimeBackend: string;
   /** Builds a candidate launch config. `image` overrides the default image (update target or previous digest). */
-  buildCandidateConfig: (candidateSessionId: string, updateShortId: string, image?: string) =>
-    RuntimeCandidateLaunchConfig | Promise<RuntimeCandidateLaunchConfig>;
+  buildCandidateConfig: (
+    candidateSessionId: string,
+    updateShortId: string,
+    image?: string,
+    options?: { checkBilling?: boolean },
+  ) => RuntimeCandidateLaunchConfig | Promise<RuntimeCandidateLaunchConfig>;
   /** Workspace size ceiling in bytes. Defaults to the AGENT_WORKSPACE_QUOTA_MB quota. */
   workspaceQuotaBytes?: () => number;
 }
@@ -313,7 +321,7 @@ export class AgentUpdateOrchestrator {
       runtime: this.deps.runtime,
       repository,
       buildCandidateConfig: (candidateSessionId, shortId) =>
-        this.deps.buildCandidateConfig(candidateSessionId, shortId, row.targetImageRef ?? undefined),
+        this.deps.buildCandidateConfig(candidateSessionId, shortId, row.targetImageRef ?? undefined, { checkBilling: isApplyEdits(row) }),
       onStage: (stage, context) => this.onStage(id, stage, source.id, context),
     }, {
       agentId: row.agentId,
@@ -405,7 +413,9 @@ export class AgentUpdateOrchestrator {
         ? 'agent.update_agent_busy'
         : failure.code === UPDATE_TRANSFER_FAILED_CODE
           ? 'agent.update_workspace_transfer_failed'
-          : 'agent.update_handover_failed';
+          : isBillingRefusalCode(failure.code)
+            ? failure.code
+            : 'agent.update_handover_failed';
       return this.failBeforePromotion(id, code, { stage: failure.stage, errorCode: failure.code, message: failure.message });
     }
     return this.reverseAfterPromotion(row, failure, source.id);

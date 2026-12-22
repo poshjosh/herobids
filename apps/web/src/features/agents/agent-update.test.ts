@@ -214,11 +214,19 @@ describe('failure messages', () => {
       'agents.update.cancelled', 'agents.update.failed.rolledBack', 'agents.update.failed.attention',
       'agents.update.failed.workspaceTooLarge', 'agents.update.takingLonger', 'agents.update.notFound', 'agents.update.notReadyYet',
       'agents.update.paused', 'agents.update.notHealthy',
+      'billing.account_suspended', 'billing.insufficient_funds', 'billing.top_up_required', 'billing.limit_exceeded',
     ];
     for (const id of ids) {
       for (const catalog of [enMessages, arMessages, hiMessages]) expect(catalog[id], id).toBeTruthy();
     }
   });
+
+  it.each(['billing.account_suspended', 'billing.insufficient_funds', 'billing.top_up_required', 'billing.limit_exceeded'])(
+    'shows the billing refusal %s rather than the generic message', (code) => {
+      expect(updateFailureMessageId(failed(code))).toBe(code);
+      expect(enMessages[code]).toBeTruthy();
+    },
+  );
 
   it('never shows an unknown failure reason, only the generic message', () => {
     const id = updateFailureMessageId(failed('docker: connection refused to 10.0.0.4:2375'));

@@ -150,3 +150,7 @@ All decisions D1 to D8 are accepted. Field coverage is complete; it adds three f
 
 - **p8 (failure exit and escape hatch): DONE.** A failed apply-edits update leaves the user's pause in place. "Resume without applying edits" (`skipPendingEdits`) runs the normal resume, refused for non-user pauses, and leaves edits pending. The web Resume shows "Applying your edits" while the update runs. The escape hatch shows only for a user pause with pending edits.
 - **Open decision:** a user-paused agent with pending edits and no runtime session now takes the plain resume and becomes active with no container. HEAD's plain resume has the same effect, but the update path used to refuse it. Needs a decision: keep the 409 or accept the plain resume.
+
+- **p9 (billing gate, D8): DONE.** The billing check runs in the worker's candidate launch for apply-edits updates only (`meta.reason === 'apply_edits'`). A refusal before promotion keeps the user's pause and the pending edits. A user-paused agent with pending edits and no runtime session is refused with 409 `agent.update_not_running`, including with `skipPendingEdits`. Billing refusal codes show their own message on the web. Arabic and Hindi billing strings need a native-speaker check.
+- **Resolved decisions:** billing placement is in the worker candidate launch; no-session agents are refused (not plain-resumed).
+- **Known gap:** the web escape-hatch button still shows for a no-session user pause, and gets the 409.

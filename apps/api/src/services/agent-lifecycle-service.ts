@@ -324,8 +324,9 @@ export async function resumeAgent(
   agentId: string,
   userId: string,
   target: AgentUpdateTarget,
-  // Skips the apply-edits path and runs the normal resume on the old container. The edits stay pending (the start
-  // snapshot and blueprint are not touched), so the next resume without this flag applies them.
+  // Skips the apply-edits path and runs the normal resume on the old container. Refused when there is no runtime
+  // session (no container to resume). The edits stay pending (the start snapshot and blueprint are not touched), so
+  // the next resume without this flag applies them.
   options: { skipPendingEdits?: boolean } = {},
 ): Promise<Result<ResumeAgentOutcome, AgentLifecycleError>> {
   try {
@@ -353,16 +354,17 @@ export async function resumeAgent(
         return { kind: 'skip_refused' as const };
       }
 
-      // Apply-edits rebuilds from the current container. With no session (never started, or stopped) there is none,
-      // so the plain resume runs. The edits stay pending: the start snapshot is untouched and the next start applies them.
-      if (
-        !options.skipPendingEdits
-        && isUserPauseState(agent.pauseState)
-        && await hasUnappliedAgentChanges(tx, agent)
-        && await new AgentRepository(tx).getCurrentSession(agentId)
-      ) {
-        const started = await startAgentUpdateInTx(tx, agentId, userId, target, { applyPendingEdits: true });
-        return { kind: 'applying_edits' as const, started };
+      // Pending edits are applied by an update on the current container. A user pause with pending edits and no session
+      // has no container to apply them to, so it is refused, also with skipPendingEdits: there is nothing to resume.
+      if (isUserPauseState(agent.pauseState)) {
+        const session = await new AgentRepository(tx).getCurrentSession(agentId);
+        if (session && !options.skipPendingEdits && await hasUnappliedAgentChanges(tx, agent)) {
+          const started = await startAgentUpdateInTx(tx, agentId, userId, target, { applyPendingEdits: true });
+          return { kind: 'applying_edits' as const, started };
+        }
+        if (!session && await hasUnappliedAgentChanges(tx, agent)) {
+          return { kind: 'no_container_with_edits' as const };
+        }
       }
 
       await tx
@@ -396,6 +398,10 @@ export async function resumeAgent(
     if (result.kind === 'skip_refused') {
       // Same code the apply-edits start refuses a non-user pause with, so the route maps it to the same 409.
       return err({ code: 'agent.update_not_running', message: 'only a user pause can be resumed without applying edits' });
+    }
+
+    if (result.kind === 'no_container_with_edits') {
+      return err({ code: 'agent.update_not_running', message: 'This agent has no running container, so it cannot apply its edits. Stop and start it to apply them.' });
     }
 
     if (result.kind === 'applying_edits') {

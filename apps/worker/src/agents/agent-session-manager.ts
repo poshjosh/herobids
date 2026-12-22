@@ -19,6 +19,7 @@ import {
 import { deriveHasTradingCapability } from '../agent-capabilities.js';
 import { buildRuntimeDescriptor, generateAgentApiKey } from '@herobids/db';
 import type { AgentRepository, UsageBillingRepository } from '@herobids/db';
+import { BillingRefusedError, type BillingRefusalCode } from './handover.js';
 import type { InstanceEventPublisher } from './instance-event-publisher.js';
 import type { AgentReconnectHandler } from './agent-reconnect-handler.js';
 import type { AgentRuntimeLauncher } from './agent-runtime-launcher.js';
@@ -452,13 +453,92 @@ export class AgentSessionManager {
   }
 
   /**
-   * Builds the launch config for an update candidate session. Skips the billing gate because the
-   * agent is already running, and persists the candidate's API key hash as the launch path does.
+   * Billing gate for a launch. Reconciles the billing account and period, then checks the account can spend. Returns
+   * the refusal, or null when the launch may proceed. Shared by the session start and the apply-edits candidate launch,
+   * so both refuse on the same spend state.
+   */
+  private async checkBillingForLaunch(
+    agent: AgentRecord,
+    launchContext: AgentLaunchContext,
+  ): Promise<{ code: BillingRefusalCode; message: string; billingStatus: string; availableMicrousd: number } | null> {
+    const { resolvedPlanId, planUsage } = launchContext;
+    if (!this.config.usageBillingRepo) return null;
+    const usageBillingRepo = this.config.usageBillingRepo;
+    // Reconcile billing account and period FIRST — the period reconciliation
+    // may increase included credit and recompute spend state (e.g. after a
+    // plan upgrade), which can move the account out of hard_limited.
+    // Spend caps are operator-controlled (plan config). User overrides set
+    // via POST /billing/spend-caps (admin-only) are intentionally
+    // overwritten here with plan-derived caps on every session start.
+    // This ensures the plan tier remains the authoritative ceiling.
+    // See ADR-006: docs/tech/architecture/adrs/2026/08/006-spend-caps-operator-only.md
+    const includedCreditMicrousd = (planUsage?.includedCreditCents ?? 0) * 10_000;
+    const softCapMicrousd = planUsage?.softCapCents != null ? planUsage.softCapCents * 10_000 : null;
+    const hardCapMicrousd = planUsage?.hardCapCents != null ? planUsage.hardCapCents * 10_000 : null;
+
+    const billingAccount = await usageBillingRepo.getOrCreateBillingAccountForUser(
+      agent.userId,
+      resolvedPlanId,
+      {
+        softCapMicrousd,
+        hardCapMicrousd,
+      },
+    );
+    const activeRateCard = await usageBillingRepo.ensureActiveRateCard(this.config.usageBillingConfig?.defaultRateCardName ?? 'default');
+    await usageBillingRepo.getOrCreateOpenPeriod(
+      billingAccount.id,
+      new Date(),
+      resolvedPlanId,
+      activeRateCard.id,
+      includedCreditMicrousd,
+      softCapMicrousd,
+      hardCapMicrousd,
+    );
+
+    // Gate check AFTER reconciliation — spend state is now fresh.
+    // getOrCreateOpenPeriod recomputes account status when credit increases
+    // or caps change. recomputeSpendState below re-derives the status from
+    // the open period regardless, so a stale persisted status (e.g. written
+    // by an older worker image before a billing-semantics change) can never
+    // deadlock session launches. See docs/bug-reports/2026/08/12/001.
+    // Fail-open: if the billing DB is unreachable, allow the session to
+    // launch rather than crashing the reconciliation loop.
+    let canSpendResult: import('@herobids/db').CanSpendNowResult;
+    try {
+      await usageBillingRepo.recomputeSpendState(billingAccount.id);
+      canSpendResult = await usageBillingRepo.canSpendNow(billingAccount.id);
+    } catch (err) {
+      logger.error({ agentId: agent.id, userId: agent.userId, err }, 'Failed to check canSpendNow — allowing session launch (fail-open)');
+      canSpendResult = { canSpend: true, availableMicrousd: 0, hardCapMicrousd: null, status: 'active', reason: 'ok' };
+    }
+    if (canSpendResult.canSpend) return null;
+
+    const topUpsEnabled = Boolean(this.config.usageBillingConfig?.creditTopUpsEnabled) && (planUsage?.topUpPackIds?.length ?? 0) > 0;
+    const code = canSpendResult.reason === 'suspended'
+      ? 'billing.account_suspended'
+      : canSpendResult.reason === 'no_available_credit'
+        ? 'billing.insufficient_funds'
+        : (topUpsEnabled ? 'billing.top_up_required' : 'billing.limit_exceeded');
+    const message = canSpendResult.reason === 'suspended'
+      ? 'Account suspended — agent session start blocked'
+      : canSpendResult.reason === 'no_available_credit'
+        ? 'Insufficient billing credit — agent session start blocked'
+        : (topUpsEnabled
+          ? 'Usage limit reached — top-up required before agent can start'
+          : 'Usage limit reached — agent session start blocked');
+    return { code, message, billingStatus: canSpendResult.reason, availableMicrousd: canSpendResult.availableMicrousd };
+  }
+
+  /**
+   * Builds the launch config for an update candidate session, and persists the candidate's API key hash as the launch
+   * path does. The billing gate runs only with `checkBilling` (an apply-edits update, which launches a new runtime for
+   * the user's pending edits). A user-facing update skips it, because the agent is already running.
    */
   async buildUpdateCandidateConfig(
     candidateSessionId: string,
     updateShortId: string,
     image?: string,
+    options: { checkBilling?: boolean } = {},
   ): Promise<RuntimeCandidateLaunchConfig> {
     const session = await this.agentRepo.getSession(candidateSessionId);
     if (!session) {
@@ -468,7 +548,12 @@ export class AgentSessionManager {
     if (!agent) {
       throw new Error(`Agent ${session.agentId} not found for update candidate`);
     }
-    const launch = buildAgentLaunchInputs(agent, await this.readLaunchContext(agent), this.config);
+    const launchContext = await this.readLaunchContext(agent);
+    if (options.checkBilling) {
+      const refusal = await this.checkBillingForLaunch(agent, launchContext);
+      if (refusal) throw new BillingRefusedError(refusal.code, refusal.message);
+    }
+    const launch = buildAgentLaunchInputs(agent, launchContext, this.config);
     if (!launch.ok) {
       throw new Error(`${launch.code}: ${launch.message}`);
     }
@@ -536,109 +621,46 @@ export class AgentSessionManager {
           continue;
         }
         const launchContext = await this.readLaunchContext(agent);
-        const { resolvedPlanId, planUsage } = launchContext;
 
-        // Reconcile billing account and period FIRST — the period reconciliation
-        // may increase included credit and recompute spend state (e.g. after a
-        // plan upgrade), which can move the account out of hard_limited.
-        // Spend caps are operator-controlled (plan config). User overrides set
-        // via POST /billing/spend-caps (admin-only) are intentionally
-        // overwritten here with plan-derived caps on every session start.
-        // This ensures the plan tier remains the authoritative ceiling.
-        // See ADR-006: docs/tech/architecture/adrs/2026/08/006-spend-caps-operator-only.md
-        if (this.config.usageBillingRepo) {
-          const includedCreditMicrousd = (planUsage?.includedCreditCents ?? 0) * 10_000;
-          const softCapMicrousd = planUsage?.softCapCents != null ? planUsage.softCapCents * 10_000 : null;
-          const hardCapMicrousd = planUsage?.hardCapCents != null ? planUsage.hardCapCents * 10_000 : null;
-
-          const billingAccount = await this.config.usageBillingRepo.getOrCreateBillingAccountForUser(
-            agent.userId,
-            resolvedPlanId,
-            {
-              softCapMicrousd,
-              hardCapMicrousd,
+        const billingRefusal = await this.checkBillingForLaunch(agent, launchContext);
+        if (billingRefusal) {
+          logger.warn({ agentId: agent.id, userId: agent.userId, billingStatus: billingRefusal.billingStatus, availableMicrousd: billingRefusal.availableMicrousd }, 'Session launch blocked by billing spend state');
+          // The parent reads this on its status and list calls; the child's own guardrail event is unchanged.
+          await this.agentRepo.updateAgent(agent.id, {
+            status: 'stopped',
+            lastStartRefusal: { code: billingRefusal.code, message: billingRefusal.message, at: new Date().toISOString() },
+          });
+          await this.agentRepo.markSessionStopped(session.id, new Date());
+          await this.eventPublisher.emitGuardrailTriggered(agent.id, {
+            scope: 'agent_guardrail',
+            code: billingRefusal.code,
+            message: billingRefusal.message,
+            details: {
+              sessionId: session.id,
+              billingStatus: billingRefusal.billingStatus,
             },
-          );
-          const activeRateCard = await this.config.usageBillingRepo.ensureActiveRateCard(this.config.usageBillingConfig?.defaultRateCardName ?? 'default');
-          await this.config.usageBillingRepo.getOrCreateOpenPeriod(
-            billingAccount.id,
-            new Date(),
-            resolvedPlanId,
-            activeRateCard.id,
-            includedCreditMicrousd,
-            softCapMicrousd,
-            hardCapMicrousd,
-          );
-
-          // Gate check AFTER reconciliation — spend state is now fresh.
-          // getOrCreateOpenPeriod recomputes account status when credit increases
-          // or caps change. recomputeSpendState below re-derives the status from
-          // the open period regardless, so a stale persisted status (e.g. written
-          // by an older worker image before a billing-semantics change) can never
-          // deadlock session launches. See docs/bug-reports/2026/08/12/001.
-          // Fail-open: if the billing DB is unreachable, allow the session to
-          // launch rather than crashing the reconciliation loop.
-          let canSpendResult: import('@herobids/db').CanSpendNowResult;
-          try {
-            await this.config.usageBillingRepo.recomputeSpendState(billingAccount.id);
-            canSpendResult = await this.config.usageBillingRepo.canSpendNow(billingAccount.id);
-          } catch (err) {
-            logger.error({ agentId: agent.id, userId: agent.userId, err }, 'Failed to check canSpendNow — allowing session launch (fail-open)');
-            canSpendResult = { canSpend: true, availableMicrousd: 0, hardCapMicrousd: null, status: 'active', reason: 'ok' };
-          }
-          if (!canSpendResult.canSpend) {
-            const topUpsEnabled = Boolean(this.config.usageBillingConfig?.creditTopUpsEnabled) && (planUsage?.topUpPackIds?.length ?? 0) > 0;
-            const code = canSpendResult.reason === 'suspended'
-              ? 'billing.account_suspended'
-              : canSpendResult.reason === 'no_available_credit'
-                ? 'billing.insufficient_funds'
-                : (topUpsEnabled ? 'billing.top_up_required' : 'billing.limit_exceeded');
-            const message = canSpendResult.reason === 'suspended'
-              ? 'Account suspended — agent session start blocked'
-              : canSpendResult.reason === 'no_available_credit'
-                ? 'Insufficient billing credit — agent session start blocked'
-                : (topUpsEnabled
-                  ? 'Usage limit reached — top-up required before agent can start'
-                  : 'Usage limit reached — agent session start blocked');
-
-            logger.warn({ agentId: agent.id, userId: agent.userId, billingStatus: canSpendResult.reason, availableMicrousd: canSpendResult.availableMicrousd }, 'Session launch blocked by billing spend state');
-            // The parent reads this on its status and list calls; the child's own guardrail event is unchanged.
-            await this.agentRepo.updateAgent(agent.id, {
-              status: 'stopped',
-              lastStartRefusal: { code, message, at: new Date().toISOString() },
-            });
-            await this.agentRepo.markSessionStopped(session.id, new Date());
-            await this.eventPublisher.emitGuardrailTriggered(agent.id, {
-              scope: 'agent_guardrail',
-              code,
-              message,
-              details: {
-                sessionId: session.id,
-                billingStatus: canSpendResult.reason,
-              },
-            });
-            await this.eventPublisher.emitInstanceStatus(agent.id, {
-              status: 'stopped',
-              reason: code,
-              updatedAt: new Date().toISOString(),
-            });
-            // Notify the user via real-time channel (Telegram/email) so they
-            // know why their agent was blocked, consistent with the tick-level path.
-            this.eventPublisher.publishUserNotification(agent.userId, {
-              type: code,
-              payload: {
-                agentId: agent.id,
-                agentName: agent.name,
-                sessionId: session.id,
-                billingStatus: canSpendResult.reason,
-                availableMicrousd: canSpendResult.availableMicrousd,
-                message,
-              },
-            }).catch((err: unknown) => {
-              logger.warn({ err, agentId: agent.id, userId: agent.userId }, 'Failed to publish billing-block user notification');
-            });
-            continue;
-          }
+          });
+          await this.eventPublisher.emitInstanceStatus(agent.id, {
+            status: 'stopped',
+            reason: billingRefusal.code,
+            updatedAt: new Date().toISOString(),
+          });
+          // Notify the user via real-time channel (Telegram/email) so they
+          // know why their agent was blocked, consistent with the tick-level path.
+          this.eventPublisher.publishUserNotification(agent.userId, {
+            type: billingRefusal.code,
+            payload: {
+              agentId: agent.id,
+              agentName: agent.name,
+              sessionId: session.id,
+              billingStatus: billingRefusal.billingStatus,
+              availableMicrousd: billingRefusal.availableMicrousd,
+              message: billingRefusal.message,
+            },
+          }).catch((err: unknown) => {
+            logger.warn({ err, agentId: agent.id, userId: agent.userId }, 'Failed to publish billing-block user notification');
+          });
+          continue;
         }
 
         const launch = buildAgentLaunchInputs(agent, launchContext, this.config);

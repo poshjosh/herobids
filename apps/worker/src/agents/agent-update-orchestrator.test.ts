@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { AgentUpdateOrchestrator, isAgentUpdateLive } from './agent-update-orchestrator.js';
+import { BillingRefusedError } from './handover.js';
 
 const logError = vi.hoisted(() => vi.fn());
 const logWarn = vi.hoisted(() => vi.fn());
@@ -1568,6 +1569,23 @@ describe('AgentUpdateOrchestrator apply-edits from a user pause', () => {
     return id;
   }
 
+  it('does not run the billing check for a user-facing update, so a billing refusal of the apply-edits kind never reaches it', async () => {
+    ctx.repository.agent.status = 'active';
+    ctx.repository.agent.pauseState = null;
+    ctx.buildCandidateConfig.mockImplementation((sessionId: string, shortId: string, _image?: string, options?: { checkBilling?: boolean }) => {
+      if (options?.checkBilling) throw new BillingRefusedError('billing.insufficient_funds', 'Insufficient billing credit');
+      return { agentId: AGENT, sessionId, updateShortId: shortId } as never;
+    });
+    const created = await ctx.orchestrator.requestUpdate({ agentId: AGENT, requestedBy: 'user-1' });
+    if (!created.ok) throw new Error('setup failed');
+
+    const final = await ctx.orchestrator.executeUpdate(created.data.id);
+
+    expect(ctx.buildCandidateConfig).toHaveBeenCalledWith(expect.any(String), expect.any(String), undefined, { checkBilling: false });
+    expect(final?.state).toBe('done');
+    expect(final?.failureReason).toBeFalsy();
+  });
+
   it('leaves the active update path unchanged: a software_update pause and no edit marker', async () => {
     ctx.repository.agent.status = 'active';
     ctx.repository.agent.pauseState = null;
@@ -1614,6 +1632,23 @@ describe('AgentUpdateOrchestrator apply-edits from a user pause', () => {
 
     expect(final?.state).toBe('failed');
     expect(final?.failureReason).toBe('agent.update_workspace_transfer_failed');
+    expect(ctx.repository.agent).toEqual({ status: 'paused', pauseState: USER_PAUSE });
+    expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
+    expect(ctx.repository.completeApplyEditsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('refuses an apply-edits candidate that billing refuses before it starts, keeping the user pause and the edits pending', async () => {
+    ctx.buildCandidateConfig.mockImplementation((sessionId: string, shortId: string, _image?: string, options?: { checkBilling?: boolean }) => {
+      if (options?.checkBilling) throw new BillingRefusedError('billing.insufficient_funds', 'Insufficient billing credit');
+      return { agentId: AGENT, sessionId, updateShortId: shortId } as never;
+    });
+
+    const final = await ctx.orchestrator.executeUpdate(await requestApplyEdits());
+
+    expect(ctx.buildCandidateConfig).toHaveBeenCalledWith(expect.any(String), expect.any(String), NEW_TAG_REF, { checkBilling: true });
+    expect(ctx.runtime.startCandidate).not.toHaveBeenCalled();
+    expect(final?.state).toBe('failed');
+    expect(final?.failureReason).toBe('billing.insufficient_funds');
     expect(ctx.repository.agent).toEqual({ status: 'paused', pauseState: USER_PAUSE });
     expect(ctx.repository.resumeAgentAfterUpdate).not.toHaveBeenCalled();
     expect(ctx.repository.completeApplyEditsUpdate).not.toHaveBeenCalled();

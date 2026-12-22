@@ -17,6 +17,30 @@ export const UPDATE_AGENT_BUSY_CODE = 'agent.update_agent_busy';
 export const UPDATE_TRANSFER_FAILED_CODE = 'agent.update_workspace_transfer_failed';
 const MAX_TRANSFER_ATTEMPTS = 2;
 
+/** Billing refusals of a candidate launch, the same codes a session start reports. */
+export const BILLING_REFUSAL_CODES = [
+  'billing.account_suspended',
+  'billing.insufficient_funds',
+  'billing.top_up_required',
+  'billing.limit_exceeded',
+] as const;
+export type BillingRefusalCode = (typeof BILLING_REFUSAL_CODES)[number];
+
+export function isBillingRefusalCode(code: string | undefined): code is BillingRefusalCode {
+  return (BILLING_REFUSAL_CODES as readonly string[]).includes(code ?? '');
+}
+
+/** Thrown by the candidate config build when billing refuses the launch. The handover records the code. */
+export class BillingRefusedError extends Error {
+  readonly code: BillingRefusalCode;
+
+  constructor(code: BillingRefusalCode, message: string) {
+    super(message);
+    this.name = 'BillingRefusedError';
+    this.code = code;
+  }
+}
+
 export type HandoverStage =
   | 'create_session'
   | 'start_candidate'
@@ -231,6 +255,7 @@ export async function handoverAgentRuntime(
   try {
     candidateConfig = await deps.buildCandidateConfig(candidateSessionId, updateShortId);
   } catch (error) {
+    if (error instanceof BillingRefusedError) return abortBeforePromotion('start_candidate', error.message, error.code);
     return abortBeforePromotion('start_candidate', describeError(error));
   }
   const started = await runtime.startCandidate(candidateConfig);

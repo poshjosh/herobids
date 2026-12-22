@@ -477,8 +477,8 @@ const agentRuntimeLauncher = await (async () => {
       runtime: dockerAdapter,
       repository: agentRepo,
       runtimeBackend,
-      buildCandidateConfig: (candidateSessionId, updateShortId, image) =>
-        sessionManager.buildUpdateCandidateConfig(candidateSessionId, updateShortId, image),
+      buildCandidateConfig: (candidateSessionId, updateShortId, image, options) =>
+        sessionManager.buildUpdateCandidateConfig(candidateSessionId, updateShortId, image, options),
     });
     return new AgentRuntimeLauncher({
       port: dockerAdapter,
@@ -539,8 +539,8 @@ const agentRuntimeLauncher = await (async () => {
       runtime: nomadAdapter,
       repository: agentRepo,
       runtimeBackend,
-      buildCandidateConfig: (candidateSessionId, updateShortId, image) =>
-        sessionManager.buildUpdateCandidateConfig(candidateSessionId, updateShortId, image),
+      buildCandidateConfig: (candidateSessionId, updateShortId, image, options) =>
+        sessionManager.buildUpdateCandidateConfig(candidateSessionId, updateShortId, image, options),
     });
     return new AgentRuntimeLauncher({
       port: nomadAdapter,

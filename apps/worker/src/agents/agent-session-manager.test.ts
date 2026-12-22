@@ -2049,6 +2049,73 @@ describe('AgentSessionManager', () => {
     });
   });
 
+  describe('buildUpdateCandidateConfig — billing gate for apply-edits launches', () => {
+    function buildCandidateManager(canSpend: boolean) {
+      const { agentRepo, runtimeLauncher, reconnectHandler } = buildManager();
+      (runtimeLauncher as Record<string, unknown>)['buildCandidateConfig'] = vi.fn().mockReturnValue({ agentId: 'agent-1' });
+      const usageBillingRepo = {
+        getUserPlanId: vi.fn().mockResolvedValue(null),
+        getOrCreateBillingAccountForUser: vi.fn().mockResolvedValue({ id: 'account-1' }),
+        ensureActiveRateCard: vi.fn().mockResolvedValue({ id: 'ratecard-1' }),
+        getOrCreateOpenPeriod: vi.fn().mockResolvedValue({ id: 'period-1' }),
+        recomputeSpendState: vi.fn().mockResolvedValue('active'),
+        canSpendNow: vi.fn().mockResolvedValue(canSpend
+          ? { canSpend: true, availableMicrousd: 1, hardCapMicrousd: null, status: 'active', reason: 'ok' }
+          : { canSpend: false, availableMicrousd: 0, hardCapMicrousd: null, status: 'hard_limited', reason: 'no_available_credit' }),
+      };
+      (agentRepo.getSession as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 'cand-1', agentId: 'agent-1' });
+      const manager = new AgentSessionManager(
+        agentRepo as any,
+        { emitGuardrailTriggered: vi.fn(), emitInstanceStatus: vi.fn() } as any,
+        runtimeLauncher as any,
+        {
+          budgets: TEST_RUNTIME_BUDGETS,
+          usageBillingRepo: usageBillingRepo as any,
+          usageBillingConfig: { defaultRateCardName: 'default' } as any,
+        },
+        reconnectHandler as any,
+      );
+      return { manager, agentRepo, runtimeLauncher, usageBillingRepo };
+    }
+
+    it('refuses an apply-edits candidate with the billing code, building no launch config and persisting no key', async () => {
+      const { manager, agentRepo, runtimeLauncher, usageBillingRepo } = buildCandidateManager(false);
+
+      const launch = manager.buildUpdateCandidateConfig('cand-1', 'abcd1234', undefined, { checkBilling: true });
+
+      await expect(launch).rejects.toMatchObject({
+        name: 'BillingRefusedError',
+        code: 'billing.insufficient_funds',
+      });
+      expect(usageBillingRepo.canSpendNow).toHaveBeenCalledWith('account-1');
+      expect(runtimeLauncher.buildCandidateConfig).not.toHaveBeenCalled();
+      expect(agentRepo.updateSession).not.toHaveBeenCalledWith('cand-1', expect.objectContaining({ apiKeyHash: expect.any(String) }));
+    });
+
+    it('builds the apply-edits candidate config when billing allows the launch', async () => {
+      const { manager, runtimeLauncher, usageBillingRepo } = buildCandidateManager(true);
+      (runtimeLauncher.buildCandidateConfig as ReturnType<typeof vi.fn>).mockReturnValue({ agentId: 'agent-1' });
+
+      const config = await manager.buildUpdateCandidateConfig('cand-1', 'abcd1234', undefined, { checkBilling: true });
+
+      expect(config).toEqual({ agentId: 'agent-1' });
+      expect(usageBillingRepo.canSpendNow).toHaveBeenCalledWith('account-1');
+      expect(runtimeLauncher.buildCandidateConfig).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not consult billing for a user-facing update candidate, so it keeps building the config', async () => {
+      const { manager, runtimeLauncher, usageBillingRepo } = buildCandidateManager(false);
+      (runtimeLauncher.buildCandidateConfig as ReturnType<typeof vi.fn>).mockReturnValue({ agentId: 'agent-1' });
+
+      const config = await manager.buildUpdateCandidateConfig('cand-1', 'abcd1234');
+
+      expect(config).toEqual({ agentId: 'agent-1' });
+      expect(usageBillingRepo.getOrCreateBillingAccountForUser).not.toHaveBeenCalled();
+      expect(usageBillingRepo.canSpendNow).not.toHaveBeenCalled();
+      expect(runtimeLauncher.buildCandidateConfig).toHaveBeenCalledTimes(1);
+    });
+  });
+
   // ---------------------------------------------------------------------------
   // Redis projection lifecycle (C3)
   // ---------------------------------------------------------------------------

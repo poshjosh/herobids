@@ -50,6 +50,11 @@ const FAILURE_CODES = [
   'agent.update_not_running',
   'agent.update_source_unreadable',
   'agent.update_handover_failed',
+  // Billing refusals of an apply-edits candidate (the worker's BILLING_REFUSAL_CODES).
+  'billing.account_suspended',
+  'billing.insufficient_funds',
+  'billing.top_up_required',
+  'billing.limit_exceeded',
 ] as const;
 
 const ROLLED_BACK_PREFIX = 'rolled_back_after_';

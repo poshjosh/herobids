@@ -236,8 +236,36 @@ describe('resumeAgent', () => {
     vi.mocked(hasUnappliedAgentChanges).mockReset();
   });
 
-  it('runs the plain resume, starting no update, for a user-paused agent with pending edits and no current session', async () => {
+  it('refuses a user-paused agent with pending edits and no current session, leaving the pause and starting no update', async () => {
     vi.mocked(hasUnappliedAgentChanges).mockResolvedValue(true);
+    const { db, inserted, updateSets } = fakeDb({ agentStatus: 'paused', pauseState: USER_PAUSE, hasSession: false });
+
+    const result = await resumeAgent(db, AGENT_ID, USER_ID, TARGET);
+
+    expect(result).toEqual({
+      ok: false,
+      error: expect.objectContaining({ code: 'agent.update_not_running' }),
+    });
+    expect(inserted).toHaveLength(0);
+    expect(updateSets).toEqual([]);
+  });
+
+  it('refuses skipPendingEdits for a user-paused agent with pending edits and no current session, with the same 409', async () => {
+    vi.mocked(hasUnappliedAgentChanges).mockResolvedValue(true);
+    const { db, inserted, updateSets } = fakeDb({ agentStatus: 'paused', pauseState: USER_PAUSE, hasSession: false });
+
+    const result = await resumeAgent(db, AGENT_ID, USER_ID, TARGET, { skipPendingEdits: true });
+
+    expect(result).toEqual({
+      ok: false,
+      error: expect.objectContaining({ code: 'agent.update_not_running' }),
+    });
+    expect(inserted).toHaveLength(0);
+    expect(updateSets).toEqual([]);
+  });
+
+  it('runs the plain resume, starting no update, for a user-paused agent with no pending edits and no current session', async () => {
+    vi.mocked(hasUnappliedAgentChanges).mockResolvedValue(false);
     const { db, inserted, updateSets } = fakeDb({ agentStatus: 'paused', pauseState: USER_PAUSE, hasSession: false });
 
     const result = await resumeAgent(db, AGENT_ID, USER_ID, TARGET);
