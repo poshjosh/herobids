@@ -9,6 +9,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - An agent's Trading tab lists the bots the agent created, on any venue, with each bot's status and start time. A **Child agents** section lists each direct child agent that owns bots and links to that child's Trading tab. Each bot opens a read-only detail page (`/agents/:agentId/capabilities/trading/bots/:botId`) with its status, fees, trade count, holdings, recent activity, and trades; run sessions and configuration are under Advanced, collapsed by default. Profit or loss shows "—" until the server computes it. If the Traderton boundary is unavailable, the bot and child feeds are omitted and the agent page still loads. Copy is plain language in English, Arabic, and Hindi; the Arabic and Hindi wording is pending native review.
 
 ### Changed
+- An agent can be edited while it is paused. Trading profile changes apply immediately; other changes apply on next start. The pending-changes note on a paused agent says so. Pause and Resume keep the workspace files; Stop and restart clear them.
 - Mechanical strategy params are now required to set `stopLossPct`, `takeProfitPct` and `positionSize`, and `intervalMs` is no longer a mechanical param (it stays for DCA). The `create_bot`, `adjust_bot_config` and `get_schema` contracts document `indicators` and `sentiment`. Schema versions for `create_bot.config.strategy` and `adjust_bot_config` are bumped to `1.1.0`.
 
 ### Fixed

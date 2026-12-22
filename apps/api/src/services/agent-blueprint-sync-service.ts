@@ -333,6 +333,64 @@ async function createAndPublishBlueprint(
   return ok({ blueprintId, blueprintRevisionId: revisionId, action: 'created' });
 }
 
+/**
+ * True when the agent's stored config differs from the blueprint revision its last start published.
+ * Read-only: unlike ensurePublishedBlueprintForAgent it never creates or publishes a revision.
+ */
+export async function hasUnappliedAgentChanges(
+  db: Database,
+  agent: typeof agents.$inferSelect,
+): Promise<boolean> {
+  if (!agent.blueprintId) return false;
+
+  const [bp] = await db
+    .select({ currentRevisionId: blueprints.currentRevisionId })
+    .from(blueprints)
+    .where(eq(blueprints.id, agent.blueprintId))
+    .limit(1);
+  if (!bp?.currentRevisionId) return false;
+
+  const [revision] = await db
+    .select({ payload: blueprintRevisions.payload })
+    .from(blueprintRevisions)
+    .where(eq(blueprintRevisions.id, bp.currentRevisionId))
+    .limit(1);
+  if (!revision) return false;
+
+  const currentSkillRows = await db
+    .select({
+      skillId: agentSkills.skillId,
+      skillRevisionId: agentSkills.skillRevisionId,
+      focusSource: agentSkills.focusSource,
+    })
+    .from(agentSkills)
+    .where(eq(agentSkills.agentId, agent.id))
+    .orderBy(agentSkills.orderIndex);
+  const currentSkillRefs: SkillRef[] = currentSkillRows.map((s) => ({
+    skillId: s.skillId,
+    skillRevisionId: s.skillRevisionId,
+    focus: s.focusSource === 'creator',
+  }));
+
+  const revisionSkillRows = await db
+    .select({
+      skillId: blueprintRevisionSkills.skillId,
+      skillRevisionId: blueprintRevisionSkills.skillRevisionId,
+      isFocus: blueprintRevisionSkills.isFocus,
+    })
+    .from(blueprintRevisionSkills)
+    .where(eq(blueprintRevisionSkills.blueprintRevisionId, bp.currentRevisionId))
+    .orderBy(blueprintRevisionSkills.orderIndex);
+  const revisionSkillRefs: SkillRef[] = revisionSkillRows.map((s) => ({
+    skillId: s.skillId,
+    skillRevisionId: s.skillRevisionId,
+    focus: s.isFocus,
+  }));
+
+  return buildFingerprint(projectAgentToBlueprintPayload(agent), currentSkillRefs)
+    !== buildFingerprint(revision.payload, revisionSkillRefs);
+}
+
 // ── Internal: sync agent state with existing linked blueprint ────────────────
 
 async function syncExistingBlueprint(

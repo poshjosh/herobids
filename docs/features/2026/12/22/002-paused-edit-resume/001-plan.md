@@ -1,0 +1,136 @@
+# Plan: Edit a paused agent, apply the edits on resume (MVP)
+
+Status: approved decisions (D1 to D8). Field coverage complete. No code changed yet.
+
+## Goal
+
+Let a user pause an agent, edit its config, and resume it. If there are pending edits, resume rebuilds the agent through the update path, which keeps the workspace. If there are none, resume is the normal resume.
+
+This is a narrow MVP. It does not change Stop or Start (items 2 and 3 of [001-plan.md](/Users/chinomso.ikwuagwu/dev_ai/herobids/docs/features/2026/12/12/001-stop-keeps-workspace/001-plan.md)). Stopped agents still lose their workspace on Start.
+
+## Background (verified)
+
+- Commit `f197b565` ("Allow editing paused agents") added paused editing. A reset dropped it from `feat/redesign-stop`. It survives on `backup-pre-reset` and is not reverted.
+- `hasUnappliedAgentChanges` exists only in `f197b565`. It is not on this branch, so it must be written, not restored.
+- The update path (`requestAgentUpdate`, `agent-lifecycle-service.ts`) starts only from `active`. It refuses when the agent already runs the target image (`agent.update_not_available`) and when no target pin is configured (`agent.update_no_target`).
+- The orchestrator's `pauseAgentForUpdate` is `WHERE status = 'active'`. `resumeAgentAfterUpdate` lifts only `software_update` or `system` pauses, so a user pause is never touched.
+- `resumeAgent` has three callers: the agents route (`routes/agents.ts:3100`), Telegram (`telegram-command-handlers.ts:688`) and the trading capability (`capabilities/trading.ts:1571`).
+- A paused container keeps its old config loaded, so an edit needs a rebuild to apply.
+- Nomad: the update path is in use on production. The [agent-update plan](/Users/chinomso.ikwuagwu/dev_ai/herobids/docs/features/2026/11/29/001-agent-update/001-plan.md) lists release blockers (large-workspace exec truncation, F3(b) document overwrite, no kill switch). They apply to this path until closed.
+
+## Decisions
+
+- **D1. Image (Accepted).** Pending-edit resume targets the latest image when a pin exists. With no pin (Docker default), it targets the session's current image ref. This makes the rebuild work without a pin. The user chose "latest image" earlier. This fallback is the only addition.
+- **D2. Trading-profile edits (Accepted, simplest).** Apply immediately, as `f197b565` does. The refresh push is already skipped while paused in that commit. No extra code.
+- **D3. Pause record (Accepted: keep the user's pause).** The user's pause stays in place. The update records its own marker, keyed by update id, in the pause state. The orchestrator's resume lifts only that marker. The user's pause reason and requester are never overwritten. This also stops an agent from forging a `system` requester.
+- **D4. Pre-promotion failure (Accepted).** The agent returns to the user's pause. Pending edits stay pending. The failure reason is shown. The user can retry, or resume without applying edits (D5). Post-promotion held outcomes follow the update plan's rules and stay paused for an operator.
+- **D5. Escape hatch (Accepted).** A "Resume without applying edits" action runs the normal resume on the old container. The edits stay pending, so the next pending-edit resume applies them. Nothing is discarded.
+- **D6. Blueprint publish (Accepted).** A successful pending-edit update publishes the blueprint revision in the same transaction as promotion. Without this, the pending check stays true and every resume rebuilds.
+- **D7. Edits during an update (Accepted).** Block edits while an update is active, returning `agent.update_in_progress`, as Start, Stop and Resume already do.
+- **D8. Billing gate (Accepted).** The pending-edit path runs the same checks Start runs, including the billing gate. The update plan's Q8 rationale does not cover this path.
+
+## Changes
+
+1. **Restore and adapt `f197b565`** onto `feat/redesign-stop`. Item 1 is committed (`6f0fcd41`). Resolve conflicts where both touch the same files.
+2. **Write `hasUnappliedAgentChanges`** (it is not in this branch). Enumerate the editable fields first (see Field coverage). If an agent has no blueprint or revision, treat edits as pending so they are applied, not silently dropped.
+3. **Keep `f197b565` behaviour for trading profiles and the paused refresh skip (D2).** No change needed beyond restoring the commit.
+4. **Resume branch** (`resumeAgent`):
+   - Pending edits: start the update path from `paused`, with the pause marker from D3. Return 202 with the update id.
+   - No pending edits: run the normal resume.
+5. **Update path accepts `paused`:**
+   - `requestAgentUpdate` allows `paused` when the resume branch asks for it.
+   - The orchestrator's pause step accepts `paused` as the start state and sets the D3 marker.
+   - Pre-promotion failures return to the user's pause (D4). Post-promotion outcomes follow the update plan.
+6. **Target ref (D1):** when no pin is configured, use the session's current image ref. Confirm the orchestrator does not treat source ref equal to target ref as a no-op for this path.
+7. **Blueprint publish (D6)** in the promotion transaction.
+8. **Edits blocked during an update (D7).**
+9. **Callers:**
+   - The route returns 202 with the update id. The web UI follows progress with the existing update polling.
+   - Telegram and trading say "applying edits, update started" instead of "resumed".
+   - The trading and Telegram callers handle the 202 response.
+10. **Billing gate (D8)** on this path.
+11. **Escape hatch (D5):** a "Resume without applying edits" action in the API and UI.
+12. **Documentation:** update the paused-edit copy (`agent.detail.pendingChanges`, `agent_not_editable`), the FAQ, and the CHANGELOG. Document the upgrade on pending-edit resume, and the failure choices.
+
+## Field coverage
+
+Classification:
+
+- **In fingerprint:** `hasUnappliedAgentChanges` compares it, so an edit makes resume take the update path.
+- **Applied live:** written somewhere the runtime or API reads directly. No rebuild needed.
+- **Needs rebuild, not in fingerprint:** the running container reads it at start, but the fingerprint does not see it. Must be added, or the edit is silently not applied.
+
+| Field (PATCH) | Stored in | Class |
+|---|---|---|
+| name, prompt, style, strategy | `agents` row (projected) | In fingerprint |
+| toolPolicy, modelPolicy, runtimePolicyOverrides | `agents` row (projected) | In fingerprint |
+| provider, lightModel, heavyModel, costPreset, dailySpendBudgetUsd, dexWatchlistSymbols | `modelPolicy` (built in the PATCH handler) | In fingerprint. Confirm the merge in the handler |
+| maxBots, tickIntervalMs, openPositionEscalationToJudgePolicy | `agents` row (projected) | In fingerprint |
+| wakePreferences | `agents` row (projected) and Redis key | In fingerprint. Redis key rebuilt on start |
+| capabilityMode, hybridMode, technical, platformAssessment, authorizationMode | `unified_config` (projected) | In fingerprint |
+| skillIds, focusSkillId | `agent_skills` (projected) | In fingerprint |
+| capital, risk (incl. dailyLossLimit, maxDrawdownPct), executionDefaults (incl. mode) | Traderton profile. Not on the row, so the projection reads null | Applied live (D2). Not in fingerprint, by design |
+| **connectionIds** | `agent_connections` | **Needs rebuild, not in fingerprint. Add** |
+| **notificationPolicy** | `agents.notification_policy` (not projected) | **Needs rebuild, not in fingerprint. Add** |
+| **permissionLevel** | `agents.permission_level` (not projected) | **Needs rebuild, not in fingerprint. Add** |
+| chatAddresses | Chat address tables | Applied live (API routing). Verify |
+| childAgentLimit, grantAnySkillToChildren, grantAnyConnectionToChildren | `agents` row | Applied live (API enforces on child creation) |
+
+Gap found while mapping: connection and notification and permission edits would not trigger the update path under the current fingerprint. Step 2 must add them, either to the fingerprint or to a separate "config changed since last start" marker.
+
+## Tests
+
+- Pending-edit resume runs the update path. The agent ends `active` with its workspace intact and the edits applied.
+- No-edit resume runs the normal resume and does not rebuild.
+- Resume, edit nothing, resume again: the second resume is a plain resume (D6).
+- Pre-promotion failure returns the agent to the user's pause with edits pending (D4). Retry succeeds.
+- "Resume without applying edits" keeps the edits pending (D5).
+- Edit during an active update is refused (D7). Double-click resume is safe.
+- Agent with no blueprint revision: edits are applied, not dropped.
+- Same-image rebuild with no pin (D1).
+- Telegram and trading resume with pending edits return the 202 path.
+- Trading-profile edit made while paused applies immediately (D2), and the refresh push is still skipped while paused.
+
+## Verification
+
+- Unit and route tests for the changes above.
+- Manual Docker run: pause, edit a non-profile field and a trading-profile field, resume. Confirm the edits apply and the workspace file survives. Then run the failure path and the escape hatch.
+
+## Release gate
+
+- P4 (crash recovery) applies. A worker crash during a pending-edit resume leaves the agent paused until an operator intervenes.
+- The update plan's release blockers apply to this path: large-workspace exec truncation (R5), F3(b) document overwrite, and the missing kill switch.
+- Limit this path to staging or an operator-supervised rollout until these are closed.
+
+## Effort (rough, not measured, revised after review)
+
+| Work | Effort |
+|---|---|
+| Restore `f197b565` and resolve conflicts | 0.5–1 day |
+| Write `hasUnappliedAgentChanges` and field coverage | 1 day |
+| Resume branch and 202 responses, including Telegram and trading | 1–1.5 days |
+| Update path accepts `paused`, target ref, blueprint publish, edit lock | 2 days |
+| Failure exits and escape hatch (D4, D5) | 1 day |
+| Billing gate (D8) | 0.5 day |
+| Tests | 1.5 days |
+| Docker manual check | 0.5 day |
+| **Docker-only total** | **about 8–9.5 days** |
+
+Nomad: about 1 day for a paused-start round trip on a disposable cluster, plus the blockers above.
+
+## Resolved questions
+
+All decisions D1 to D8 are accepted. Field coverage is complete; it adds three fields to the fingerprint (connections, notification policy, permission level).
+
+## Progress
+
+- **p1 (restore f197b565): DONE.** Committed with conflicts resolved against item 1. Review rounds fixed: wake-pref gate uses the locked status; editable check re-checked under the row lock (409 `agent_not_editable`); FAQ, platform docs and CHANGELOG say "Stop and restart clear the workspace files".
+
+## Outstanding Issues (from p1 review, to address in later items)
+
+- **Pending-changes note hides on Resume.** `AgentDetailPage.tsx` shows the note only while `status === 'paused'` (review item 5). Deferred to p3 or p8.
+- **Pending-changes copy is inconsistent.** `agents.detail.pendingChanges` says "Trading profile changes apply immediately. Other changes apply on next start." That wording is wrong for the MVP, where other edits apply on the next resume through the update path. Fix in p10.
+- **CHANGELOG line ~84** (Changed entry on Stop, Start, restart and relaunch) still says Start clears the workspace. Outside the paused-edit entry. Fix in p10.
+- **Paused guard covers connection pushes.** `agent-runtime-refresh.ts` skips connection grant and revoke pushes while paused. Confirmed safe: start reads active connections from the database (`agent-session-manager.ts:538`, `agent-runtime-descriptor.ts:262`). Connections are in the p2 fingerprint.
+- **Pending-change flag missing from PATCH response.** `hasPendingConfigChanges` is not returned by PATCH. The UI refetches, so it is harmless.
+- **No UI test for the paused Edit button or the pending note.** Needs visual verification in p12.

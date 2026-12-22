@@ -49,7 +49,11 @@ When a newer version of the agent software is available, open your agent's page 
 - Make sure your agent is idle before you update. If it is working on a task, wait until it finishes. Work it does during the copy may not be carried over. If files change while they are copied, the update stops with a "busy" message, nothing is changed, and you can wait and try again.
 - A workspace over the size limit is refused before anything changes. The message shows your workspace size and the limit. Remove some files and try again.
 
-**Stop, Start and restart clear the workspace files** (the files your agent wrote while running). Pause and Resume do not touch them. Use Update when you want the newest version and your files.
+**Stop and restart clear the workspace files** (the files your agent wrote while running). Pause and Resume do not touch them. Use Update when you want the newest version and your files.
+
+## Can I edit my agent while it is paused?
+
+Yes. Trading profile changes apply immediately. Other changes apply the next time you start the agent.
 
 ## What is the scout-judge model, and how does escalation work?
 

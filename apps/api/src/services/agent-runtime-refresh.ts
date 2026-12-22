@@ -20,11 +20,14 @@ export async function publishAgentRuntimeRefresh(
       toolPolicy: agents.toolPolicy,
       maxBots: agents.maxBots,
       unifiedConfig: agents.unifiedConfig,
+      status: agents.status,
     })
     .from(agents)
     .where(eq(agents.id, agentId));
 
-  if (!agentRow) {
+  // A paused agent has no live container. Its stored config is applied in full on the next start, so a
+  // push here would deliver paused edits to a runtime that is not running them.
+  if (!agentRow || agentRow.status === 'paused') {
     return;
   }
 

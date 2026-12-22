@@ -91,6 +91,7 @@ import { errorPayload } from '../error-payload.js';
 import { toAgentUpdateDto } from '../services/agent-update-dto.js';
 import { startAgent, pauseAgent, resumeAgent, shutdownAgent, requestAgentUpdate, getAgentUpdateForUser, cancelAgentUpdate, findActiveUpdateId, beginTeardown, endTeardown, markTeardownFailed, type AgentLifecycleError, type AgentUpdateTarget } from '../services/agent-lifecycle-service.js';
 import { isTeardownInProgress, TEARDOWN_IN_PROGRESS_MESSAGE, AgentTeardownInProgressError } from '@herobids/db';
+import { hasUnappliedAgentChanges } from '../services/agent-blueprint-sync-service.js';
 import { startCreatedChild } from '../agents/child-start.js';
 import { CONVERSATION_TURN_EVENT_WINDOW, deriveSubjectTurnState, TURN_EVENT_TYPES } from '../services/agent-conversation-turn.js';
 import { projectAgentToBlueprintPayload } from '../services/blueprint-projection.js';
@@ -713,6 +714,20 @@ class ConnectionValidationError extends Error {
   constructor(readonly status: number, readonly body: Record<string, unknown>) {
     super('connection validation failed');
   }
+}
+
+class AgentNotEditableError extends Error {
+  constructor(readonly status: string) {
+    super('agent not editable');
+  }
+}
+
+function agentNotEditablePayload(status: string) {
+  return errorPayload(
+    'agent_not_editable',
+    `Agent config can only be updated when stopped, crashed, or paused (current status: ${status}).`,
+    { status },
+  );
 }
 
 /** Resolve skill slugs/IDs to canonical IDs. Returns resolved IDs, or null if an error response was sent. */
@@ -1736,7 +1751,9 @@ export async function agentRoutes(
     const skillIds = await listSkillIdsForAgent(db, id);
     const focusFields = await readOneAgentFocus(db, id);
     const tradingState = await readTradingStateForResponse(request, agent);
-    const [agentOut] = await withAgentChatAddresses(db, request.userId, [{ ...decorateAgentResponse({ ...agent, ...tradingState, skillIds, ...focusFields }, tickDefaults), ...enrichAgentResponse(agent), activeSession: session ? toPublicRuntimeSession(session, startupProgressGate) : null }]);
+    // Only paused agents can hold edits that are waiting for the next start.
+    const hasPendingConfigChanges = agent.status === 'paused' && await hasUnappliedAgentChanges(db, agent);
+    const [agentOut] = await withAgentChatAddresses(db, request.userId, [{ ...decorateAgentResponse({ ...agent, ...tradingState, skillIds, ...focusFields }, tickDefaults), ...enrichAgentResponse(agent), activeSession: session ? toPublicRuntimeSession(session, startupProgressGate) : null, hasPendingConfigChanges }]);
     return reply.send(agentOut);
   });
 
@@ -1833,14 +1850,9 @@ export async function agentRoutes(
     // Config changes are only safe when the agent is not running.
     // Mutating prompt, skills, or limits while a session is active would produce
     // inconsistent behaviour — the running process has already loaded its config.
-    if (!['stopped', 'crashed'].includes(agent.status)) {
-      return reply.status(409).send(
-        errorPayload(
-          'agent_not_editable',
-          `Agent config can only be updated when stopped or crashed (current status: ${agent.status}).`,
-          { status: agent.status },
-        ),
-      );
+    // Paused edits are persisted and take effect on the next start, which rebuilds config from the row.
+    if (!['stopped', 'crashed', 'paused'].includes(agent.status)) {
+      return reply.status(409).send(agentNotEditablePayload(agent.status));
     }
 
     // Re-derive toolPolicy from the effective skillIds — same logic as the create path —
@@ -2531,13 +2543,14 @@ export async function agentRoutes(
       };
     };
 
+    let committed: { kind: 'ok'; status: string };
     try {
-      await stagedProfileReconciliationSaga.executeStaged({
+      committed = await stagedProfileReconciliationSaga.executeStaged({
       ownerId: request.userId,
       actorId: id,
       localMutationId: crypto.randomUUID(),
       preparePlannerInput: preparePatchProfilePlan,
-      commitLocal: async (tx: DatabaseTransaction, markLocalCommitted): Promise<{ kind: 'ok' }> => {
+      commitLocal: async (tx: DatabaseTransaction, markLocalCommitted): Promise<{ kind: 'ok'; status: string }> => {
         // Declarative sync of agent_connections when connectionIds is explicitly provided.
         // This is a batch diff (add/revoke) performed inside the PATCH transaction —
         // intentionally separate from agent-config-service's grantConnection/revokeConnection
@@ -2550,6 +2563,8 @@ export async function agentRoutes(
           throw new Error('agent changed before update could be committed');
         }
         if (isTeardownInProgress(currentAgent.teardownStartedAt, currentAgent.teardownFailedAt)) throw new AgentTeardownInProgressError();
+        // The pre-transaction status check can be stale: a Resume may have committed since. Re-check under the lock.
+        if (!['stopped', 'crashed', 'paused'].includes(currentAgent.status)) throw new AgentNotEditableError(currentAgent.status);
         const priorProfileConnections = await loadActiveTradingProfileConnections(tx, id);
         if (JSON.stringify(priorProfileConnections) !== JSON.stringify(preparedPatchPriorConnections)) {
           throw new Error('agent connections changed before update could be committed');
@@ -2683,12 +2698,13 @@ export async function agentRoutes(
           await applyChatAddresses(tx, { userId: request.userId, agentId: id }, chatAddressesUpdate);
         }
         await markLocalCommitted();
-        return { kind: 'ok' as const };
+        return { kind: 'ok' as const, status: currentAgent.status };
       },
     });
     } catch (error) {
       if (error instanceof ConnectionValidationError) return reply.status(error.status).send(error.body);
       if (error instanceof AgentTeardownInProgressError) return reply.status(409).send(errorPayload('agent.teardown_in_progress', TEARDOWN_IN_PROGRESS_MESSAGE));
+      if (error instanceof AgentNotEditableError) return reply.status(409).send(agentNotEditablePayload(error.status));
       if (error instanceof TradingProfileCeilingViolationError) return reply.status(400).send({ error: 'validation_error', message: error.message });
       if (error instanceof TradingProfileScanValidationError) return reply.status(400).send({ error: 'validation_error', message: error.message });
       throw error;
@@ -2697,7 +2713,9 @@ export async function agentRoutes(
     // Sync wake preferences to Redis so the market monitor picks up changes
     // immediately (no restart required). null = all sources = delete the key
     // so the monitor treats the agent as "subscribed to everything".
-    if (redisClient && 'wakePreferences' in parsed.data) {
+    // Paused agents have no live session; the worker rebuilds this key from the row on start.
+    // Use the status read under the row lock in commitLocal: a Resume may have committed after the pre-transaction read.
+    if (redisClient && committed.status !== 'paused' && 'wakePreferences' in parsed.data) {
       const prefsKey = `agent:wake:prefs:${id}`;
       try {
         if (parsed.data.wakePreferences === null) {

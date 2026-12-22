@@ -1159,6 +1159,8 @@ export interface Agent {
   createdAt: string;
   updatedAt: string;
   activeSession?: { id: string; status: string; lastHeartbeatAt: string; startedAt: string; startupProgress?: AgentStartupProgress | null } | null;
+  /** Paused agents only: stored config differs from what the last start applied. */
+  hasPendingConfigChanges?: boolean;
 }
 
 /** Phase of a starting session the user can see. Mirrors `StartupProgress['phase']` in @herobids/domain. */

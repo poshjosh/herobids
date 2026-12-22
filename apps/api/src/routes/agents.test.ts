@@ -29,9 +29,15 @@ vi.mock('../agents/trading-profile-reconciliation-adapter.js', () => ({
   loadActiveTradingProfileConnections: vi.fn().mockResolvedValue([]),
 }));
 
+vi.mock('../services/agent-blueprint-sync-service.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/agent-blueprint-sync-service.js')>();
+  return { ...actual, hasUnappliedAgentChanges: vi.fn(actual.hasUnappliedAgentChanges) };
+});
+
 import {
   loadActiveTradingProfileConnections,
 } from '../agents/trading-profile-reconciliation-adapter.js';
+import { hasUnappliedAgentChanges } from '../services/agent-blueprint-sync-service.js';
 import {
   planTradingProfileReconciliation,
   type TradingProfileConnection,
@@ -1768,7 +1774,6 @@ describe('agent routes config update (PATCH /agents/:id)', () => {
   it.each([
     ['active'],
     ['starting'],
-    ['paused'],
     ['unhealthy'],
   ])('rejects PATCH with 409 when agent status is %s', async (status) => {
     const { agentRoutes } = await import('./agents.js');
@@ -1814,6 +1819,7 @@ describe('agent routes config update (PATCH /agents/:id)', () => {
   it.each([
     ['stopped'],
     ['crashed'],
+    ['paused'],
   ])('allows PATCH and persists changes when agent status is %s', async (status) => {
     const { agentRoutes } = await import('./agents.js');
     const updatedAgent = { id: 'agent-1', userId: TEST_USER_ID, status, skillIds: [], name: 'new name', prompt: 'p' };
@@ -5897,6 +5903,43 @@ describe('agent connection assignment (POST /agents and PATCH /agents/:id)', () 
 });
 
 // ---------------------------------------------------------------------------
+describe('GET /agents/:id hasPendingConfigChanges', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  async function getAgentStatus(status: string) {
+    const { agentRoutes } = await import('./agents.js');
+    const agentRow = { id: 'agent-1', status, userId: TEST_USER_ID, skillIds: [], toolPolicy: null, modelPolicy: null };
+    const { db } = buildDb({ agentRows: [agentRow], activeLinkRows: [agentRow] });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, undefined, undefined, undefined, undefined, makeStagedProfileSaga(db).saga);
+    return app.inject({ method: 'GET', url: '/agents/agent-1' });
+  }
+
+  it('is true for a paused agent with an unapplied edit', async () => {
+    vi.mocked(hasUnappliedAgentChanges).mockResolvedValueOnce(true);
+    const res = await getAgentStatus('paused');
+    expect(res.statusCode).toBe(200);
+    expect(res.json().hasPendingConfigChanges).toBe(true);
+  });
+
+  it('is false for a paused agent with no unapplied edit', async () => {
+    vi.mocked(hasUnappliedAgentChanges).mockResolvedValueOnce(false);
+    const res = await getAgentStatus('paused');
+    expect(res.statusCode).toBe(200);
+    expect(res.json().hasPendingConfigChanges).toBe(false);
+  });
+
+  it('is not computed for a non-paused agent', async () => {
+    const res = await getAgentStatus('stopped');
+    expect(res.statusCode).toBe(200);
+    expect(res.json().hasPendingConfigChanges).toBe(false);
+    expect(hasUnappliedAgentChanges).not.toHaveBeenCalled();
+  });
+});
+
 // C3.4 — PATCH wakePreferences syncs to Redis immediately
 // ---------------------------------------------------------------------------
 
@@ -5960,6 +6003,40 @@ describe('agent routes — wakePreferences Redis sync (C3.4)', () => {
     // Verify store
     const stored = JSON.parse(redis._store.get('agent:wake:prefs:agent-1')!);
     expect(stored).toEqual({ subscribedSources: ['watch_threshold'] });
+  });
+
+  it('PATCH with wakePreferences on a paused agent does not write agent:wake:prefs:{id}', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const redis = makeRedisMockForApi();
+    redis._store.set('agent:wake:prefs:agent-1', JSON.stringify({ subscribedSources: ['discovery_delta'] }));
+    const updatedAgent = {
+      id: 'agent-1',
+      userId: TEST_USER_ID,
+      status: 'paused',
+      skillIds: [],
+      name: 'test',
+      prompt: 'p',
+      modelPolicy: null,
+    };
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'paused', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+      activeLinkRows: [updatedAgent],
+    });
+
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, undefined, undefined, undefined, redis);
+
+    const res = await app.inject({
+      method: 'PATCH',
+      url: '/agents/agent-1',
+      payload: { wakePreferences: { subscribedSources: ['watch_threshold'] } },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(redis.set).not.toHaveBeenCalled();
+    expect(redis.del).not.toHaveBeenCalled();
+    expect(JSON.parse(redis._store.get('agent:wake:prefs:agent-1')!)).toEqual({ subscribedSources: ['discovery_delta'] });
   });
 
   it('PATCH with wakePreferences:null deletes agent:wake:prefs:{id} key immediately', async () => {

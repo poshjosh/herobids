@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   ensurePublishedBlueprintForAgent,
+  hasUnappliedAgentChanges,
 } from './agent-blueprint-sync-service.js';
 import { projectAgentToBlueprintPayload } from './blueprint-projection.js';
 import * as skillValidator from './blueprint-skill-validator.js';
@@ -707,5 +708,56 @@ describe('ensurePublishedBlueprintForAgent', () => {
     if (result.ok) throw new Error('expected error');
     expect(result.error.code).toBe('blueprint.internal_error');
     expect(result.error.message).toContain('not an agent blueprint');
+  });
+});
+
+describe('hasUnappliedAgentChanges', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('returns false when the agent has no linked blueprint', async () => {
+    const tracker = makeInsertTracker();
+    const agent = makeAgentRow({ status: 'paused', blueprintId: null });
+    const db = buildMockDb([], tracker);
+
+    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(false);
+  });
+
+  it('returns false when the stored config matches the published revision', async () => {
+    const tracker = makeInsertTracker();
+    const agent = makeAgentRow({ status: 'paused', blueprintId: 'bp-1', blueprintRevisionId: 'rev-1' });
+    const revision = makeRevisionRow({ payload: agentProjectedPayload(agent) as unknown as Record<string, unknown> });
+    const db = buildMockDb([
+      [makeBlueprintRow({ currentRevisionId: 'rev-1' })],
+      [revision],
+      [],
+      [],
+    ], tracker);
+
+    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(false);
+  });
+
+  it('returns true when the stored config differs from the published revision', async () => {
+    const tracker = makeInsertTracker();
+    const publishedAgent = makeAgentRow({ status: 'paused', blueprintId: 'bp-1', blueprintRevisionId: 'rev-1' });
+    const revision = makeRevisionRow({ payload: agentProjectedPayload(publishedAgent) as unknown as Record<string, unknown> });
+    const editedAgent = makeAgentRow({ status: 'paused', blueprintId: 'bp-1', blueprintRevisionId: 'rev-1', prompt: 'Edited prompt' });
+    const db = buildMockDb([
+      [makeBlueprintRow({ currentRevisionId: 'rev-1' })],
+      [revision],
+      [],
+      [],
+    ], tracker);
+
+    expect(await hasUnappliedAgentChanges(db, editedAgent as never)).toBe(true);
+  });
+
+  it('returns false when the blueprint has no current revision', async () => {
+    const tracker = makeInsertTracker();
+    const agent = makeAgentRow({ status: 'paused', blueprintId: 'bp-1' });
+    const db = buildMockDb([[makeBlueprintRow({ currentRevisionId: null })]], tracker);
+
+    expect(await hasUnappliedAgentChanges(db, agent as never)).toBe(false);
   });
 });

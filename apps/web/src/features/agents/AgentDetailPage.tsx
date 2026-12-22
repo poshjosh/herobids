@@ -299,7 +299,7 @@ export function AgentDetails({ agentId }: { agentId: string }) {
   return (
     <>
       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '20px' }}>
-            {(agent.status === 'stopped' || agent.status === 'crashed') && (
+            {(agent.status === 'stopped' || agent.status === 'crashed' || agent.status === 'paused') && (
               <Button variant="secondary" onClick={() => setIsEditing(true)}>
                 {intl.formatMessage({ id: 'agents.detail.editConfig' })}
               </Button>
@@ -377,6 +377,11 @@ export function AgentDetails({ agentId }: { agentId: string }) {
         <Card>
           <div style={{ display: 'flex', gap: '24px', flexWrap: 'wrap' }}>
             <KV label={intl.formatMessage({ id: 'common.status' })} value={<StatusBadge status={agent.status} />} />
+            {agent.status === 'paused' && agent.hasPendingConfigChanges && (
+              <span style={{ alignSelf: 'center', fontSize: '0.875rem', color: 'var(--color-text-muted)' }}>
+                {intl.formatMessage({ id: 'agents.detail.pendingChanges' })}
+              </span>
+            )}
             {agent.activeSession?.startupProgress && (
               <KV label={intl.formatMessage({ id: 'agents.detail.startupProgress' })} value={intl.formatMessage({ id: STARTUP_PROGRESS_LABEL_IDS[agent.activeSession.startupProgress.phase] })} />
             )}

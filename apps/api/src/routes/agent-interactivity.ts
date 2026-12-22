@@ -216,7 +216,7 @@ export async function agentInteractivityRoutes(
 
   const telegramToken = telegram?.botToken ?? '';
 
-  // PUT /agents/:id — full replacement update (agent must be stopped or crashed)
+  // PUT /agents/:id — full replacement update (agent must be stopped or paused)
   app.put<{ Params: { id: string }; Body: unknown }>('/agents/:id', { preHandler: requireUserCaller }, async (request, reply) => {
     const { id } = request.params;
     const parsed = UpdateAgentSchema.safeParse(request.body);
@@ -238,10 +238,10 @@ export async function agentInteractivityRoutes(
       return reply.status(409).send({ error: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
     }
 
-    if (agent.status !== 'stopped') {
+    if (!['stopped', 'paused'].includes(agent.status)) {
       return reply.status(409).send({
         error: 'agent_not_editable',
-        message: `Agent config can only be updated when stopped (current status: ${agent.status}).`,
+        message: `Agent config can only be updated when stopped or paused (current status: ${agent.status}).`,
       });
     }
 

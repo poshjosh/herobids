@@ -614,7 +614,38 @@ describe('PUT /agents/:id', () => {
     expect(res.json().error).toBe('agent_not_editable');
   });
 
-  it('returns 409 when agent is crashed (only stopped allowed by PUT)', async () => {
+  it('accepts an update when agent is paused', async () => {
+    const db = buildAgentDb({ ...stubAgent, status: 'paused' });
+    const redis = buildMockRedis();
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentInteractivityRoutes(app, db, redis);
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: `/agents/${AGENT_ID}`,
+      payload: { name: 'Updated', prompt: 'New prompt' },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('returns 409 when agent is active', async () => {
+    const db = buildAgentDb({ ...stubAgent, status: 'active' });
+    const redis = buildMockRedis();
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentInteractivityRoutes(app, db, redis);
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: `/agents/${AGENT_ID}`,
+      payload: { name: 'Updated', prompt: 'New prompt' },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toBe('agent_not_editable');
+  });
+
+  it('returns 409 when agent is crashed', async () => {
     const db = buildAgentDb({ ...stubAgent, status: 'crashed' });
     const redis = buildMockRedis();
     const app = Fastify();
@@ -627,6 +658,7 @@ describe('PUT /agents/:id', () => {
       payload: { name: 'Updated', prompt: 'New prompt' },
     });
     expect(res.statusCode).toBe(409);
+    expect(res.json().error).toBe('agent_not_editable');
   });
 
   it('returns 400 when name is missing (required field)', async () => {
