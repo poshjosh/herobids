@@ -634,6 +634,10 @@ const PauseAgentSchema = z.object({
   reason: z.string().min(1).max(500).optional(),
 }).optional();
 
+const ResumeAgentSchema = z.object({
+  skipPendingEdits: z.boolean().optional(),
+}).optional();
+
 const SetChildGrantScopeSchema = z.object({
   grantAnySkillToChildren: z.boolean(),
   grantAnyConnectionToChildren: z.boolean(),
@@ -3124,8 +3128,12 @@ export async function agentRoutes(
   // Resume agent
   app.post<{ Params: { id: string } }>('/agents/:id/resume', { preHandler: requireUserCaller }, async (request, reply) => {
     const { id } = request.params;
+    const parsed = ResumeAgentSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'validation_error', details: parsed.error.issues });
+    }
 
-    const result = await resumeAgent(db, id, request.userId, agentUpdateTarget);
+    const result = await resumeAgent(db, id, request.userId, agentUpdateTarget, { skipPendingEdits: parsed.data?.skipPendingEdits === true });
     if (!result.ok) {
       if (result.error.code === 'agent.not_found') {
         return reply.status(404).send({ error: 'not_found' });

@@ -516,6 +516,8 @@ export const messages: Record<string, string> = {
   'agents.detail.start': 'بدء',
   'agents.detail.pause': 'إيقاف مؤقت',
   'agents.detail.resume': 'استئناف',
+  'agents.detail.applyingEdits': 'جارٍ تطبيق تعديلاتك…',
+  'agents.detail.resumeWithoutEdits': 'استئناف دون تطبيق التعديلات',
   'agents.detail.pauseTooltip': 'يوقف نشاط الذكاء الاصطناعي مؤقتًا. تنخفض التكاليف كثيرًا. الاستئناف فوري.',
   'agents.detail.deleting': 'جارٍ الحذف…',
   // Agent software update

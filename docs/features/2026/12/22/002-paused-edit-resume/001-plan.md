@@ -147,3 +147,6 @@ All decisions D1 to D8 are accepted. Field coverage is complete; it adds three f
 - **Not verified:** the Docker manual run, and the Postgres DB integration suite for the last change set.
 
 - **p7 (edit lock): DONE.** PATCH and PUT return 409 `agent.update_in_progress` while an update is active. The check runs inside the locked transaction.
+
+- **p8 (failure exit and escape hatch): DONE.** A failed apply-edits update leaves the user's pause in place. "Resume without applying edits" (`skipPendingEdits`) runs the normal resume, refused for non-user pauses, and leaves edits pending. The web Resume shows "Applying your edits" while the update runs. The escape hatch shows only for a user pause with pending edits.
+- **Open decision:** a user-paused agent with pending edits and no runtime session now takes the plain resume and becomes active with no container. HEAD's plain resume has the same effect, but the update path used to refuse it. Needs a decision: keep the 409 or accept the plain resume.

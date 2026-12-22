@@ -324,6 +324,9 @@ export async function resumeAgent(
   agentId: string,
   userId: string,
   target: AgentUpdateTarget,
+  // Skips the apply-edits path and runs the normal resume on the old container. The edits stay pending (the start
+  // snapshot and blueprint are not touched), so the next resume without this flag applies them.
+  options: { skipPendingEdits?: boolean } = {},
 ): Promise<Result<ResumeAgentOutcome, AgentLifecycleError>> {
   try {
     const result = await db.transaction(async (tx) => {
@@ -346,7 +349,18 @@ export async function resumeAgent(
         return { kind: 'not_paused' as const, currentStatus: agent.status };
       }
 
-      if (isUserPauseState(agent.pauseState) && await hasUnappliedAgentChanges(tx, agent)) {
+      if (options.skipPendingEdits && !isUserPauseState(agent.pauseState)) {
+        return { kind: 'skip_refused' as const };
+      }
+
+      // Apply-edits rebuilds from the current container. With no session (never started, or stopped) there is none,
+      // so the plain resume runs. The edits stay pending: the start snapshot is untouched and the next start applies them.
+      if (
+        !options.skipPendingEdits
+        && isUserPauseState(agent.pauseState)
+        && await hasUnappliedAgentChanges(tx, agent)
+        && await new AgentRepository(tx).getCurrentSession(agentId)
+      ) {
         const started = await startAgentUpdateInTx(tx, agentId, userId, target, { applyPendingEdits: true });
         return { kind: 'applying_edits' as const, started };
       }
@@ -377,6 +391,11 @@ export async function resumeAgent(
         message: 'Agent is not paused',
         currentStatus: result.currentStatus,
       });
+    }
+
+    if (result.kind === 'skip_refused') {
+      // Same code the apply-edits start refuses a non-user pause with, so the route maps it to the same 409.
+      return err({ code: 'agent.update_not_running', message: 'only a user pause can be resumed without applying edits' });
     }
 
     if (result.kind === 'applying_edits') {

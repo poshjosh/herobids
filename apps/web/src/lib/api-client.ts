@@ -1525,8 +1525,15 @@ export const agents = {
     request<{ status: string; sessionId: string }>(`/agents/${id}/start`, { method: 'POST' }),
   pause: (id: string, reason: string) =>
     request<{ status: string }>(`/agents/${id}/pause`, { method: 'POST', body: JSON.stringify({ reason }) }),
-  resume: (id: string) =>
-    request<{ status: string }>(`/agents/${id}/resume`, { method: 'POST' }),
+  /**
+   * 200 `{ status }` for a normal resume. 202 `{ status: 'applying_edits', updateId }` when pending edits are applied
+   * through an update. `skipPendingEdits` resumes the old container and keeps the edits pending.
+   */
+  resume: (id: string, options: { skipPendingEdits?: boolean } = {}) =>
+    request<{ status: string; updateId?: string }>(`/agents/${id}/resume`, {
+      method: 'POST',
+      ...(options.skipPendingEdits ? { body: JSON.stringify({ skipPendingEdits: true }) } : {}),
+    }),
   /** Which image the agent runs, which image is latest, and whether an update may start now. */
   updateStatus: (id: string) =>
     request<AgentUpdateStatus>(`/agents/${id}/update`),

@@ -101,6 +101,9 @@ export function AgentDetails({ agentId }: { agentId: string }) {
 
   const agent = query.data;
 
+  // Until the agent loads, 'stopped' keeps the update status unfetched.
+  const agentUpdate = useAgentUpdate(id, { agentStatus: agent?.status ?? 'stopped' });
+
   const skillsQuery = useQuery({
     queryKey: ['skills'],
     queryFn: () => skillsApi.list({ scope: 'selectable' }),
@@ -208,12 +211,17 @@ export function AgentDetails({ agentId }: { agentId: string }) {
   });
 
   const resumeMutation = useMutation({
-    mutationFn: () => agentsApi.resume(id!),
-    onSuccess: () => {
+    mutationFn: (skipPendingEdits: boolean) => agentsApi.resume(id!, { skipPendingEdits }),
+    onSuccess: (result) => {
+      // Pending edits are applying through an update: follow it with the same progress the Update button shows.
+      if (result.status === 'applying_edits' && result.updateId) agentUpdate.followUpdate(result.updateId);
       void qc.invalidateQueries({ queryKey: ['agents', id] });
       void qc.invalidateQueries({ queryKey: ['agents'] });
     },
   });
+  // From the 202 until the followed update is read and ends. A missing update releases it, so the button is never stuck.
+  const applyingEdits = resumeMutation.data?.status === 'applying_edits'
+    && (agentUpdate.isUpdateActive || (agentUpdate.update === undefined && !agentUpdate.progressNotFound));
 
   const handleDownloadArtifact = useCallback(async (artifactId: string, artifactType: string) => {
     const url = agentsApi.getArtifactDownloadUrl(id!, artifactId);
@@ -277,9 +285,6 @@ export function AgentDetails({ agentId }: { agentId: string }) {
   });
   const startupFailureReason = latestStartupFailureReason(sessionsQuery.data);
 
-  // Until the agent loads, 'stopped' keeps the update status unfetched.
-  const agentUpdate = useAgentUpdate(id, { agentStatus: agent?.status ?? 'stopped' });
-
   if (query.isLoading) return <LoadingRows count={5} />;
   if (query.isError) return <ErrorState message={localizeApiError(intl, query.error, 'common.errorTitle')} onRetry={() => void query.refetch()} />;
 
@@ -315,8 +320,13 @@ export function AgentDetails({ agentId }: { agentId: string }) {
               </Button>
             )}
             {agent.status === 'paused' && (
-              <Button variant="primary" onClick={() => resumeMutation.mutate()} disabled={resumeMutation.isPending}>
-                {intl.formatMessage({ id: 'agents.detail.resume' })}
+              <Button variant="primary" onClick={() => resumeMutation.mutate(false)} disabled={resumeMutation.isPending || applyingEdits}>
+                {applyingEdits ? intl.formatMessage({ id: 'agents.detail.applyingEdits' }) : intl.formatMessage({ id: 'agents.detail.resume' })}
+              </Button>
+            )}
+            {agent.status === 'paused' && agent.hasPendingConfigChanges && agent.pauseState?.requestedBy === 'user' && (
+              <Button variant="secondary" onClick={() => resumeMutation.mutate(true)} disabled={resumeMutation.isPending || applyingEdits}>
+                {intl.formatMessage({ id: 'agents.detail.resumeWithoutEdits' })}
               </Button>
             )}
             {agentUpdate.action !== 'hidden' && (

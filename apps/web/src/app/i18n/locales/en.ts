@@ -547,6 +547,8 @@ export const messages: Record<string, string> = {
   'agents.detail.start': 'Start',
   'agents.detail.pause': 'Pause',
   'agents.detail.resume': 'Resume',
+  'agents.detail.applyingEdits': 'Applying your edits…',
+  'agents.detail.resumeWithoutEdits': 'Resume without applying edits',
   'agents.detail.pauseTooltip': 'Pauses AI activity. Costs greatly reduced. Resume is instant.',
   'agents.detail.deleting': 'Deleting…',
   // Agent software update

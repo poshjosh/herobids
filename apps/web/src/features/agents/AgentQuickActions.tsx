@@ -50,14 +50,17 @@ export function AgentQuickActions({ agentId, status }: AgentQuickActionsProps) {
     onSuccess: invalidateAgent,
   });
 
-  const resumeMutation = useMutation({
-    mutationFn: () => agentsApi.resume(agentId),
-    onSuccess: invalidateAgent,
-  });
-
   // A row reads the update status only when the user asks, so a list of agents does not make a request per row.
   const agentUpdate = useAgentUpdate(agentId, { agentStatus: status, checkOnMount: false });
   const [updateOpen, setUpdateOpen] = useState(false);
+
+  const resumeMutation = useMutation({
+    mutationFn: () => agentsApi.resume(agentId),
+    onSuccess: (result) => {
+      if (result.status === 'applying_edits' && result.updateId) agentUpdate.followUpdate(result.updateId);
+      invalidateAgent();
+    },
+  });
 
   const canStart = status === 'stopped' || status === 'crashed';
   const canPause = canPauseAgent(status);

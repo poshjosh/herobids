@@ -173,6 +173,11 @@ export function useAgentUpdate(agentId: string, { agentStatus, checkOnMount = tr
   const { refetch: refetchUpdate } = updateQuery;
   const refreshProgress = useCallback(() => { void refetchUpdate(); }, [refetchUpdate]);
 
+  // Follows an update started elsewhere (a resume that applies pending edits), with the same polling as Update.
+  const followUpdate = useCallback((updateId: string) => {
+    setStarted({ agentId, updateId });
+  }, [agentId]);
+
   const isStarting = startMutation.isPending;
   const updateActive = followedActive || isStarting;
 
@@ -193,6 +198,7 @@ export function useAgentUpdate(agentId: string, { agentStatus, checkOnMount = tr
     /** The update is still running, but the page stopped asking after the polling ceiling. */
     pollTimedOut,
     refreshProgress,
+    followUpdate,
     reset,
     action: resolveUpdateAction({ agentStatus, status, updateActive }),
     /** Catalog id of the text that says why the update action is blocked. */

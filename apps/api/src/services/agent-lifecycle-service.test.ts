@@ -236,6 +236,17 @@ describe('resumeAgent', () => {
     vi.mocked(hasUnappliedAgentChanges).mockReset();
   });
 
+  it('runs the plain resume, starting no update, for a user-paused agent with pending edits and no current session', async () => {
+    vi.mocked(hasUnappliedAgentChanges).mockResolvedValue(true);
+    const { db, inserted, updateSets } = fakeDb({ agentStatus: 'paused', pauseState: USER_PAUSE, hasSession: false });
+
+    const result = await resumeAgent(db, AGENT_ID, USER_ID, TARGET);
+
+    expect(result).toEqual({ ok: true, data: { kind: 'resumed', status: 'active' } });
+    expect(inserted).toHaveLength(0);
+    expect(updateSets).toContainEqual(expect.objectContaining({ status: 'active', pauseState: null }));
+  });
+
   it('starts the apply-edits update for a user-paused agent with pending edits and returns its id', async () => {
     vi.mocked(hasUnappliedAgentChanges).mockResolvedValue(true);
     const { db, inserted, updateSets } = fakeDb({ agentStatus: 'paused', pauseState: USER_PAUSE });
@@ -314,6 +325,32 @@ describe('resumeAgent', () => {
     expect(vi.mocked(hasUnappliedAgentChanges).mock.calls[0]![0]).not.toBe(db);
   });
 
+  it('runs the normal resume, creating no update, when the user resumes with pending edits and skipPendingEdits', async () => {
+    vi.mocked(hasUnappliedAgentChanges).mockResolvedValue(true);
+    const { db, inserted, updateSets } = fakeDb({ agentStatus: 'paused', pauseState: USER_PAUSE });
+
+    const result = await resumeAgent(db, AGENT_ID, USER_ID, TARGET, { skipPendingEdits: true });
+
+    expect(result).toEqual({ ok: true, data: { kind: 'resumed', status: 'active' } });
+    expect(inserted).toHaveLength(0);
+    expect(hasUnappliedAgentChanges).not.toHaveBeenCalled();
+    expect(updateSets).toContainEqual(expect.objectContaining({ status: 'active', pauseState: null }));
+  });
+
+  it('refuses skipPendingEdits for a software_update pause, creating no update and leaving the pause', async () => {
+    vi.mocked(hasUnappliedAgentChanges).mockResolvedValue(true);
+    const { db, inserted, updateSets } = fakeDb({ agentStatus: 'paused', pauseState: UPDATE_PAUSE });
+
+    const result = await resumeAgent(db, AGENT_ID, USER_ID, TARGET, { skipPendingEdits: true });
+
+    expect(result).toEqual({
+      ok: false,
+      error: expect.objectContaining({ code: 'agent.update_not_running' }),
+    });
+    expect(inserted).toHaveLength(0);
+    expect(updateSets).toEqual([]);
+  });
+
   it('keeps reporting update_in_progress for a pending-edit resume while an update is active', async () => {
     vi.mocked(hasUnappliedAgentChanges).mockResolvedValue(true);
     const { db, inserted, updateSets } = fakeDb({ agentStatus: 'paused', pauseState: USER_PAUSE, activeUpdateId: 'upd-live' });
@@ -362,6 +399,22 @@ describe.skipIf(!process.env['DATABASE_URL'])('resume after apply-edits (integra
 
     expect(result).toEqual({ ok: true, data: { kind: 'resumed', status: 'active' } });
     expect(await db.select({ id: agentUpdates.id }).from(agentUpdates)).toHaveLength(0);
+  });
+
+  it('resume without applying edits keeps the edits pending, so the next resume applies them', async () => {
+    expect((await pauseAgent(db, AGENT_ID, USER_ID)).ok).toBe(true);
+    await db.update(agents).set({ prompt: 'edited prompt' }).where(eq(agents.id, AGENT_ID));
+
+    const skipped = await resumeAgent(db, AGENT_ID, USER_ID, TARGET, { skipPendingEdits: true });
+    expect(skipped).toEqual({ ok: true, data: { kind: 'resumed', status: 'active' } });
+    expect(await db.select({ id: agentUpdates.id }).from(agentUpdates)).toHaveLength(0);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, AGENT_ID));
+    expect(await hasUnappliedAgentChanges(db, agent!)).toBe(true);
+
+    expect((await pauseAgent(db, AGENT_ID, USER_ID)).ok).toBe(true);
+    const applied = await resumeAgent(db, AGENT_ID, USER_ID, TARGET);
+    expect(applied).toEqual({ ok: true, data: { kind: 'applying_edits', updateId: expect.any(String) } });
+    expect(await db.select({ id: agentUpdates.id }).from(agentUpdates)).toHaveLength(1);
   });
 
   it('after a pending-edit update is done, the next resume is a plain resume and starts no second update', async () => {

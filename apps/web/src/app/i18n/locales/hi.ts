@@ -516,6 +516,8 @@ export const messages: Record<string, string> = {
   'agents.detail.start': 'शुरू करें',
   'agents.detail.pause': 'रोकें',
   'agents.detail.resume': 'फिर शुरू करें',
+  'agents.detail.applyingEdits': 'आपके बदलाव लागू हो रहे हैं…',
+  'agents.detail.resumeWithoutEdits': 'बदलाव लागू किए बिना फिर शुरू करें',
   'agents.detail.pauseTooltip': 'AI गतिविधि को रोकता है। लागत बहुत कम हो जाती है। फिर से शुरू करना तुरंत होता है।',
   'agents.detail.deleting': 'हटाया जा रहा है…',
   // Agent software update
