@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+## v0.15.0 - 2026-12-23
 ### Added
 - An agent's Trading tab lists the bots the agent created, on any venue, with each bot's status and start time. A **Child agents** section lists each direct child agent that owns bots and links to that child's Trading tab. Each bot opens a read-only detail page (`/agents/:agentId/capabilities/trading/bots/:botId`) with its status, fees, trade count, holdings, recent activity, and trades; run sessions and configuration are under Advanced, collapsed by default. Profit or loss shows "—" until the server computes it. If the Traderton boundary is unavailable, the bot and child feeds are omitted and the agent page still loads. Copy is plain language in English, Arabic, and Hindi; the Arabic and Hindi wording is pending native review.
 
