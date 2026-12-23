@@ -227,6 +227,13 @@ describe.skipIf(SKIP)('Agents functional', () => {
       const { agents } = await import('@herobids/db');
       const { eq } = await import('drizzle-orm');
       await ctx.db.update(agents).set({ status: 'active' }).where(eq(agents.id, id));
+      // A user-paused agent with no runtime session is refused while it has pending edits, so seed a running session.
+      await ctx.db.insert(agentRuntimeSessions).values({
+        id: 'sess-pause-resume-test',
+        agentId: id,
+        status: 'running',
+        startedAt: new Date(),
+      });
 
       const pauseRes = await ctx.app.inject({
         method: 'POST',
@@ -241,6 +248,7 @@ describe.skipIf(SKIP)('Agents functional', () => {
         method: 'POST',
         url: `/agents/${id}/resume`,
         headers: authHeader(),
+        payload: { skipPendingEdits: true },
       });
       expect(resumeRes.statusCode).toBe(200);
       expect(resumeRes.json<{ status: string }>().status).toBe('active');

@@ -116,7 +116,7 @@ describe('DEFAULT_CAPABILITY_GRANTS — manage_agent_skills', () => {
     const grant = engine.getGrant('manage_agent_skills');
 
     expect(grant!.limits).toEqual(expect.objectContaining({
-      maxPerMinute: 10,
+      maxPerMinute: 20,
       maxConcurrent: 1,
       timeoutMs: 30_000,
     }));
@@ -220,7 +220,7 @@ describe('DEFAULT_CAPABILITY_GRANTS — search_skills', () => {
     const grant = engine.getGrant('search_skills');
 
     expect(grant!.limits).toEqual(expect.objectContaining({
-      maxPerMinute: 10,
+      maxPerMinute: 20,
       maxConcurrent: 2,
       timeoutMs: 20_000,
     }));
