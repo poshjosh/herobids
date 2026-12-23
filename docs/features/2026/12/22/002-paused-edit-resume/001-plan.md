@@ -185,3 +185,19 @@ All decisions D1 to D8 are accepted. Field coverage is complete; it adds three f
 - Traderton can still be edited by other routes while paused (for example the trading capability route). Check separately.
 - The Traderton actor rebuild crash itself is a Traderton bug. File it in the Traderton repo with the revision 2 log and the "Private stream closed permanently" stack.
 - Whether the saga reaches Traderton on a non-trading save depends on whether the derived snapshot already differed before the save. Reproduce on a test agent (tick interval only, then prompt only) and read the profile revision after each.
+
+## Amendment progress (2026-12-23)
+
+- **a1 (D9 trading-input set): DONE.** `packages/db/src/trading-profiles/trading-input-fields.ts`. skillIds is handled by the API trading-family rule.
+- **a2 (Q1 saga gate): DONE.** PATCH and PUT run the Traderton saga only for a trading edit (including a trading-family skill change). A guard runs before the Traderton write, under a short lock. Residual window: a pause that lands after the guard and before the forward write is not caught; the forward write is then undone by rollback.
+- **a3 (Q2 paused refusal): DONE.** A paused agent gets 409 `agent.trading_edit_while_paused` for trading edits, in the pre-check, the guard and the locked re-check.
+- **a4 (Q3 UI): DONE.** Trading inputs are disabled and omitted while paused. Trading limits are not validated on locked fields. Arabic and Hindi copy needs native review.
+- **a5 (Q4 docs): DONE.** Copy, FAQ, platform docs and CHANGELOG (Unreleased) describe the amended rule.
+- **a6 (verification): PARTIAL.** Unit suite 11,551 pass, 2 fail (the pre-existing capability-policy tests). Lint and typecheck pass. The Docker reproduction (tick-only and prompt-only save, then read the Traderton profile revision) is NOT done: the running local stack has the old images, so it must be rebuilt first.
+
+## Open decisions for the user
+
+- **Start-path drift.** Non-trading saves no longer call the saga. A stopped agent whose Traderton profile has drifted is now repaired only by a trading edit, a bind, or go-live. `/agents/:id/start` does not reconcile. Decide whether that is acceptable or whether start should reconcile.
+- **Traderton read on every save.** PATCH and PUT still read the remote profile before the gate. A non-trading save still needs Traderton reachable. Decide whether to move the read behind the gate.
+- **Traderton rebuild bug.** The actor rebuild that closes the private stream still needs a Traderton fix and a bug report.
+- **PUT style bug (pre-existing).** PUT writes `style` to the row but the saga reads `agent.style`, so a PUT style change does not reach the profile.
