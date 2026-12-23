@@ -32,6 +32,8 @@ export interface PromptInputBlockProps {
   // Agent style
   style: AgentStyleValue;
   onStyleChange: (style: AgentStyleValue) => void;
+  /** Paused agent: the style selector is shown but disabled (style is in the trading-input set). */
+  styleDisabled?: boolean;
 }
 
 // ─── Style helpers ──────────────────────────────────────────────────────────
@@ -64,6 +66,7 @@ export function PromptInputBlock({
   onDeleteExistingDoc,
   style,
   onStyleChange,
+  styleDisabled = false,
 }: PromptInputBlockProps) {
   const intl = useIntl();
   const fileInputId = useId();
@@ -267,6 +270,7 @@ export function PromptInputBlock({
           {/* Compact style selector — no border, blends into bar */}
           <select
             value={style}
+            disabled={styleDisabled}
             onChange={(e) => onStyleChange(e.target.value as AgentStyleValue)}
             style={{
               background: 'transparent',

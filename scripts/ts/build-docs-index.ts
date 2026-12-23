@@ -442,7 +442,7 @@ Agents operate on a tick-based lifecycle:
 3. Paused: Agent stops ticking but retains all state (positions, memory, bots). Can be resumed.
    While paused there are no scout/judge ticks and no market or watch wakes; trade decisions are rejected.
    Bots keep running. User messages received while paused are kept and answered on the first tick after resume.
-   A paused agent can be edited. Trading profile changes apply immediately. Other edits apply on resume: the agent is rebuilt on the current or latest image through the update path, keeps its workspace files, then resumes. If the rebuild fails, the agent stays paused and the edits stay pending.
+   A paused agent can be edited. Trading settings (capital, risk limits, execution mode, trading capability) cannot be changed while it is paused; stop the agent to change them. Other edits apply on resume: the agent is rebuilt on the current or latest image through the update path, keeps its workspace files, then resumes. If the rebuild fails, the agent stays paused and the edits stay pending.
 4. Stopped: Agent is fully stopped. All bots stopped. Memory, settings, trading state and history are preserved, but workspace files are cleared. Can be restarted.
 
 Agent states:

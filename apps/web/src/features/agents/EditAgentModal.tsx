@@ -72,6 +72,8 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
   const selectableSkillIds = new Set(selectableSkills.map((skill) => skill.id));
   const preservedSkillIds = (initialData.skillIds ?? []).filter((skillId) => !selectableSkillIds.has(skillId));
   const initialTickIntervalIsLegacy = initialData.tickIntervalMs != null && !isWholeMinuteTickInterval(initialData.tickIntervalMs);
+  // The API refuses any PATCH carrying a trading-input key while paused (409 agent.trading_edit_while_paused).
+  const tradingInputsLocked = initialData.status === 'paused';
 
   const policyManuallySetRef = useRef(false);
   const [form, setForm] = useState<AgentFormState>(() => agentToFormState(initialData));
@@ -357,6 +359,13 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
     maxPositionSizePct: riskDefaultsQuery.data?.maxPositionSizePct ?? 100,
     stopLossPct: riskDefaultsQuery.data?.stopLossPct ?? 100,
   };
+  // Locked trading inputs are disabled and omitted from the payload, so their stored values
+  // must not block a save. Blanking them skips their validation.
+  const riskValidationIntent = {
+    maxOpenPositions: tradingInputsLocked ? '' : form.maxOpenPositions,
+    maxPositionSizePct: tradingInputsLocked ? '' : form.maxPositionSizePct,
+    stopLossPct: tradingInputsLocked ? '' : form.stopLossPct,
+  };
 
   // Sync capabilityMode from technicalPreFilterEnabled toggle + trading skill presence
   useEffect(() => {
@@ -408,9 +417,7 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
       capabilityMode: form.capabilityMode,
       capital: form.capital,
       tickIntervalMins: form.tickIntervalMins,
-      maxOpenPositions: form.maxOpenPositions,
-      maxPositionSizePct: form.maxPositionSizePct,
-      stopLossPct: form.stopLossPct,
+      ...riskValidationIntent,
       // In edit mode, venue is managed via trading connection — always pass as truthy
       venue: 'connected',
       venueType: '',
@@ -479,6 +486,7 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
         preserveOriginalTickIntervalMs: !tickIntervalTouched,
         capital: form.capital,
         tradingProfileAvailable: initialData.tradingProfileAvailable,
+        tradingInputsLocked,
         openPositionEscalationToJudgePolicy: normalizeEscalationPolicy(form.openPositionEscalationToJudgePolicy),
         modelOverrideEnabled,
         modelForm,
@@ -523,9 +531,7 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
       capabilityMode: form.capabilityMode,
       capital: form.capital,
       tickIntervalMins: form.tickIntervalMins,
-      maxOpenPositions: form.maxOpenPositions,
-      maxPositionSizePct: form.maxPositionSizePct,
-      stopLossPct: form.stopLossPct,
+      ...riskValidationIntent,
       venue: 'connected',
       venueType: '',
       executionMode: form.executionMode,
@@ -537,10 +543,11 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
     }
 
     // Block save when removing the last connection from a live or venue-backed
-    // (shadow) agent without explicitly switching execution mode.
+    // (shadow) agent without explicitly switching execution mode. Skipped while
+    // locked: connections and execution mode are not sent, so nothing changes.
     const hasExistingActiveConnections = (agentConnectionsQuery.data?.connections ?? [])
       .some((c) => c.grantStatus === 'active');
-    const connectionError = validateEditAgentConnections({
+    const connectionError = tradingInputsLocked ? null : validateEditAgentConnections({
       storedExecutionMode: initialData.executionMode,
       formExecutionMode: form.executionMode,
       connectionIds: form.connectionIds ?? [],
@@ -567,6 +574,11 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
             onBlurField={validateFieldOnBlur}
           />
           <NotificationsBlock variant="page" />
+          {tradingInputsLocked && (
+            <div style={{ fontSize: '0.8125rem', color: 'var(--color-text-secondary)', lineHeight: '1.5' }}>
+              {intl.formatMessage({ id: 'agents.edit.tradingLockedWhilePaused' })}
+            </div>
+          )}
 
           {/* Prompt + files + style — unified block */}
           <div style={{ marginBottom: '8px' }}>
@@ -593,6 +605,7 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
               }
             }}
             style={style}
+            styleDisabled={tradingInputsLocked}
             onStyleChange={(nextStyle) => {
               const defaults = resolveStyleDefaults(nextStyle);
               setStyle(nextStyle);
@@ -678,6 +691,7 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
             showIntelligence={showIntelligence}
             showTradingControls={showTradingControls}
             requiresTradingSetup={requiresTradingSetup}
+            tradingInputsLocked={tradingInputsLocked}
             isAdmin={isAdmin ?? false}
             agentStyle={style}
             accountEmail={meQuery.data?.email ?? null}
@@ -720,22 +734,24 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
               />
             }
             connectionSlot={
-              <AgentConnectionField
-                connectionIds={form.connectionIds ?? []}
-                onChange={(ids) => setForm((prev) => ({ ...prev, connectionIds: ids }))}
-                oauthReturnTo={`/agents/${agentId}?edit=1&oauthReturn=1`}
-                onBeforeOAuthRedirect={() => {
-                  const { pendingFiles: _, ...serializableForm } = form;
-                  saveEditAgentOAuthDraft({
-                    agentId,
-                    form: serializableForm,
-                    style,
-                    modelOverrideEnabled,
-                    modelForm,
-                    runtimePolicyOverrides,
-                  });
-                }}
-              />
+              <fieldset disabled={tradingInputsLocked} style={{ border: 'none', margin: 0, padding: 0, minWidth: 0, opacity: tradingInputsLocked ? 0.7 : 1 }}>
+                <AgentConnectionField
+                  connectionIds={form.connectionIds ?? []}
+                  onChange={(ids) => setForm((prev) => ({ ...prev, connectionIds: ids }))}
+                  oauthReturnTo={`/agents/${agentId}?edit=1&oauthReturn=1`}
+                  onBeforeOAuthRedirect={() => {
+                    const { pendingFiles: _, ...serializableForm } = form;
+                    saveEditAgentOAuthDraft({
+                      agentId,
+                      form: serializableForm,
+                      style,
+                      modelOverrideEnabled,
+                      modelForm,
+                      runtimePolicyOverrides,
+                    });
+                  }}
+                />
+              </fieldset>
             }
             modelSlot={
               showIntelligence ? (
@@ -880,7 +896,7 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
                   {(requiresTradingSetup || hasTradingCapability) && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginBottom: '48px' }}>
                       <FieldLabel>{intl.formatMessage({ id: 'agents.executionMode.label' })}</FieldLabel>
-                      <select style={{ ...inputStyle, cursor: 'pointer' }} value={form.executionMode} onChange={(e) => { executionModeTouchedRef.current = true; const executionMode = e.target.value as AgentFormState['executionMode']; setForm((prev) => ({ ...prev, executionMode })); }}>
+                      <select style={{ ...inputStyle, cursor: 'pointer' }} disabled={tradingInputsLocked} value={form.executionMode} onChange={(e) => { executionModeTouchedRef.current = true; const executionMode = e.target.value as AgentFormState['executionMode']; setForm((prev) => ({ ...prev, executionMode })); }}>
                         <option value="">{intl.formatMessage({ id: 'agents.edit.executionModeUnset' })}</option>
                         <option value="test">{intl.formatMessage({ id: 'agents.create.executionMode.test' })}</option>
                         <option value="live">{intl.formatMessage({ id: 'agents.create.executionMode.live' })}</option>
@@ -923,6 +939,7 @@ export function EditAgentModal({ agentId, onClose, initialData, isAdmin }: EditA
                       stopLossCooldownSecs: form.stopLossCooldownSecs,
                       openPositionEscalationToJudgePolicy: form.openPositionEscalationToJudgePolicy,
                     }}
+                    disabled={tradingInputsLocked}
                     defaults={riskDefaultsQuery.data ?? null}
                     fieldErrors={formErrors}
                     onClearFieldError={clearFieldError}

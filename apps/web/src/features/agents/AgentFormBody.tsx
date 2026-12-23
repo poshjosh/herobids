@@ -98,6 +98,9 @@ export interface AgentFormBodyProps {
   /** Agent personality style — drives the derived preset tier (economy/standard/premium). */
   agentStyle?: string | null;
 
+  /** Paused agent: the trading-input set (capital, filter/strategy/technical, platform assessment) is shown but disabled. */
+  tradingInputsLocked?: boolean;
+
   // Skills
   selectableSkills: Skill[];
   skillsLoading: boolean;
@@ -313,6 +316,7 @@ export function AgentFormBody(props: AgentFormBodyProps) {
               props.onChange({ capital: e.target.value });
             }}
             onBlur={() => handleFieldBlur('capital')}
+            disabled={props.tradingInputsLocked}
             placeholder=""
           />
           {props.formErrors.capital && (
@@ -449,6 +453,7 @@ export function AgentFormBody(props: AgentFormBodyProps) {
                       <button
                         key={option.value}
                         type="button"
+                        disabled={props.tradingInputsLocked}
                         onClick={() => {
                           if (option.value === 'off') {
                             props.onChange({ capabilityMode: 'intelligence', hybridMode: undefined, technicalPreFilterEnabled: false });
@@ -495,6 +500,7 @@ export function AgentFormBody(props: AgentFormBodyProps) {
                   <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8125rem', cursor: 'pointer' }}>
                     <input
                       type="checkbox"
+                      disabled={props.tradingInputsLocked}
                       checked={props.value.platformAssessmentEnabled}
                       onChange={(e) => {
                         props.onChange({
@@ -512,6 +518,7 @@ export function AgentFormBody(props: AgentFormBodyProps) {
                       </label>
                       <select
                         style={{ ...inputStyle, cursor: 'pointer', maxWidth: '200px' }}
+                        disabled={props.tradingInputsLocked}
                         value={props.value.platformAssessmentReviewIntervalHours}
                         onChange={(e) => props.onChange({ platformAssessmentReviewIntervalHours: e.target.value })}
                       >
@@ -544,12 +551,14 @@ export function AgentFormBody(props: AgentFormBodyProps) {
 
               {/* Technical Config — hidden when filter mode is off */}
               <div style={{ display: props.value.technicalPreFilterEnabled ? 'block' : 'none' }}>
-                <StrategyPresetSelector
-                  value={props.value.strategyPreset}
-                  onChange={(key) => props.onChange({ strategyPreset: key })}
-                  presets={agentPresets}
-                  loading={presetsQuery.isLoading}
-                />
+                <fieldset disabled={props.tradingInputsLocked} style={{ border: 'none', margin: 0, padding: 0, minWidth: 0, opacity: props.tradingInputsLocked ? 0.7 : 1 }}>
+                  <StrategyPresetSelector
+                    value={props.value.strategyPreset}
+                    onChange={(key) => props.onChange({ strategyPreset: key })}
+                    presets={agentPresets}
+                    loading={presetsQuery.isLoading}
+                  />
+                </fieldset>
 
                 {/* Readonly preset preview — shown when a named preset is selected.
                     Displays the preset's resolved strategy values in a disabled form
@@ -570,6 +579,7 @@ export function AgentFormBody(props: AgentFormBodyProps) {
                       </div>
                       <button
                         type="button"
+                        disabled={props.tradingInputsLocked}
                         onClick={() => {
                           // Transition to custom mode: populate technicalConfig with
                           // the preset's values so the user starts editing from there.
@@ -617,6 +627,7 @@ export function AgentFormBody(props: AgentFormBodyProps) {
                     </div>
                     <TechnicalConfigSection
                       value={props.value.technicalConfig}
+                      disabled={props.tradingInputsLocked}
                       onChange={(technicalConfig) =>
                         // Any manual edit to raw technical config marks the config as custom,
                         // ensuring we never silently submit a stale preset alongside diverged params.

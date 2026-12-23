@@ -1080,6 +1080,80 @@ describe('agent payload builders', () => {
 });
 
 
+describe('buildUpdateAgentPayload — tradingInputsLocked', () => {
+  const TRADING_KEYS = [
+    'capabilityMode',
+    'hybridMode',
+    'technical',
+    'strategyPreset',
+    'platformAssessment',
+    'risk',
+    'executionDefaults',
+    'capital',
+    'connectionIds',
+    'style',
+  ];
+
+  const LOCKED_INPUT = {
+    ...BASE_UPDATE_INPUT,
+    tradingInputsLocked: true,
+    name: 'renamed agent',
+    prompt: 'new goal',
+    skillIds: ['skill-a'],
+    capabilityMode: 'hybrid' as const,
+    hybridMode: 'scanner_gated' as const,
+    technicalPreFilterEnabled: true,
+    technical: TECHNICAL_CONFIG,
+    strategyPreset: 'momentum',
+    style: 'aggressive',
+    hasTradingCapability: true,
+    executionMode: 'live' as const,
+    connectionIds: ['conn-1'],
+    capital: '5000',
+    maxOpenPositions: '999',
+    maxPositionSizePct: '150',
+    stopLossPct: '90',
+    dailyMaxLossPct: '50',
+    maxDrawdownPct: '60',
+    maxSlippageBps: '75',
+    platformAssessmentEnabled: true,
+    platformAssessmentReviewIntervalHours: '6',
+    tickIntervalMins: '30',
+    preserveOriginalTickIntervalMs: false,
+    modelOverrideEnabled: true,
+    modelForm: { provider: 'openai', lightModel: 'gpt-4o-mini', heavyModel: 'gpt-4o' },
+  };
+
+  it('omits every trading key while locked', () => {
+    const payload = buildUpdateAgentPayload(LOCKED_INPUT);
+    for (const key of TRADING_KEYS) {
+      expect(payload).not.toHaveProperty(key);
+    }
+  });
+
+  it('sends the trading keys when not locked', () => {
+    const payload = buildUpdateAgentPayload({ ...LOCKED_INPUT, tradingInputsLocked: false });
+    expect(payload).toHaveProperty('risk');
+    expect(payload).toHaveProperty('capital', '5000');
+    expect(payload).toHaveProperty('style', 'aggressive');
+  });
+
+  it('keeps tickIntervalMs, prompt, name, skillIds and models while locked', () => {
+    const payload = buildUpdateAgentPayload(LOCKED_INPUT);
+    expect(payload.name).toBe('renamed agent');
+    expect(payload.prompt).toBe('new goal');
+    expect(payload.skillIds).toEqual(['skill-a']);
+    expect(payload.tickIntervalMs).toBe(1_800_000);
+    expect(payload.provider).toBe('openai');
+    expect(payload.lightModel).toBe('gpt-4o-mini');
+    expect(payload.heavyModel).toBe('gpt-4o');
+  });
+
+  it('builds the payload without throwing when stored risk values exceed platform limits', () => {
+    expect(() => buildUpdateAgentPayload(LOCKED_INPUT)).not.toThrow();
+  });
+});
+
 describe('normalizeEscalationPolicy', () => {
   it('returns null for null', () => {
     expect(normalizeEscalationPolicy(null)).toBeNull();

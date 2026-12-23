@@ -256,3 +256,96 @@ describe('EditAgentModal tick interval', () => {
     expect(screen.queryByText(/Estimated daily LLM spend/)).toBeNull();
   });
 });
+
+const TRADING_INPUT_BODY_KEYS = [
+  'capabilityMode',
+  'hybridMode',
+  'technical',
+  'strategyPreset',
+  'platformAssessment',
+  'risk',
+  'executionDefaults',
+  'capital',
+  'connectionIds',
+  'style',
+];
+
+function tradingAgent(overrides: Partial<Agent> = {}): Agent {
+  return makeAgent({
+    skillIds: [TRADING_SKILL_ID],
+    capabilityMode: 'intelligence',
+    capital: '5000',
+    risk: { maxOpenPositions: 3 } as Agent['risk'],
+    executionDefaults: { mode: 'paper', slippageBps: 50 } as Agent['executionDefaults'],
+    ...overrides,
+  });
+}
+
+function capitalInput(): HTMLInputElement | null {
+  return document.querySelector('[data-field="capital"] input') as HTMLInputElement | null;
+}
+
+function maxOpenPositionsInput(): HTMLInputElement {
+  return document.querySelector('[data-field="maxOpenPositions"] input') as HTMLInputElement;
+}
+
+function styleSelect(): HTMLSelectElement {
+  return screen.getByDisplayValue(text('agents.style.balanced.label')) as HTMLSelectElement;
+}
+
+// Only the active Advanced tab is mounted; the guardrail inputs live on the Capabilities tab.
+function openCapabilitiesTab(): void {
+  fireEvent.click(screen.getByRole('tab', { name: text('agents.advanced.capabilities'), hidden: true }));
+}
+
+describe('EditAgentModal trading inputs by agent status', () => {
+  it('disables the trading inputs while paused, keeps them out of the payload, and still sends the tick interval', async () => {
+    renderModal(tradingAgent({ status: 'paused', tickIntervalMs: null, tickIntervalSource: 'unset', effectiveTickIntervalMs: null }));
+    expect(screen.getByText(text('agents.edit.tradingLockedWhilePaused'))).toBeTruthy();
+    await waitFor(() => expect(capitalInput()).not.toBeNull());
+
+    expect(capitalInput()!.value).toBe('5000');
+    expect(capitalInput()!.disabled).toBe(true);
+    expect(styleSelect().disabled).toBe(true);
+
+    fireEvent.change(tickInput(), { target: { value: '30' } });
+    openCapabilitiesTab();
+    expect(maxOpenPositionsInput().value).toBe('3');
+    expect(maxOpenPositionsInput().disabled).toBe(true);
+
+    const body = await save();
+    for (const key of TRADING_INPUT_BODY_KEYS) {
+      expect(body).not.toHaveProperty(key);
+    }
+    expect(body.tickIntervalMs).toBe(1_800_000);
+    expect(body.skillIds).toEqual([TRADING_SKILL_ID]);
+  });
+
+  it('does not block a paused save on a stored out-of-limit risk value', async () => {
+    renderModal(tradingAgent({ status: 'paused', risk: { maxOpenPositions: 50 } as Agent['risk'] }));
+    await waitFor(() => expect(capitalInput()).not.toBeNull());
+    openCapabilitiesTab();
+    expect(maxOpenPositionsInput().value).toBe('50');
+
+    const body = await save();
+    expect(body).not.toHaveProperty('risk');
+  });
+
+  it('keeps the trading inputs enabled and sends them when stopped', async () => {
+    renderModal(tradingAgent({ status: 'stopped' }));
+    await waitFor(() => expect(capitalInput()).not.toBeNull());
+
+    expect(screen.queryByText(text('agents.edit.tradingLockedWhilePaused'))).toBeNull();
+    expect(capitalInput()!.disabled).toBe(false);
+    expect(styleSelect().disabled).toBe(false);
+    openCapabilitiesTab();
+    expect(maxOpenPositionsInput().disabled).toBe(false);
+
+    const body = await save();
+    expect(body.capital).toBe('5000');
+    expect(body.capabilityMode).toBe('intelligence');
+    expect(body.style).toBe('balanced');
+    expect(body.risk).toMatchObject({ maxOpenPositions: 3 });
+    expect(body.executionDefaults).toMatchObject({ slippageBps: 50 });
+  });
+});

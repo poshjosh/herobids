@@ -59,6 +59,8 @@ export interface AgentRiskDefaultsView {
 interface TradingGuardrailsFieldsProps {
   value: TradingGuardrailsFormValue;
   onChange: (patch: Partial<TradingGuardrailsFormValue>) => void;
+  /** Paused agent: the risk limits are shown but disabled. The escalation policy is not in the trading-input set and stays editable. */
+  disabled?: boolean;
   defaults?: AgentRiskDefaultsView | null;
   fieldErrors?: Record<string, string>;
   onClearFieldError?: (field: string) => void;
@@ -250,7 +252,7 @@ export function AgentControlsSection({
   );
 }
 
-export function TradingGuardrailsFields({ value, onChange, defaults = null, fieldErrors, onClearFieldError, onBlurField }: TradingGuardrailsFieldsProps) {
+export function TradingGuardrailsFields({ value, onChange, disabled = false, defaults = null, fieldErrors, onClearFieldError, onBlurField }: TradingGuardrailsFieldsProps) {
   const intl = useIntl();
   const helperTextStyle: React.CSSProperties = { marginTop: '4px', fontSize: '0.75rem', color: 'var(--color-text-muted)', lineHeight: '1.5' };
   const errorTextStyle: React.CSSProperties = { ...helperTextStyle, color: 'var(--color-danger)' };
@@ -262,6 +264,7 @@ export function TradingGuardrailsFields({ value, onChange, defaults = null, fiel
         <input
           style={inputStyle}
           value={value.dailyMaxLossPct}
+          disabled={disabled}
           onChange={(event) => onChange({ dailyMaxLossPct: event.target.value })}
           placeholder={intl.formatMessage({ id: 'common.unlimited' })}
         />
@@ -277,6 +280,7 @@ export function TradingGuardrailsFields({ value, onChange, defaults = null, fiel
           max={100}
           step="0.01"
           value={value.maxDrawdownPct}
+          disabled={disabled}
           onBlur={() => onBlurField?.('maxDrawdownPct')}
           onChange={(event) => {
             onClearFieldError?.('maxDrawdownPct');
@@ -295,6 +299,7 @@ export function TradingGuardrailsFields({ value, onChange, defaults = null, fiel
           type="number"
           min={0}
           value={value.maxSlippageBps}
+          disabled={disabled}
           onChange={(event) => onChange({ maxSlippageBps: event.target.value })}
           placeholder={intl.formatMessage({ id: 'common.default' })}
         />
@@ -307,6 +312,7 @@ export function TradingGuardrailsFields({ value, onChange, defaults = null, fiel
           type="number"
           min={1}
           value={value.maxOpenPositions}
+          disabled={disabled}
           onBlur={() => onBlurField?.('maxOpenPositions')}
           onChange={(event) => {
             onClearFieldError?.('maxOpenPositions');
@@ -327,6 +333,7 @@ export function TradingGuardrailsFields({ value, onChange, defaults = null, fiel
           max={100}
           step="0.01"
           value={value.maxPositionSizePct}
+          disabled={disabled}
           onBlur={() => onBlurField?.('maxPositionSizePct')}
           onChange={(event) => {
             onClearFieldError?.('maxPositionSizePct');
@@ -347,6 +354,7 @@ export function TradingGuardrailsFields({ value, onChange, defaults = null, fiel
           max={100}
           step="0.01"
           value={value.stopLossPct}
+          disabled={disabled}
           onBlur={() => onBlurField?.('stopLossPct')}
           onChange={(event) => {
             onClearFieldError?.('stopLossPct');
@@ -366,6 +374,7 @@ export function TradingGuardrailsFields({ value, onChange, defaults = null, fiel
           min={0}
           step={1}
           value={value.stopLossCooldownSecs}
+          disabled={disabled}
           onChange={(event) => onChange({ stopLossCooldownSecs: event.target.value })}
           placeholder={defaults ? String(Math.round(defaults.stopLossCooldownMs / 1000)) : intl.formatMessage({ id: 'common.default' })}
         />

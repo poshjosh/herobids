@@ -166,6 +166,8 @@ export interface UpdateAgentPayloadInput {
   capital: string;
   /** false = the agent's trading profile was unreadable when the form loaded; capital, risk and executionDefaults are then omitted so they are not cleared. Default true. */
   tradingProfileAvailable?: boolean;
+  /** true = the agent is paused and the trading-input set is disabled in the form: every key in that set is omitted, because the API refuses any PATCH that carries one. */
+  tradingInputsLocked?: boolean;
   openPositionEscalationToJudgePolicy?: 'never' | 'uncovered_or_triggered' | 'always' | null;
   modelOverrideEnabled: boolean;
   modelForm: {
@@ -313,7 +315,8 @@ export function buildUpdateAgentPayload(input: UpdateAgentPayloadInput): {
   authorizationMode?: 'direct' | 'approval_required' | null;
   permissionLevel?: 'restricted' | 'standard' | 'full';
 } {
-  const profileWritable = input.tradingProfileAvailable !== false;
+  const tradingLocked = input.tradingInputsLocked === true;
+  const profileWritable = input.tradingProfileAvailable !== false && !tradingLocked;
   // Build canonical risk posture (WP4 shared value object)
   const risk: Record<string, unknown> = {};
   if (input.dailyMaxLossPct?.trim()) risk.dailyMaxLossPct = parseFloat(input.dailyMaxLossPct);
@@ -361,7 +364,7 @@ export function buildUpdateAgentPayload(input: UpdateAgentPayloadInput): {
     ...(includeIntelligence ? { prompt: input.prompt.trim() } : { prompt: '' }),
     skillIds: includeIntelligence ? [...input.skillIds] : [],
     ...(includeIntelligence && input.focusSkillId !== undefined ? { focusSkillId: input.focusSkillId } : {}),
-    ...(input.connectionIds !== undefined ? { connectionIds: input.connectionIds } : {}),
+    ...(input.connectionIds !== undefined && !tradingLocked ? { connectionIds: input.connectionIds } : {}),
     costPreset: input.costPreset || null,
     dailySpendBudgetUsd: input.dailySpendBudgetUsd ? parseFloat(input.dailySpendBudgetUsd) : null,
     // Trading profile fields are omitted when the profile was unreadable at load:
@@ -375,16 +378,18 @@ export function buildUpdateAgentPayload(input: UpdateAgentPayloadInput): {
     lightModel: includeIntelligence && input.modelOverrideEnabled ? input.modelForm.lightModel || null : null,
     heavyModel: includeIntelligence && input.modelOverrideEnabled ? input.modelForm.heavyModel || null : null,
     // Send technical: null to explicitly remove it when switching away from technical mode
-    ...(includeTechnical ? { technical: input.technical ? { ...input.technical } : null } : { technical: null }),
-    ...(input.style ? { style: input.style } : {}),
-    ...(input.strategyPreset !== undefined ? { strategyPreset: input.strategyPreset } : {}),
+    ...(tradingLocked ? {} : { technical: includeTechnical ? (input.technical ? { ...input.technical } : null) : null }),
+    ...(input.style && !tradingLocked ? { style: input.style } : {}),
+    ...(input.strategyPreset !== undefined && !tradingLocked ? { strategyPreset: input.strategyPreset } : {}),
     ...(input.runtimePolicyOverrides ? { runtimePolicyOverrides: input.runtimePolicyOverrides } : {}),
     ...(wakePreferences !== undefined ? { wakePreferences } : {}),
     // 'inherit' → send null to clear any existing override; allow/disable → send explicit policy; undefined → null (same as inherit)
     notificationPolicy: emailDeliveryPolicy ?? null,
-    capabilityMode: input.capabilityMode,
-    hybridMode: input.capabilityMode === 'hybrid' ? input.hybridMode : null,
-    platformAssessment: buildPlatformAssessmentPayload(input.platformAssessmentEnabled, input.platformAssessmentReviewIntervalHours),
+    ...(tradingLocked ? {} : {
+      capabilityMode: input.capabilityMode,
+      hybridMode: input.capabilityMode === 'hybrid' ? input.hybridMode : null,
+      platformAssessment: buildPlatformAssessmentPayload(input.platformAssessmentEnabled, input.platformAssessmentReviewIntervalHours),
+    }),
     ...(input.skillPresetId !== undefined ? { skillPresetId: input.skillPresetId } : {}),
     ...(includeAuthorizationMode && input.authorizationMode !== undefined ? { authorizationMode: input.authorizationMode } : {}),
     permissionLevel: input.permissionLevel ?? 'standard',
