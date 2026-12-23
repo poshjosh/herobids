@@ -164,3 +164,24 @@ All decisions D1 to D8 are accepted. Field coverage is complete; it adds three f
 - DB integration (Postgres 16, migrations applied): agent-repository-updates 59, agent-repository-startup 29, agent-update-orchestrator 8, all pass.
 - Not run: Docker manual run, Nomad round trip, web e2e (`test:functional`), the full `test:integration` script.
 - Open: no-session refusal and the web escape-hatch button (the button still shows for a no-session user pause and gets the 409); native review of Arabic and Hindi strings.
+
+## Amendment (2026-12-23): trading-input edits and the profile saga
+
+**Trigger found.** Editing the prompt and tick interval of a paused agent crashed it (session `eea61e15`, agent `b5cbae04`). Every PATCH runs the trading-profile saga. The saga bumped the Traderton profile to revision 2, Traderton rebuilt the live actor, and the actor's private stream closed. The actor-event relay then ended the session. Tick interval and prompt are not trading inputs, so the saga should not have run for them.
+
+**D2 is amended.** Trading-profile edits are no longer applied while the agent is paused. They are refused with 409 while paused, and apply on a running or stopped agent as before. Other paused edits are unchanged.
+
+**D9. Trading-input set (single source of truth).** One exported list of agent fields that feed the trading profile: anything read by `deriveTradingProfileFields`, `deriveProfileScanConfig`, the connection bindings, or the trading-capability check. Tick interval, prompt, skills (unless they change trading capability, to be verified), models and notifications are not in the list. Both D9 rules use this list.
+
+**Changes**
+
+- **Q1 (saga gate).** On PATCH, run the profile saga only when the body touches the trading-input set. Skip it otherwise. The agent row is still written. Verify the list against the code before relying on it.
+- **Q2 (paused refusal).** While the agent is paused, a PATCH that touches the trading-input set returns 409 `agent.trading_edit_while_paused`. The check runs in the pre-check and again in the locked re-check, so a Resume that commits in between cannot slip past it.
+- **Q3 (UI).** In the edit form, disable trading inputs while the agent is paused, and leave them out of the payload. Show one line that says trading settings can be changed after the agent is stopped. Add the copy in en, ar and hi.
+- **Q4 (docs).** Update the pending-changes note, FAQ, platform docs and CHANGELOG to match D2 as amended.
+
+**Known gaps (not in scope)**
+
+- Traderton can still be edited by other routes while paused (for example the trading capability route). Check separately.
+- The Traderton actor rebuild crash itself is a Traderton bug. File it in the Traderton repo with the revision 2 log and the "Private stream closed permanently" stack.
+- Whether the saga reaches Traderton on a non-trading save depends on whether the derived snapshot already differed before the save. Reproduce on a test agent (tick interval only, then prompt only) and read the profile revision after each.
