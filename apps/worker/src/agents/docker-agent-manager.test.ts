@@ -1,17 +1,25 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { DockerAgentManager } from './docker-agent-manager.js';
+import { CandidateIdentityUnknownError, DockerAgentManager } from './docker-agent-manager.js';
 import { DockerRuntimeAdapter } from './docker-runtime-adapter.js';
 import { selectBrowserProfile, toForwardedBrowserProfile } from '@herobids/domain';
 import type { BrowserProfilesYaml } from '@herobids/domain';
 import { BROWSER_PROFILES } from './browser-profiles.fixture.js';
 
 // Records every log call so the putArchive tests can assert what reaches the log sink.
-const logOutput = vi.hoisted(() => ({ lines: [] as string[] }));
+const logOutput = vi.hoisted(() => ({ lines: [] as string[], warns: [] as string[], errors: [] as string[] }));
 vi.mock('../logger.js', () => {
   const write = (...args: unknown[]) => {
     logOutput.lines.push(JSON.stringify(args));
   };
-  const logger = { debug: write, info: write, warn: write, error: write, child: () => logger };
+  const warn = (...args: unknown[]) => {
+    logOutput.warns.push(JSON.stringify(args));
+    write(...args);
+  };
+  const error = (...args: unknown[]) => {
+    logOutput.errors.push(JSON.stringify(args));
+    write(...args);
+  };
+  const logger = { debug: write, info: write, warn, error, child: () => logger };
   return { createLogger: () => logger };
 });
 
@@ -910,13 +918,28 @@ describe('DockerAgentManager — update candidate', () => {
     }
   }
 
-  function makeCandidateFetch(opts: { sourceChunks: Uint8Array[]; sourceFails?: boolean; putFails?: boolean }) {
+  function makeCandidateFetch(opts: {
+    sourceChunks: Uint8Array[];
+    sourceFails?: boolean;
+    putFails?: boolean;
+    imageInspectRefused?: boolean;
+    containerInspectRefused?: boolean;
+    containerInspectThrows?: boolean;
+    containerImage?: string;
+    discardStatus?: number;
+  }) {
     const calls: Array<{ method: string; url: string; body?: unknown }> = [];
     const fetchMock = vi.fn().mockImplementation(async (url: string, init: RequestInit = {}) => {
       const method = init.method ?? 'GET';
       calls.push({ method, url, body: init.body });
       if (url.includes('/images/')) {
+        if (opts.imageInspectRefused) return new Response('forbidden', { status: 403 });
         return new Response(JSON.stringify({ Id: imageId }), { status: 200 });
+      }
+      if (url.includes(`/containers/${containerId}/json`)) {
+        if (opts.containerInspectThrows) throw new Error('socket hang up');
+        if (opts.containerInspectRefused) return new Response('forbidden', { status: 403 });
+        return new Response(JSON.stringify({ Image: opts.containerImage ?? imageId }), { status: 200 });
       }
       if (url.includes('/containers/create')) {
         return new Response(JSON.stringify({ Id: containerId }), { status: 201 });
@@ -933,6 +956,7 @@ describe('DockerAgentManager — update candidate', () => {
         calls.push({ method: 'PUT_DRAINED', url, body: total });
         return new Response(null, { status: 200 });
       }
+      if (method === 'DELETE' && opts.discardStatus) return new Response('daemon detail that must not be logged', { status: opts.discardStatus });
       if (method === 'DELETE') return new Response(null, { status: 204 });
       return new Response(null, { status: 404 });
     });
@@ -956,6 +980,72 @@ describe('DockerAgentManager — update candidate', () => {
     expect(body.Labels['herobids.imageDigest']).toBe(imageId);
     // The candidate is paused by the update, not gated: no runtime mode env is injected.
     expect(body.Env.some((entry) => entry.startsWith('AGENT_RUNTIME_MODE='))).toBe(false);
+  });
+
+  it('records the created container image ID as the digest when the pre-create image inspect is refused', async () => {
+    const containerImage = `sha256:${'f'.repeat(64)}`;
+    const calls = makeCandidateFetch({ sourceChunks: [], imageInspectRefused: true, containerImage });
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    const result = await manager.startCandidate(SPEC, 'upd1234');
+
+    expect(result.name).toBe(candidateName);
+    expect(result.imageDigest).toBe(containerImage);
+    expect(result.imageRef).toBe(BASE_CONFIG.agentImage);
+    expect(calls.some((c) => c.method === 'GET' && c.url.includes(`/containers/${containerId}/json`))).toBe(true);
+    const create = calls.find((c) => c.url.includes('/containers/create'));
+    const body = JSON.parse(create?.body as string) as { Labels: Record<string, string> };
+    // The label is written at create, before the container exists to read, so it stays unset on this path.
+    expect(body.Labels['herobids.imageDigest']).toBeUndefined();
+  });
+
+  it('discards the candidate and fails closed when the container read throws, even with a pre-create digest', async () => {
+    logOutput.warns.length = 0;
+    const calls = makeCandidateFetch({ sourceChunks: [], containerInspectThrows: true });
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    const failure = await manager.startCandidate(SPEC, 'upd1234').catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(CandidateIdentityUnknownError);
+    expect((failure as Error).message).toMatch(/candidate image identity unknown; candidate discarded/);
+    expect(calls).toContainEqual({ method: 'DELETE', url: expect.stringContaining(`/containers/${containerId}?force=true`) });
+    expect(logOutput.warns.some((line) => line.includes('Update candidate container image ID unavailable'))).toBe(true);
+  });
+
+  it('discards the candidate and fails closed when the pre-create digest and the container read are both unavailable', async () => {
+    logOutput.warns.length = 0;
+    const calls = makeCandidateFetch({ sourceChunks: [], imageInspectRefused: true, containerInspectRefused: true });
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    const failure = await manager.startCandidate(SPEC, 'upd1234').catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(CandidateIdentityUnknownError);
+    expect((failure as Error).message).toMatch(/candidate image identity unknown; candidate discarded/);
+    expect(calls.some((c) => c.url.includes('/containers/create'))).toBe(true);
+    expect(calls).toContainEqual({ method: 'DELETE', url: expect.stringContaining(`/containers/${containerId}?force=true`) });
+    expect(logOutput.warns.some((line) => line.includes('Update candidate container image ID unavailable'))).toBe(true);
+  });
+
+  it('logs an error with the container ID and HTTP status, not the body, when the discard fails after an identity failure', async () => {
+    logOutput.errors.length = 0;
+    makeCandidateFetch({ sourceChunks: [], containerInspectThrows: true, discardStatus: 500 });
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    const failure = await manager.startCandidate(SPEC, 'upd1234').catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(CandidateIdentityUnknownError);
+    expect(logOutput.errors).toHaveLength(1);
+    const [fields] = JSON.parse(logOutput.errors[0]!) as [Record<string, unknown>, string];
+    expect(fields).toEqual({ containerId, status: 500 });
+    expect(logOutput.errors[0]).not.toContain('daemon detail that must not be logged');
+  });
+
+  it('records the created container image ID over the pre-create digest when both are available', async () => {
+    const containerImage = `sha256:${'e'.repeat(64)}`;
+    makeCandidateFetch({ sourceChunks: [], containerImage });
+    const manager = new DockerAgentManager(BASE_CONFIG, makeAgentRepo() as any);
+
+    const result = await manager.startCandidate(SPEC, 'upd1234');
+
+    expect(imageId).not.toBe(containerImage);
+    expect(result.imageDigest).toBe(containerImage);
   });
 
   it('streams the source archive into the candidate and reports the byte count', async () => {

@@ -14,7 +14,7 @@ import type {
 } from '@herobids/domain';
 import { ok, err } from '@herobids/domain';
 import { RUNTIME_ERROR_CODES } from '@herobids/domain';
-import { DockerAgentManager, candidateContainerName } from './docker-agent-manager.js';
+import { CandidateIdentityUnknownError, DockerAgentManager, candidateContainerName } from './docker-agent-manager.js';
 import type { DockerStartOverrides } from './docker-agent-manager.js';
 import type { AgentRepository } from '@herobids/db';
 import type { PlatformAlertService } from '../alerting/platform-alert-service.js';
@@ -156,8 +156,9 @@ export class DockerRuntimeAdapter implements RuntimePort {
         runtimeRef: result.name,
       });
     } catch (error) {
+      // The container launched; only its identity read failed. INSPECT_FAILED keeps that apart from a launch failure.
       return err({
-        code: RUNTIME_ERROR_CODES.LAUNCH_FAILED,
+        code: error instanceof CandidateIdentityUnknownError ? RUNTIME_ERROR_CODES.INSPECT_FAILED : RUNTIME_ERROR_CODES.LAUNCH_FAILED,
         message: error instanceof Error ? error.message : 'Docker candidate start failed',
         // The create or start call may have succeeded before it errored, so name the container for the handover to discard.
         context: { agentId: config.agentId, runtimeRef: candidateContainerName(config.agentId, config.updateShortId) },

@@ -4,7 +4,7 @@
  * for the handover to discard.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { DockerAgentManager, candidateContainerName } from './docker-agent-manager.js';
+import { CandidateIdentityUnknownError, DockerAgentManager, candidateContainerName } from './docker-agent-manager.js';
 import { DockerRuntimeAdapter } from './docker-runtime-adapter.js';
 import { RUNTIME_ERROR_CODES } from '@herobids/domain';
 
@@ -42,6 +42,28 @@ describe('DockerRuntimeAdapter.startCandidate failure', () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error.code).toBe(RUNTIME_ERROR_CODES.LAUNCH_FAILED);
+    expect(result.error.context?.['runtimeRef']).toBe(candidateContainerName('agent-001', 'ab12cd34'));
+  });
+
+  it('reports an identity failure as INSPECT_FAILED, distinct from a launch failure', async () => {
+    const agentRepo = { getAgent: vi.fn().mockResolvedValue(null) };
+    const manager = new DockerAgentManager(CONFIG, agentRepo as never);
+    vi.spyOn(manager, 'startCandidate').mockRejectedValue(new CandidateIdentityUnknownError('identity unknown'));
+    const adapter = new DockerRuntimeAdapter(manager, agentRepo as never);
+
+    const result = await adapter.startCandidate({
+      agentId: 'agent-001',
+      sessionId: 'session-001',
+      updateShortId: 'ab12cd34',
+      image: 'herobids-agent:sha-1',
+      env: {},
+      labels: {},
+      resources: {},
+    } as never);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe(RUNTIME_ERROR_CODES.INSPECT_FAILED);
     expect(result.error.context?.['runtimeRef']).toBe(candidateContainerName('agent-001', 'ab12cd34'));
   });
 });

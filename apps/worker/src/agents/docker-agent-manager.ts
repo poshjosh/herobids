@@ -763,6 +763,24 @@ export class DockerAgentManager {
     this.eventStreamAbort = null;
   }
 
+  /** Resolve the image ID (`sha256:...`) a created container runs. Null when the daemon cannot report it. */
+  private async readContainerImageId(containerId: string): Promise<string | null> {
+    try {
+      const res = await this.dockerRequest('GET', `/containers/${containerId}/json`);
+      if (!res.ok) {
+        logger.warn({ containerId, status: res.status }, 'Update candidate container image ID unavailable');
+        return null;
+      }
+      const body = await res.json() as { Image?: unknown };
+      if (typeof body.Image === 'string' && body.Image.startsWith('sha256:')) return body.Image;
+      logger.warn({ containerId }, 'Update candidate container image ID unavailable');
+      return null;
+    } catch (err) {
+      logger.warn({ containerId, errorClass: err instanceof Error ? err.name : typeof err }, 'Update candidate container image ID unavailable');
+      return null;
+    }
+  }
+
   /**
    * Inspect a single agent container by its Docker container ID.
    * Returns status information for the RuntimePort contract.
@@ -930,8 +948,8 @@ export class DockerAgentManager {
    *
    * The candidate uses the non-canonical name `herobids-agent-{agentId}-{updateShortId}`
    * so the live container keeps the canonical name until retirement. The agent is
-   * paused while it starts, and its start-up waits for the resume. The image digest is resolved before create
-   * so it can be recorded as a label; a candidate without a digest is not created.
+   * paused while it starts, and its start-up waits for the resume. The recorded image identity is the created
+   * container's own image ID. If that cannot be read, the candidate is discarded and the launch fails closed.
    */
   async startCandidate(
     spec: DockerContainerSpec,
@@ -940,9 +958,6 @@ export class DockerAgentManager {
   ): Promise<{ containerId: string; name: string; imageRef: string; imageDigest: string }> {
     const imageRef = overrides?.image ?? this.image;
     const imageDigest = await this.inspectImageId(imageRef);
-    if (!imageDigest) {
-      throw new Error(`Cannot start update candidate: image digest unavailable for ${imageRef}`);
-    }
 
     const started = await this.start(spec, {
       ...overrides,
@@ -952,10 +967,22 @@ export class DockerAgentManager {
         'herobids.agentId': spec.agentId,
         'herobids.sessionId': spec.sessionId,
         ...overrides?.labels,
-        'herobids.imageDigest': imageDigest,
+        // Advisory only: nothing reads this label. The returned identity comes from the container below.
+        ...(imageDigest ? { 'herobids.imageDigest': imageDigest } : {}),
       },
     });
-    return { ...started, imageRef, imageDigest };
+    // The container's own Image is the authoritative identity; start()'s post-launch tag read can name a different image.
+    const containerDigest = await this.readContainerImageId(started.containerId);
+    if (!containerDigest) {
+      await this.discardCandidate(started.containerId).catch((discardErr: unknown) => {
+        logger.error(
+          { containerId: started.containerId, status: discardErr instanceof DockerCandidateDiscardError ? discardErr.status : undefined },
+          'Update candidate discard failed after identity read failed; a leftover container may remain',
+        );
+      });
+      throw new CandidateIdentityUnknownError(`Update candidate image identity unknown; candidate discarded (${candidateContainerName(spec.agentId, updateShortId)})`);
+    }
+    return { ...started, imageRef, imageDigest: containerDigest };
   }
 
   /**
@@ -1071,7 +1098,7 @@ export class DockerAgentManager {
   async discardCandidate(containerRef: string): Promise<void> {
     const res = await this.dockerRequest('DELETE', `/containers/${encodeURIComponent(containerRef)}`, undefined, '?force=true');
     if (!res.ok && res.status !== 404) {
-      throw new Error(`Docker candidate discard failed: HTTP ${res.status}`);
+      throw new DockerCandidateDiscardError(res.status);
     }
     logger.info({ containerRef }, 'Update candidate discarded');
   }
@@ -1141,6 +1168,28 @@ export class DockerPutArchiveTimeoutError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'DockerPutArchiveTimeoutError';
+  }
+}
+
+/** The daemon refused to remove a container. Carries the HTTP status only, never the response body. */
+export class DockerCandidateDiscardError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`Docker candidate discard failed: HTTP ${status}`);
+    this.name = 'DockerCandidateDiscardError';
+    this.status = status;
+  }
+}
+
+/**
+ * An update candidate was created and started, but its image identity could not be read. The adapter maps this
+ * to an inspect failure, so the handover can tell it from a launch failure.
+ */
+export class CandidateIdentityUnknownError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CandidateIdentityUnknownError';
   }
 }
 
