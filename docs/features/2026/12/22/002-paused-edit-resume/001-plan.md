@@ -28,6 +28,7 @@ This is a narrow MVP. It does not change Stop or Start (items 2 and 3 of [001-pl
 - **D6. Blueprint publish (Accepted).** A successful pending-edit update publishes the blueprint revision in the same transaction as promotion. Without this, the pending check stays true and every resume rebuilds.
 - **D7. Edits during an update (Accepted).** Block edits while an update is active, returning `agent.update_in_progress`, as Start, Stop and Resume already do.
 - **D8. Billing gate (Accepted).** The pending-edit path runs the same checks Start runs, including the billing gate. The update plan's Q8 rationale does not cover this path.
+- **D10. Nomad pin guard (Accepted).** Nomad's candidate launch refuses an unpinned image. On Nomad, an apply-edits update with no operator pin and an unpinned running image is refused up front with `agent.update_no_target`, before any update row is created. The user's pause and pending edits stay in place. Docker keeps the D1 fallback. The Nomad round trip (pause, edit, resume) must run on a disposable cluster before release (see n3 under Amendment progress).
 
 ## Changes
 
@@ -162,7 +163,8 @@ All decisions D1 to D8 are accepted. Field coverage is complete; it adds three f
 - Lint, typecheck and build: pass.
 - Unit suite (`pnpm test`): 11,523 passed, 2 failed, 1,003 skipped. The 2 failures are `capability-policy.test.ts` rate-limit tests, which also fail at `eac29219`.
 - DB integration (Postgres 16, migrations applied): agent-repository-updates 59, agent-repository-startup 29, agent-update-orchestrator 8, all pass.
-- Not run: Docker manual run, Nomad round trip, web e2e (`test:functional`), the full `test:integration` script.
+- Not run: Docker manual run, Nomad full-stack round trip, web e2e (`test:functional`), the full `test:integration` script.
+- Nomad: the adapter-level disposable suite passes 17 of 17 (see n2 in the amendment progress). The full-stack round trip is not run (n3).
 - Open: no-session refusal and the web escape-hatch button (the button still shows for a no-session user pause and gets the 409); native review of Arabic and Hindi strings.
 
 ## Amendment (2026-12-23): trading-input edits and the profile saga
@@ -193,6 +195,9 @@ All decisions D1 to D8 are accepted. Field coverage is complete; it adds three f
 - **a3 (Q2 paused refusal): DONE.** A paused agent gets 409 `agent.trading_edit_while_paused` for trading edits, in the pre-check, the guard and the locked re-check.
 - **a4 (Q3 UI): DONE.** Trading inputs are disabled and omitted while paused. Trading limits are not validated on locked fields. Arabic and Hindi copy needs native review.
 - **a5 (Q4 docs): DONE.** Copy, FAQ, platform docs and CHANGELOG (Unreleased) describe the amended rule.
+- **n1 (Nomad pin guard, D10): DONE.** `startAgentUpdateInTx` refuses an apply-edits update on Nomad with an unpinned target image. Three unit tests in `agent-lifecycle-service.test.ts`; the file passes.
+- **n2 (Nomad adapter suite): DONE.** `scripts/shell/tests/run-nomad-it.sh` against a disposable local Nomad: 17 of 17 pass, including the same-image launch, copy, promote and retire path used by apply-edits.
+- **n3 (Nomad round trip, full stack): DONE (local).** On a disposable Nomad 1.9.7 (datacenter dc1, namespace herobids-agents) with the API and worker on the host and the real agent image. Create, start (active), pause, prompt edit while paused (hasPendingConfigChanges true), resume (202 applying_edits), update reached done, candidate job running, final status active, pending cleared. Staging and production were not touched.
 - **a6 (verification): PARTIAL.** Unit suite 11,551 pass, 2 fail (the pre-existing capability-policy tests). Lint and typecheck pass. The Docker reproduction (tick-only and prompt-only save, then read the Traderton profile revision) is NOT done: the running local stack has the old images, so it must be rebuilt first.
 
 ## Open decisions for the user

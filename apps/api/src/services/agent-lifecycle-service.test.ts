@@ -30,6 +30,8 @@ function fakeDb(options: {
   blueprintId?: string | null;
   startedConfigSnapshot?: unknown;
   hasSession?: boolean;
+  /** The image the fake session runs. Defaults to a tagged ref. */
+  sessionImageRef?: string;
   activeUpdateId?: string;
   /** Appears on the second update read onward, so the first read (the pre-read) sees no update. */
   racingUpdateId?: string;
@@ -53,7 +55,7 @@ function fakeDb(options: {
     if (table === agentRuntimeSessions) {
       return options.hasSession === false
         ? []
-        : [{ id: 'sess-old', agentId: AGENT_ID, status: 'running', imageRef: 'ghcr.io/poshjosh/herobids-agent:sha-old1234' }];
+        : [{ id: 'sess-old', agentId: AGENT_ID, status: 'running', imageRef: options.sessionImageRef ?? 'ghcr.io/poshjosh/herobids-agent:sha-old1234' }];
     }
     if (table === agentUpdates) {
       updateReads += 1;
@@ -213,6 +215,26 @@ describe('requestAgentUpdate', () => {
     expect(inserted).toHaveLength(1);
     expect(inserted[0]!['targetImageRef']).toBe(CURRENT_IMAGE);
     expect(inserted[0]!['meta']).toMatchObject({ reason: 'apply_edits' });
+  });
+
+  it('refuses a no-pin apply-edits rebuild on Nomad when the running image is not pinned, creating no update', async () => {
+    const { db, inserted } = fakeDb({ agentStatus: 'paused', pauseState: USER_PAUSE, sessionImageRef: 'ghcr.io/poshjosh/herobids-agent' });
+
+    const result = await requestAgentUpdate(db, AGENT_ID, USER_ID, { runtimeBackend: 'nomad', latestImageRef: null }, { applyPendingEdits: true });
+
+    expect(result).toEqual({ ok: false, error: expect.objectContaining({ code: 'agent.update_no_target' }) });
+    expect(inserted).toHaveLength(0);
+  });
+
+  it('keeps the no-pin apply-edits rebuild on Docker and on a pinned Nomad image', async () => {
+    const unpinned = 'ghcr.io/poshjosh/herobids-agent';
+    const docker = fakeDb({ agentStatus: 'paused', pauseState: USER_PAUSE, sessionImageRef: unpinned });
+    expect(await requestAgentUpdate(docker.db, AGENT_ID, USER_ID, { runtimeBackend: 'docker', latestImageRef: null }, { applyPendingEdits: true }))
+      .toMatchObject({ ok: true, data: { created: true } });
+
+    const pinnedNomad = fakeDb({ agentStatus: 'paused', pauseState: USER_PAUSE });
+    expect(await requestAgentUpdate(pinnedNomad.db, AGENT_ID, USER_ID, { runtimeBackend: 'nomad', latestImageRef: null }, { applyPendingEdits: true }))
+      .toMatchObject({ ok: true, data: { created: true } });
   });
 
   it('keeps refusing the user-facing update on the same image and with no pin, creating no update', async () => {

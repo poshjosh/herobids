@@ -655,6 +655,14 @@ async function startAgentUpdateInTx(
   if (!targetImageRef) {
     return err({ code: 'agent.update_no_target', message: 'no operator image pin is configured for this backend' });
   }
+  // Nomad's candidate launch refuses an unpinned ref. Without this, a no-pin apply-edits rebuild would fail at launch
+  // after the update was created. Refusing here keeps the user's pause and the pending edits.
+  if (applyEdits && target.runtimeBackend === 'nomad' && !isPinnedImageRef(targetImageRef)) {
+    return err({
+      code: 'agent.update_no_target',
+      message: 'Pending edits cannot be applied on Nomad: the agent image is not pinned. Ask an operator to set an image pin, then resume.',
+    });
+  }
 
   return ok(await repo.createAgentUpdate({
     id: crypto.randomUUID(),
