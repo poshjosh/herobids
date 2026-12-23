@@ -8,7 +8,10 @@ import {
   resolveStyleTradingTickIntervalMs,
 } from '@herobids/domain';
 import type { EffectiveTickIntervalSource } from '@herobids/domain';
-import { externalSkillIdForRef } from '@herobids/db';
+import { agents, externalSkillIdForRef, isTradingInputEdit, type Database, type DatabaseTransaction } from '@herobids/db';
+import { and, eq } from 'drizzle-orm';
+import type { TradingProfileReconciliationSaga } from '../agents/trading-profile-reconciliation-saga.js';
+import { errorPayload } from '../error-payload.js';
 import type { LlmCatalogDeps } from '../llm-model-catalog.js';
 import { validateAiModelSelection, normalizeAgentModelPolicy } from '../llm-model-catalog.js';
 
@@ -137,6 +140,60 @@ export function hasSkillCapabilityFamily(skillIds: string[] | null | undefined, 
       CAPABILITY_FAMILIES_BY_SKILL_ID.get(skillId)?.includes(capabilityFamily) ||
       BACKEND_REF_FAMILIES.get(skillId) === capabilityFamily,
   );
+}
+
+/**
+ * True when an edit changes the trading profile: it touches a trading input, or it adds or removes the trading
+ * skill family. A skill change that stays inside the family leaves the profile as it was (plan 002, D9).
+ */
+export function isTradingProfileEdit(
+  body: Record<string, unknown>,
+  existingSkillIds: string[],
+  mergedSkillIds: string[],
+): boolean {
+  return isTradingInputEdit(body)
+    || hasSkillCapabilityFamily(existingSkillIds, 'trading') !== hasSkillCapabilityFamily(mergedSkillIds, 'trading');
+}
+
+export const TRADING_EDIT_WHILE_PAUSED_MESSAGE = 'Trading settings can be changed after the agent is stopped.';
+
+/** Thrown under the row lock when a trading edit meets a paused agent, so a Resume that committed after the pre-check is still refused. */
+export class TradingEditWhilePausedError extends Error {
+  constructor() {
+    super(TRADING_EDIT_WHILE_PAUSED_MESSAGE);
+  }
+}
+
+export function tradingEditWhilePausedPayload() {
+  return errorPayload('agent.trading_edit_while_paused', TRADING_EDIT_WHILE_PAUSED_MESSAGE);
+}
+
+/**
+ * Profile-write seam for an edit that leaves the trading profile alone. It runs the same local commit in one
+ * transaction, with no saga, no remote read and no remote write.
+ */
+export function localOnlyProfileWriter(db: Database): Pick<TradingProfileReconciliationSaga, 'executeStaged'> {
+  return {
+    executeStaged: <T>(input: {
+      commitLocal: (tx: DatabaseTransaction, markLocalCommitted: () => Promise<void>) => Promise<T>;
+    }) => db.transaction((tx) => input.commitLocal(tx, async () => undefined)),
+  };
+}
+
+/**
+ * Pre-write guard for a trading edit, run by the profile saga just before the Traderton write. A pause that lands after
+ * this guard and before the Traderton forward write is not caught by the guard; that forward write has already been
+ * applied in that window and is undone only by the rollback. The commitLocal re-check then refuses the local write.
+ */
+export function pausedTradingEditGuard(db: Database, agentId: string, userId: string): () => Promise<void> {
+  return async () => {
+    await db.transaction(async (tx) => {
+      const [lockedAgent] = await tx.select({ status: agents.status }).from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.userId, userId)))
+        .for('update');
+      if (lockedAgent?.status === 'paused') throw new TradingEditWhilePausedError();
+    });
+  };
 }
 
 function normalizeExecutionMode(

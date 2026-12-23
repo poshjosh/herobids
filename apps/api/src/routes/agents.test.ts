@@ -392,6 +392,7 @@ type StagedProfileMutation = {
   localMutationId: string;
   preparePlannerInput: () => Promise<TradingProfilePlannerInput> | TradingProfilePlannerInput;
   commitLocal: (tx: any, markLocalCommitted: () => Promise<void>) => Promise<unknown>;
+  assertBeforeApply?: () => Promise<void>;
 };
 
 function makeStagedProfileSaga(
@@ -431,6 +432,8 @@ function makeStagedProfileSaga(
     plannerInputs.push(plannerInput);
     const plan = planTradingProfileReconciliation(plannerInput);
     if (plan.upserts.length > 0 || plan.clears.length > 0) {
+      // Same order as the real saga: the guard runs before the Traderton write.
+      await input.assertBeforeApply?.();
       await options.writeRemote?.(plannerInput);
     }
     try {
@@ -570,7 +573,24 @@ describe('agent routes C1 staged profile reconciliation', () => {
     expect(stagedSaga.inputs[0]).toEqual(expect.objectContaining({ ownerId: TEST_USER_ID, actorId: expect.any(String) }));
   });
 
-  it('invokes the staged saga when patching an agent', async () => {
+  it('skips the staged saga when patching a non-trading field, and still writes the agent row', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+    });
+    const stagedSaga = makeStagedProfileSaga(db);
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const response = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { name: 'renamed-agent' } });
+
+    expect(response.statusCode).toBe(200);
+    expect(stagedSaga.executeStaged).not.toHaveBeenCalled();
+    expect(updateSets).toContainEqual(expect.objectContaining({ name: 'renamed-agent' }));
+  });
+
+  it('invokes the staged saga when patching a trading input', async () => {
     const { agentRoutes } = await import('./agents.js');
     const { db } = buildDb({
       agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
@@ -580,7 +600,7 @@ describe('agent routes C1 staged profile reconciliation', () => {
     decorateWithAuth(app);
     await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
 
-    const response = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { name: 'renamed-agent' } });
+    const response = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { capital: '750.00' } });
 
     expect(response.statusCode).toBe(200);
     expect(stagedSaga.executeStaged).toHaveBeenCalledTimes(1);
@@ -1833,6 +1853,124 @@ describe('agent routes config update (PATCH /agents/:id)', () => {
 
     expect(res.statusCode).toBe(200);
     expect(updateSets).toContainEqual(expect.objectContaining({ name: 'new name' }));
+  });
+
+  it('skips the profile saga for a tick-interval-only PATCH on a stopped agent', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+    });
+    const stagedSaga = makeStagedProfileSaga(db);
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { tickIntervalMs: 60_000 } });
+
+    expect(res.statusCode).toBe(200);
+    expect(stagedSaga.executeStaged).not.toHaveBeenCalled();
+    expect(updateSets).toContainEqual(expect.objectContaining({ tickIntervalMs: 60_000 }));
+  });
+
+  it('accepts a prompt-only PATCH on a paused agent without calling the saga', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'paused', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+      activeLinkRows: [{ id: 'agent-1', status: 'paused', userId: TEST_USER_ID, skillIds: [], name: 'agent', prompt: 'new' }],
+    });
+    const stagedSaga = makeStagedProfileSaga(db);
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { prompt: 'new' } });
+
+    expect(res.statusCode).toBe(200);
+    expect(stagedSaga.executeStaged).not.toHaveBeenCalled();
+    expect(updateSets).toContainEqual(expect.objectContaining({ prompt: 'new' }));
+  });
+
+  it('refuses a capital PATCH on a paused agent with 409 agent.trading_edit_while_paused and writes nothing', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'paused', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+    });
+    const stagedSaga = makeStagedProfileSaga(db);
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { capital: '750.00' } });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({
+      error: 'agent.trading_edit_while_paused',
+      message: 'Trading settings can be changed after the agent is stopped.',
+    });
+    expect(stagedSaga.executeStaged).not.toHaveBeenCalled();
+    expect(updateSets).toHaveLength(0);
+  });
+
+  it('refuses a trading edit when the agent is paused between the pre-check and the pre-write guard, before the Traderton write', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    // A bound venue, so the capital edit plans a real profile write that the guard must stop.
+    vi.mocked(loadActiveTradingProfileConnections).mockResolvedValue([
+      { connectionId: 'connection-1', venueAccountId: 'venue-1', active: true, ready: true, isDefault: true },
+    ]);
+    // The pre-check reads a stopped agent. The guard's locked read (second agents select) sees a Resume-then-pause race as paused.
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+      commitAgentRows: [{ id: 'agent-1', status: 'paused', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+    });
+    const writeRemote = vi.fn();
+    const stagedSaga = makeStagedProfileSaga(db, { writeRemote });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { capital: '750.00' } });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: 'agent.trading_edit_while_paused' });
+    expect(writeRemote).not.toHaveBeenCalled();
+    expect(updateSets).not.toContainEqual(expect.objectContaining({ capital: expect.anything() }));
+  });
+
+  it('invokes the profile saga when a skillIds PATCH removes the trading family', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: ['traderton/skills/crypto-trading'], toolPolicy: null }],
+      agentSkillRows: [{ skillId: 'traderton/skills/crypto-trading', orderIndex: 0 }],
+    });
+    const stagedSaga = makeStagedProfileSaga(db);
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { skillIds: [] } });
+
+    expect(res.statusCode).toBe(200);
+    expect(stagedSaga.executeStaged).toHaveBeenCalledTimes(1);
+  });
+
+  it('invokes the profile saga when a skillIds PATCH adds the trading family', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+    });
+    const stagedSaga = makeStagedProfileSaga(db);
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const res = await app.inject({
+      method: 'PATCH',
+      url: '/agents/agent-1',
+      payload: { skillIds: ['traderton/skills/crypto-trading'], executionDefaults: { mode: 'paper' } },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(stagedSaga.executeStaged).toHaveBeenCalledTimes(1);
   });
 
   it('rejects reserved Telegram broadcast names on update', async () => {

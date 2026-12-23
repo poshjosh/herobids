@@ -42,6 +42,14 @@ export interface TradingProfileReconciliationHooks {
   onProfilesCommitted?(event: ProfilesCommittedEvent): Promise<void>;
 }
 
+export interface TradingProfileSagaLogger {
+  error(context: Record<string, unknown>, message: string): void;
+}
+
+const consoleSagaLogger: TradingProfileSagaLogger = {
+  error: (context, message) => console.error(message, context),
+};
+
 export interface TradingProfilePlannerInput {
   prior: {
     profiles: ReadonlyMap<string, TypedTradingProfile>;
@@ -155,6 +163,7 @@ export class TradingProfileReconciliationSaga {
     private readonly outbox: TradingProfileReconciliationOutboxRepository,
     private readonly boundary: TradingProfileSagaBoundary,
     private readonly hooks?: TradingProfileReconciliationHooks,
+    private readonly logger: TradingProfileSagaLogger = consoleSagaLogger,
   ) {}
 
   async execute<T>(input: {
@@ -165,6 +174,8 @@ export class TradingProfileReconciliationSaga {
     commitLocal: (tx: DatabaseTransaction, markLocalCommitted: () => Promise<void>) => Promise<T>;
     onOperationStaged?: (operation: TradingProfileStagedOperation) => void;
     deferFinalization?: boolean;
+    /** Runs immediately before the Traderton write. Throwing here stops the write and rolls the operation back. */
+    assertBeforeApply?: () => Promise<void>;
   }): Promise<T> {
     if (input.plan.upserts.length === 0 && input.plan.clears.length === 0) {
       return this.outbox.inTransaction((tx) => input.commitLocal(tx, async () => undefined));
@@ -186,8 +197,15 @@ export class TradingProfileReconciliationSaga {
     if (!claimToken) throw new Error('trading-profile reconciliation operation is already claimed');
     try {
       let localResult: T;
+      let refusedBeforeApply = false;
       try {
         if (row.state === 'completed') throw new Error('completed profile mutation has no local result');
+        try {
+          await input.assertBeforeApply?.();
+        } catch (refusal) {
+          refusedBeforeApply = true;
+          throw refusal;
+        }
         await this.applyForward(row, input.plan);
         await this.outbox.update(row.id, 'remote_applied', actions);
         localResult = await this.outbox.inTransaction(async (tx) => {
@@ -203,7 +221,17 @@ export class TradingProfileReconciliationSaga {
           return result;
         });
       } catch (error) {
-        await this.rollback(row, errorMessage(error));
+        if (refusedBeforeApply) {
+          // The refusal is the caller's answer; a failed rollback is logged so it cannot mask it.
+          await this.rollback(row, errorMessage(error)).catch((rollbackError: unknown) => {
+            this.logger.error(
+              { err: rollbackError, operationId: row.operationId, ownerId: row.ownerId, actorId: row.actorId },
+              'trading-profile operation refused before apply; rollback failed',
+            );
+          });
+        } else {
+          await this.rollback(row, errorMessage(error));
+        }
         throw error;
       }
 
@@ -319,6 +347,7 @@ export class TradingProfileReconciliationSaga {
     commitLocal: (tx: DatabaseTransaction, markLocalCommitted: () => Promise<void>) => Promise<T>;
     onOperationStaged?: (operation: TradingProfileStagedOperation) => void;
     deferFinalization?: boolean;
+    assertBeforeApply?: () => Promise<void>;
   }): Promise<T> {
     const plannerInput = await input.preparePlannerInput();
     const plan = planTradingProfileReconciliation(plannerInput);
@@ -330,6 +359,7 @@ export class TradingProfileReconciliationSaga {
       commitLocal: input.commitLocal,
       onOperationStaged: input.onOperationStaged,
       deferFinalization: input.deferFinalization,
+      assertBeforeApply: input.assertBeforeApply,
     });
 
     // Post-commit agent-actor lifecycle hook (L1 / D6). Only when the write

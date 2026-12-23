@@ -29,6 +29,8 @@ let currentProfiles = new Map<string, {
 }>();
 const readCurrentProfiles = vi.fn(async () => currentProfiles);
 const stagedPlannerInputs: unknown[] = [];
+// Stands in for the Traderton write that the saga performs after its pre-write guard.
+const remoteWrite = vi.fn();
 
 function buildProfileSaga(db: Database) {
   return {
@@ -36,8 +38,11 @@ function buildProfileSaga(db: Database) {
     executeStaged: vi.fn(async (input: {
       preparePlannerInput: () => Promise<unknown> | unknown;
       commitLocal: (tx: Database, markLocalCommitted: () => Promise<void>) => Promise<unknown>;
+      assertBeforeApply?: () => Promise<void>;
     }) => {
       stagedPlannerInputs.push(await input.preparePlannerInput());
+      await input.assertBeforeApply?.();
+      remoteWrite();
       return input.commitLocal(db, async () => undefined);
     }),
   };
@@ -136,12 +141,16 @@ const stubAgent = {
 
 function buildAgentDb(agent: Record<string, unknown> | null) {
   const rows = agent ? [agent] : [];
-  return {
+  const db = {
     select: vi.fn().mockImplementation(() => makeChain(rows)),
     update: vi.fn().mockReturnValue({
       set: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue(undefined) }),
     }),
-  } as unknown as Database;
+  };
+  // A non-trading PUT commits the agent row in a plain transaction, with no saga.
+  return Object.assign(db, {
+    transaction: vi.fn().mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback(db)),
+  }) as unknown as Database;
 }
 
 function buildMockRedis(overrides: Partial<Record<string, unknown>> = {}) {
@@ -230,12 +239,78 @@ describe('PUT /agents/:id', () => {
     const response = await app.inject({
       method: 'PUT',
       url: `/agents/${AGENT_ID}`,
-      payload: { name: 'Updated', prompt: 'New prompt' },
+      payload: { name: 'Updated', prompt: 'New prompt', capital: '1000' },
     });
 
     expect(response.statusCode).toBe(200);
     expect(readCurrentProfiles).toHaveBeenCalledWith(TEST_USER_ID, AGENT_ID, expect.any(Array));
     expect(stagedPlannerInputs[0]).toMatchObject({ prior: { profiles: currentProfiles } });
+  });
+
+  it('refuses a trading PUT on a paused agent with 409 agent.trading_edit_while_paused before any write', async () => {
+    const db = buildAgentDb({ ...stubAgent, status: 'paused' });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentInteractivityRoutes(app, db, buildMockRedis());
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/agents/${AGENT_ID}`,
+      payload: { name: 'Updated', prompt: 'New prompt', capital: '1000' },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({
+      error: 'agent.trading_edit_while_paused',
+      message: 'Trading settings can be changed after the agent is stopped.',
+    });
+    // The locked re-check refuses the same edit if the pre-check is ever bypassed, so the response is the contract.
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it('refuses a trading PUT when the agent is paused between the pre-check and the pre-write guard, before the Traderton write', async () => {
+    // The pre-check reads a stopped agent. A Resume-then-pause race lands before the guard's locked read, which sees paused.
+    let agentSelects = 0;
+    const update = vi.fn().mockReturnValue({ set: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue(undefined) }) });
+    const db = {
+      select: vi.fn().mockImplementation(() => {
+        agentSelects++;
+        return makeChain([{ ...stubAgent, status: agentSelects === 1 ? 'stopped' : 'paused' }]);
+      }),
+      update,
+      transaction: vi.fn().mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback(db)),
+    } as unknown as Database;
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentInteractivityRoutes(app, db, buildMockRedis());
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/agents/${AGENT_ID}`,
+      payload: { name: 'Updated', prompt: 'New prompt', capital: '1000' },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ error: 'agent.trading_edit_while_paused' });
+    expect(remoteWrite).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('skips the profile saga for a name and prompt edit and still writes the agent row', async () => {
+    const db = buildAgentDb({ ...stubAgent, skillIds: [] });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentInteractivityRoutes(app, db, buildMockRedis());
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/agents/${AGENT_ID}`,
+      payload: { name: 'Updated', prompt: 'New prompt' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(stagedPlannerInputs).toHaveLength(0);
+    expect(db.update).toHaveBeenCalled();
   });
 
   it('uses selected remote capital and risk posture when validating a risk overlay', async () => {
@@ -271,6 +346,7 @@ describe('PUT /agents/:id', () => {
         return makeChain(selectCount === 1 ? [stubAgent] : [stubAgent]);
       }),
       update: vi.fn().mockReturnValue({ set: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue(undefined) }) }),
+      transaction: vi.fn().mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback(db)),
     } as unknown as Database;
     const redis = buildMockRedis();
     const app = Fastify();
@@ -304,6 +380,7 @@ describe('PUT /agents/:id', () => {
         return makeChain(selectCount === 1 ? [stubAgent] : [updatedAgent]);
       }),
       update: vi.fn().mockReturnValue({ set: updateSet }),
+      transaction: vi.fn().mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback(db)),
     } as unknown as Database;
     const redis = buildMockRedis();
     const app = Fastify();
@@ -420,6 +497,7 @@ describe('PUT /agents/:id', () => {
         return makeChain(selectCount === 1 ? [stubAgent] : [updatedAgent]);
       }),
       update: vi.fn().mockReturnValue({ set: updateSet }),
+      transaction: vi.fn().mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback(db)),
     } as unknown as Database;
     const redis = buildMockRedis();
     const app = Fastify();
@@ -609,9 +687,9 @@ describe('PUT /agents/:id', () => {
       },
     });
 
+    // The stored and sent skill sets both hold the trading family, so the profile is unchanged and the saga is skipped.
     expect(res.statusCode).toBe(200);
-    const staged = stagedPlannerInputs[0] as { proposed: { profiles: Map<string, { executionDefaults: { mode: string } | null }> } };
-    expect(staged.proposed.profiles.get('venue-account-1')?.executionDefaults).toEqual({ mode: 'paper' });
+    expect(stagedPlannerInputs).toHaveLength(0);
   });
 
   it('returns 409 when agent is running', async () => {

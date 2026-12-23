@@ -117,6 +117,11 @@ import {
   validateAgentModelPolicy,
   validateDailyLossRequiresCapital,
   validateMaxHoldDurationInvariant,
+  isTradingProfileEdit,
+  localOnlyProfileWriter,
+  TradingEditWhilePausedError,
+  tradingEditWhilePausedPayload,
+  pausedTradingEditGuard,
 } from './agent-config-helpers.js';
 import {
   mapProtocolMessage,
@@ -1869,6 +1874,11 @@ export async function agentRoutes(
     // so that capability grants stay consistent whenever skills are added or removed via PATCH.
     const existingSkillIds = await listSkillIdsForAgent(db, id);
     const mergedSkillIds = parsed.data.skillIds ?? existingSkillIds;
+    // Read before the handler fills derived trading fields into parsed.data below. Decides the profile saga and the paused refusal.
+    const tradingEdit = isTradingProfileEdit(parsed.data, existingSkillIds, mergedSkillIds);
+    if (tradingEdit && agent.status === 'paused') {
+      return reply.status(409).send(tradingEditWhilePausedPayload());
+    }
     // Newly assigning the children skill sets the child limit to the plan ceiling, in the assignment's transaction.
     const childAllowance = childAllowanceForNewAssignment({
       plansConfig,
@@ -2553,13 +2563,16 @@ export async function agentRoutes(
       };
     };
 
+    // Only a trading edit touches the trading profile. Any other edit writes the agent row alone.
+    const profileWriter = tradingEdit ? stagedProfileReconciliationSaga : localOnlyProfileWriter(db);
     let committed: { kind: 'ok'; status: string };
     try {
-      committed = await stagedProfileReconciliationSaga.executeStaged({
+      committed = await profileWriter.executeStaged({
       ownerId: request.userId,
       actorId: id,
       localMutationId: crypto.randomUUID(),
       preparePlannerInput: preparePatchProfilePlan,
+      assertBeforeApply: tradingEdit ? pausedTradingEditGuard(db, id, request.userId) : undefined,
       commitLocal: async (tx: DatabaseTransaction, markLocalCommitted): Promise<{ kind: 'ok'; status: string }> => {
         // Declarative sync of agent_connections when connectionIds is explicitly provided.
         // This is a batch diff (add/revoke) performed inside the PATCH transaction —
@@ -2578,6 +2591,8 @@ export async function agentRoutes(
         if (activeUpdateId) throw new AgentUpdateInProgressError(activeUpdateId);
         // The pre-transaction status check can be stale: a Resume may have committed since. Re-check under the lock.
         if (!['stopped', 'crashed', 'paused'].includes(currentAgent.status)) throw new AgentNotEditableError(currentAgent.status);
+        // Same rule as the pre-check, on the locked status: a Resume that committed after the pre-check cannot slip a trading edit past it.
+        if (tradingEdit && currentAgent.status === 'paused') throw new TradingEditWhilePausedError();
         const priorProfileConnections = await loadActiveTradingProfileConnections(tx, id);
         if (JSON.stringify(priorProfileConnections) !== JSON.stringify(preparedPatchPriorConnections)) {
           throw new Error('agent connections changed before update could be committed');
@@ -2718,6 +2733,7 @@ export async function agentRoutes(
       if (error instanceof ConnectionValidationError) return reply.status(error.status).send(error.body);
       if (error instanceof AgentTeardownInProgressError) return reply.status(409).send(errorPayload('agent.teardown_in_progress', TEARDOWN_IN_PROGRESS_MESSAGE));
       if (error instanceof AgentNotEditableError) return reply.status(409).send(agentNotEditablePayload(error.status));
+      if (error instanceof TradingEditWhilePausedError) return reply.status(409).send(tradingEditWhilePausedPayload());
       if (error instanceof AgentUpdateInProgressError) return reply.status(409).send(errorPayload('agent.update_in_progress', error.message, { updateId: error.updateId }));
       if (error instanceof TradingProfileCeilingViolationError) return reply.status(400).send({ error: 'validation_error', message: error.message });
       if (error instanceof TradingProfileScanValidationError) return reply.status(400).send({ error: 'validation_error', message: error.message });

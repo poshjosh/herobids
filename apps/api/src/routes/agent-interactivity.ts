@@ -80,6 +80,11 @@ import {
   validateAgentModelPolicy,
   validateConnectionRequirement,
   hasSkillCapabilityFamily,
+  isTradingProfileEdit,
+  localOnlyProfileWriter,
+  TradingEditWhilePausedError,
+  tradingEditWhilePausedPayload,
+  pausedTradingEditGuard,
 } from './agent-config-helpers.js';
 
 // --- Schemas ---
@@ -275,6 +280,10 @@ export async function agentInteractivityRoutes(
 
     const existingSkillIds = await listSkillIdsForAgent(id);
     const mergedSkillIds = parsed.data.skillIds ?? existingSkillIds;
+    const tradingEdit = isTradingProfileEdit(parsed.data, existingSkillIds, mergedSkillIds);
+    if (tradingEdit && agent.status === 'paused') {
+      return reply.status(409).send(tradingEditWhilePausedPayload());
+    }
     // Newly assigning the children skill sets the child limit to the plan ceiling, in the assignment's transaction.
     const childAllowance = childAllowanceForNewAssignment({
       plansConfig,
@@ -384,11 +393,14 @@ export async function agentInteractivityRoutes(
       modelPolicy: effectiveModelPolicy,
       updatedAt: new Date(),
     };
+    // Only a trading edit touches the trading profile. Any other edit writes the agent row alone.
+    const profileWriter = tradingEdit ? profileReconciliationSaga : localOnlyProfileWriter(db);
     try {
-      await profileReconciliationSaga.executeStaged({
+      await profileWriter.executeStaged({
         ownerId: request.userId,
         actorId: id,
         localMutationId: crypto.randomUUID(),
+        assertBeforeApply: tradingEdit ? pausedTradingEditGuard(db, id, request.userId) : undefined,
         preparePlannerInput: async () => {
           // This PUT surface does not change capabilityMode/hybridMode/technical/
           // style, so the scan config is the agent's current one — derive it and
@@ -423,6 +435,12 @@ export async function agentInteractivityRoutes(
           };
         },
         commitLocal: async (tx, markLocalCommitted) => {
+          if (tradingEdit) {
+            const [lockedAgent] = await tx.select({ status: agents.status }).from(agents)
+              .where(and(eq(agents.id, id), eq(agents.userId, request.userId)))
+              .for('update');
+            if (lockedAgent?.status === 'paused') throw new TradingEditWhilePausedError();
+          }
           await assertNoTeardownInProgress(tx, id);
           // Runs after the row lock taken by assertNoTeardownInProgress, so an update created after this read waits (D7).
           const activeUpdateId = await findActiveUpdateId(tx, id);
@@ -447,6 +465,9 @@ export async function agentInteractivityRoutes(
     } catch (error) {
       if (error instanceof AgentTeardownInProgressError) {
         return reply.status(409).send({ error: 'agent.teardown_in_progress', message: TEARDOWN_IN_PROGRESS_MESSAGE });
+      }
+      if (error instanceof TradingEditWhilePausedError) {
+        return reply.status(409).send(tradingEditWhilePausedPayload());
       }
       if (error instanceof AgentUpdateInProgressError) {
         return reply.status(409).send({ error: 'agent.update_in_progress', message: error.message, params: { updateId: error.updateId } });

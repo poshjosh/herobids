@@ -393,6 +393,91 @@ describe('TradingProfileReconciliationSaga', () => {
     ]);
   });
 
+  it('does not call the Traderton write when assertBeforeApply refuses, and rolls the operation back', async () => {
+    const actions = [action('set-a', 'set', 'venue-a')];
+    const outbox = {
+      createOrLoad: vi.fn().mockResolvedValue(row('pending_remote', actions)),
+      update: vi.fn().mockResolvedValue(undefined),
+      markLocalCommitted: vi.fn(),
+      claimLive: vi.fn().mockResolvedValue('live-claim'),
+      releaseClaim: vi.fn().mockResolvedValue(undefined),
+      claimRecoverable: vi.fn(),
+      inTransaction: vi.fn(async (callback) => callback('transaction-handle')),
+    };
+    const boundary: TradingProfileSagaBoundary = { invoke: vi.fn(async ({ toolName }) => successForTool(toolName)) };
+    const saga = new TradingProfileReconciliationSaga(outbox as never, boundary);
+    const commitLocal = vi.fn();
+
+    await expect(saga.executeStaged({
+      ownerId: 'owner-1',
+      actorId: 'agent-1',
+      localMutationId: 'mutation-1',
+      preparePlannerInput: () => ({
+        prior: { profiles: new Map(), connections: [] },
+        proposed: {
+          profiles: new Map([['venue-a', plan.upserts[0]!]]),
+          connections: [{ connectionId: 'connection-a', venueAccountId: 'venue-a', active: true, ready: true, isDefault: true }],
+        },
+      }),
+      // Models the status becoming paused before the guard reads it.
+      assertBeforeApply: async () => { throw new Error('agent is paused'); },
+      commitLocal,
+    })).rejects.toThrow('agent is paused');
+
+    const toolNames = vi.mocked(boundary.invoke).mock.calls.map(([call]) => call.toolName);
+    expect(toolNames).not.toContain('set_agent_trading_profile');
+    expect(toolNames).toContain('rollback_agent_trading_profile_change');
+    expect(commitLocal).not.toHaveBeenCalled();
+    expect(outbox.update).toHaveBeenLastCalledWith('outbox-1', 'failed', expect.anything(), 'agent is paused');
+  });
+
+  it('surfaces the guard refusal, not the rollback failure, and logs the rollback failure with the operation id', async () => {
+    class GuardRefusal extends Error {}
+    const refusal = new GuardRefusal('agent is paused');
+    const actions = [action('set-a', 'set', 'venue-a')];
+    const outbox = {
+      createOrLoad: vi.fn().mockResolvedValue(row('pending_remote', actions)),
+      update: vi.fn().mockResolvedValue(undefined),
+      markLocalCommitted: vi.fn(),
+      claimLive: vi.fn().mockResolvedValue('live-claim'),
+      releaseClaim: vi.fn().mockResolvedValue(undefined),
+      claimRecoverable: vi.fn(),
+      inTransaction: vi.fn(async (callback) => callback('transaction-handle')),
+    };
+    const boundary: TradingProfileSagaBoundary = {
+      invoke: vi.fn(async ({ toolName }) => {
+        if (toolName === 'rollback_agent_trading_profile_change') throw new Error('traderton unreachable');
+        return successForTool(toolName);
+      }),
+    };
+    const logger = { error: vi.fn() };
+    const saga = new TradingProfileReconciliationSaga(outbox as never, boundary, undefined, logger);
+    const commitLocal = vi.fn();
+
+    const failure = await saga.executeStaged({
+      ownerId: 'owner-1',
+      actorId: 'agent-1',
+      localMutationId: 'mutation-1',
+      preparePlannerInput: () => ({
+        prior: { profiles: new Map(), connections: [] },
+        proposed: {
+          profiles: new Map([['venue-a', plan.upserts[0]!]]),
+          connections: [{ connectionId: 'connection-a', venueAccountId: 'venue-a', active: true, ready: true, isDefault: true }],
+        },
+      }),
+      assertBeforeApply: async () => { throw refusal; },
+      commitLocal,
+    }).catch((error: unknown) => error);
+
+    expect(failure).toBe(refusal);
+    expect(vi.mocked(boundary.invoke).mock.calls.map(([call]) => call.toolName)).toContain('rollback_agent_trading_profile_change');
+    expect(commitLocal).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ operationId: 'operation-1', err: expect.objectContaining({ message: 'traderton unreachable' }) }),
+      expect.any(String),
+    );
+  });
+
   it('leaves a successful child operation unfinalized when a fanout defers finalization', async () => {
     const actions = [action('set-a', 'set', 'venue-a')];
     const outbox = {
