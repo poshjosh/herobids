@@ -1,13 +1,10 @@
 /**
  * Journey 15: Crashed-agent recovery — stop → delete
  *
- * Verifies that an agent in a non-stopped state can be recovered via the stop
- * endpoint and then deleted.  The crashed state itself requires a live worker
- * and cannot be triggered from E2E, but the recovery contract (stop accepts
- * any non-stopped status, delete requires stopped) is validated here.
- *
- * Regression coverage for: UI canStop missing 'crashed', and the delete
- * endpoint correctly enforcing "stop before delete".
+ * Verifies that an agent in a non-stopped state (here: starting) can be deleted.
+ * Delete shuts the agent down first and then removes it. The crashed state
+ * itself requires a live worker and cannot be triggered from E2E, so it is
+ * covered by the API unit tests.
  */
 
 import { registerUser, ensureUserAiModelSettings } from '../helpers.js';
@@ -17,7 +14,7 @@ const EMAIL = `j15-${Date.now()}@e2e.local`;
 const PASSWORD = 'E2ePassword15!';
 
 test.describe('Journey 15: Crashed-agent recovery', () => {
-  test('stop → delete works after agent is started', async ({ page, request }) => {
+  test('delete works after agent is started', async ({ page, request }) => {
     await registerUser(page, EMAIL, PASSWORD, 'E2E User J15');
 
     const token = await page.evaluate(() => localStorage.getItem('hb_session_token'));
@@ -46,21 +43,7 @@ test.describe('Journey 15: Crashed-agent recovery', () => {
     });
     expect(startRes.status()).toBe(202);
 
-    // Delete must be rejected while agent is not stopped
-    const delWhileStarting = await request.delete(`/api/agents/${agentId}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(delWhileStarting.status()).toBe(409);
-
-    // Stop the agent — should work from 'starting' (and from any non-stopped state,
-    // including 'crashed', which is validated by the API unit tests)
-    const stopRes = await request.post(`/api/agents/${agentId}/stop`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(stopRes.status()).toBe(200);
-    expect(await stopRes.json()).toEqual({ status: 'stopped' });
-
-    // Now delete should succeed
+    // Delete shuts down a non-stopped agent first, then removes it
     const delRes = await request.delete(`/api/agents/${agentId}`, {
       headers: { Authorization: `Bearer ${token}` },
     });
