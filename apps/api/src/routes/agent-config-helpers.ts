@@ -655,6 +655,29 @@ export function validateMaxHoldDurationInvariant(params: {
 }
 
 /**
+ * Capital and risk limits for a save that does not touch the trading profile. The agent row has no capital or risk
+ * columns, so these come from the unifiedConfig snapshot that an unbound agent is read from.
+ */
+export function localCapitalAndRisk(unifiedConfig: unknown): {
+  capital: string | null;
+  risk: { dailyMaxLossPct?: number | null; maxDrawdownPct?: number | null };
+} {
+  const uc = unifiedConfig !== null && typeof unifiedConfig === 'object' ? unifiedConfig as Record<string, unknown> : {};
+  const risk = uc['risk'] !== null && typeof uc['risk'] === 'object' ? uc['risk'] as Record<string, unknown> : {};
+  const toNumber = (value: unknown): number | null => {
+    const parsedValue = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+    return value === '' || value === null || !Number.isFinite(parsedValue) ? null : parsedValue;
+  };
+  return {
+    capital: typeof uc['capital'] === 'string' ? uc['capital'] : null,
+    risk: {
+      dailyMaxLossPct: toNumber(risk['dailyMaxLossPct']),
+      maxDrawdownPct: toNumber(risk['maxDrawdownPct']),
+    },
+  };
+}
+
+/**
  * Validate that dailyLossLimit and maxDrawdownPct require capital.
  *
  * The risk gate enforces daily loss as a percentage of equity (dailyMaxLossPct)

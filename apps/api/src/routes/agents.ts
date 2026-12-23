@@ -116,6 +116,7 @@ import {
   resolveNotificationPolicy,
   validateAgentModelPolicy,
   validateDailyLossRequiresCapital,
+  localCapitalAndRisk,
   validateMaxHoldDurationInvariant,
   isTradingProfileEdit,
   localOnlyProfileWriter,
@@ -1838,7 +1839,12 @@ export async function agentRoutes(
     }
 
     const preparedPatchPriorConnections = await loadActiveTradingProfileConnections(db, id);
-    const preparedPatchPriorProfiles = typeof stagedProfileReconciliationSaga.readCurrentProfiles === 'function'
+    // Decided before anything is read from Traderton or filled into parsed.data below. Also decides the profile saga and the paused refusal.
+    const existingSkillIds = await listSkillIdsForAgent(db, id);
+    const mergedSkillIds = parsed.data.skillIds ?? existingSkillIds;
+    const tradingEdit = isTradingProfileEdit(parsed.data, existingSkillIds, mergedSkillIds);
+    // Only a trading save reads the Traderton profile. Any other save leaves it unread.
+    const preparedPatchPriorProfiles = tradingEdit && typeof stagedProfileReconciliationSaga.readCurrentProfiles === 'function'
       ? await stagedProfileReconciliationSaga.readCurrentProfiles(
         request.userId,
         id,
@@ -1850,10 +1856,15 @@ export async function agentRoutes(
       ? preparedPatchPriorProfiles.get(selectedProfile.venueAccountId)
       : undefined;
 
-    // The selected remote profile is the sole source for effective enforcement input.
-    const effectiveCapitalForCheck = parsed.data.capital !== undefined ? parsed.data.capital : currentProfile?.capital;
-    const preMergeRisk = (parsed.data.risk ?? currentProfile?.riskPosture ?? {}) as Record<string, unknown>;
-    const capitalIssues = validateDailyLossRequiresCapital({
+    // A trading save validates against the selected remote profile. Any other save leaves capital and risk unchanged,
+    // so it validates against the local snapshot.
+    const stored = tradingEdit
+      ? { capital: currentProfile?.capital, risk: currentProfile?.riskPosture }
+      : localCapitalAndRisk(agent.unifiedConfig);
+    const effectiveCapitalForCheck = parsed.data.capital !== undefined ? parsed.data.capital : stored.capital;
+    const preMergeRisk = (parsed.data.risk ?? stored.risk ?? {}) as Record<string, unknown>;
+    // A bound agent's unifiedConfig is stale, and a non-trading save cannot change remote capital or risk, so skip the check.
+    const capitalIssues = selectedProfile && !tradingEdit ? [] : validateDailyLossRequiresCapital({
       dailyMaxLossPct: preMergeRisk['dailyMaxLossPct'] != null ? preMergeRisk['dailyMaxLossPct'] as string | number : undefined,
       maxDrawdownPct: preMergeRisk['maxDrawdownPct'] != null ? Number(preMergeRisk['maxDrawdownPct']) : null,
       capital: effectiveCapitalForCheck,
@@ -1872,10 +1883,6 @@ export async function agentRoutes(
 
     // Re-derive toolPolicy from the effective skillIds — same logic as the create path —
     // so that capability grants stay consistent whenever skills are added or removed via PATCH.
-    const existingSkillIds = await listSkillIdsForAgent(db, id);
-    const mergedSkillIds = parsed.data.skillIds ?? existingSkillIds;
-    // Read before the handler fills derived trading fields into parsed.data below. Decides the profile saga and the paused refusal.
-    const tradingEdit = isTradingProfileEdit(parsed.data, existingSkillIds, mergedSkillIds);
     if (tradingEdit && agent.status === 'paused') {
       return reply.status(409).send(tradingEditWhilePausedPayload());
     }

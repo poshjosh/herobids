@@ -1973,6 +1973,97 @@ describe('agent routes config update (PATCH /agents/:id)', () => {
     expect(stagedSaga.executeStaged).toHaveBeenCalledTimes(1);
   });
 
+  it('does not read the Traderton profile on a non-trading PATCH, so a failing trading read cannot block it', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null }],
+      activeLinkRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'stopped', skillIds: [], name: 'renamed', prompt: 'p' }],
+    });
+    const stagedSaga = makeStagedProfileSaga(db);
+    stagedSaga.readCurrentProfiles.mockRejectedValue(new Error('Traderton unavailable'));
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { name: 'renamed' } });
+
+    expect(res.statusCode).toBe(200);
+    expect(stagedSaga.readCurrentProfiles).not.toHaveBeenCalled();
+    expect(stagedSaga.executeStaged).not.toHaveBeenCalled();
+    expect(updateSets).toContainEqual(expect.objectContaining({ name: 'renamed' }));
+  });
+
+  it('checks a non-trading PATCH capital limit against the local snapshot, not the remote profile', async () => {
+    const { agentRoutes } = await import('./agents.js');
+    const { db } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null, unifiedConfig: { risk: { dailyMaxLossPct: 2 } } }],
+    });
+    const stagedSaga = makeStagedProfileSaga(db);
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { name: 'renamed' } });
+
+    // The local snapshot has a daily loss limit but no capital, so the save is refused even though the remote profile is never read.
+    expect(res.statusCode).toBe(400);
+    expect(res.json().details).toEqual([expect.objectContaining({ path: ['dailyMaxLossPct'] })]);
+    expect(stagedSaga.readCurrentProfiles).not.toHaveBeenCalled();
+  });
+
+  it('ignores a remote capital shortfall on a non-trading PATCH when the local snapshot passes', async () => {
+    vi.mocked(loadActiveTradingProfileConnections).mockResolvedValue([
+      { connectionId: 'connection-1', venueAccountId: 'venue-1', active: true, ready: true, isDefault: true },
+    ]);
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null, unifiedConfig: { capital: '2500', risk: { dailyMaxLossPct: 2 } } }],
+      activeLinkRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'stopped', skillIds: [], name: 'renamed', prompt: 'p' }],
+    });
+    const stagedSaga = makeStagedProfileSaga(db, {
+      remoteProfiles: new Map([['venue-1', {
+        actorId: 'agent-1', venueAccountId: 'venue-1', capital: null, riskPosture: { dailyMaxLossPct: 2 },
+        executionDefaults: { mode: 'paper' }, scanMode: null, creatorStrategy: null,
+      }]]),
+    });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { name: 'renamed' } });
+
+    expect(res.statusCode).toBe(200);
+    expect(stagedSaga.readCurrentProfiles).not.toHaveBeenCalled();
+    expect(updateSets).toContainEqual(expect.objectContaining({ name: 'renamed' }));
+  });
+
+  it('does not refuse a non-trading PATCH on a bound agent whose stored snapshot has a daily loss limit but no capital', async () => {
+    vi.mocked(loadActiveTradingProfileConnections).mockResolvedValue([
+      { connectionId: 'connection-1', venueAccountId: 'venue-1', active: true, ready: true, isDefault: true },
+    ]);
+    const { agentRoutes } = await import('./agents.js');
+    const { db, updateSets } = buildDb({
+      agentRows: [{ id: 'agent-1', status: 'stopped', userId: TEST_USER_ID, skillIds: [], toolPolicy: null, unifiedConfig: { risk: { dailyMaxLossPct: 2 } } }],
+      activeLinkRows: [{ id: 'agent-1', userId: TEST_USER_ID, status: 'stopped', skillIds: [], name: 'renamed', prompt: 'p' }],
+    });
+    const stagedSaga = makeStagedProfileSaga(db, {
+      remoteProfiles: new Map([['venue-1', {
+        actorId: 'agent-1', venueAccountId: 'venue-1', capital: '2500', riskPosture: { dailyMaxLossPct: 2 },
+        executionDefaults: { mode: 'paper' }, scanMode: null, creatorStrategy: null,
+      }]]),
+    });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentRoutes(app, db, makePlansConfig(), undefined, undefined, undefined, undefined, undefined, undefined, stagedSaga.saga);
+
+    const res = await app.inject({ method: 'PATCH', url: '/agents/agent-1', payload: { name: 'renamed' } });
+
+    // The stored snapshot is stale for a bound agent, so its missing capital must not refuse a save that cannot change capital or risk.
+    expect(res.statusCode).toBe(200);
+    expect(stagedSaga.readCurrentProfiles).not.toHaveBeenCalled();
+    expect(updateSets).toContainEqual(expect.objectContaining({ name: 'renamed' }));
+  });
+
   it('rejects reserved Telegram broadcast names on update', async () => {
     const { agentRoutes } = await import('./agents.js');
     const { db } = buildDb({

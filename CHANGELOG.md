@@ -13,9 +13,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - Pause and Resume keep the workspace files; Stop and restart clear them. Trading settings cannot be changed while an agent is paused; stop the agent to change them.
 - Mechanical strategy params are now required to set `stopLossPct`, `takeProfitPct` and `positionSize`, and `intervalMs` is no longer a mechanical param (it stays for DCA). The `create_bot`, `adjust_bot_config` and `get_schema` contracts document `indicators` and `sentiment`. Schema versions for `create_bot.config.strategy` and `adjust_bot_config` are bumped to `1.1.0`.
+- Saving a change that does not touch trading settings no longer contacts the trading service. Such saves also work while the trading service is unavailable.
 
 ### Fixed
 - An in-place agent update (`POST /agents/:id/update`) now also moves the agent's system skills (`file-management`, `browser`, `web-access` and the others) to their current revisions, so tools added to a system skill, such as `download_agent_document` (v0.14.0), reach agents created earlier. User-authored and external skills stay pinned, and the previous pins are restored when the update fails before the switch, is cancelled or rolls back. See `docs/tech/agents/agent-updates-operator-guide.md`.
+- Changing an agent's style from the older edit route now reaches its trading profile.
+
+### Known issues
+- A trading profile change can rebuild a running trading actor, which closes its private stream and stops the agent. Pausing an agent and then editing trading settings is refused, but other routes that change the profile can still trigger it. Fix tracked in the Traderton repository.
 
 ## v0.14.0 - 2026-12-07
 ### Added

@@ -37,7 +37,7 @@ import { resolvePlanAgentEntitlements, resolvePlanSkillEntitlements } from '../p
 import {
   loadActiveTradingProfileConnections,
 } from '../agents/trading-profile-reconciliation-adapter.js';
-import { selectExecutionBinding } from '../agents/trading-profile-reconciliation.js';
+import { selectExecutionBinding, type TypedTradingProfile } from '../agents/trading-profile-reconciliation.js';
 import type { TradingProfileReconciliationSaga } from '../agents/trading-profile-reconciliation-saga.js';
 import { TradingProfileCeilingViolationError, TradingProfileScanValidationError } from '../agents/trading-profile-reconciliation-saga.js';
 import { deriveTradingProfileFields } from '../agents/trading-profile-fields.js';
@@ -77,6 +77,7 @@ import {
   nullablePositiveIntegerSchema,
   resolveExecutionModeForSkills,
   validateDailyLossRequiresCapital,
+  localCapitalAndRisk,
   validateAgentModelPolicy,
   validateConnectionRequirement,
   hasSkillCapabilityFamily,
@@ -257,30 +258,40 @@ export async function agentInteractivityRoutes(
       });
     }
 
-    if (!profileReconciliationSaga) {
+    const existingSkillIds = await listSkillIdsForAgent(id);
+    const mergedSkillIds = parsed.data.skillIds ?? existingSkillIds;
+    const tradingEdit = isTradingProfileEdit(parsed.data, existingSkillIds, mergedSkillIds);
+    // Only a trading save needs Traderton. A non-trading save never reads it, so Traderton being down cannot block it.
+    const tradingSaga = tradingEdit ? profileReconciliationSaga : undefined;
+    if (tradingEdit && !tradingSaga) {
       return reply.status(503).send({ error: 'precondition.not_ready', message: 'Trading service is unavailable — the agent was not updated.' });
     }
     const priorProfileConnections = await loadActiveTradingProfileConnections(db, id);
-    const profiles = await profileReconciliationSaga.readCurrentProfiles(request.userId, id, priorProfileConnections);
+    const profiles = tradingSaga
+      ? await tradingSaga.readCurrentProfiles(request.userId, id, priorProfileConnections)
+      : new Map<string, TypedTradingProfile>();
     const selectedBinding = selectExecutionBinding(priorProfileConnections);
     const selectedProfile = selectedBinding
       ? profiles.get(selectedBinding.venueAccountId)
       : undefined;
 
-    const capitalIssues = validateDailyLossRequiresCapital({
-      dailyMaxLossPct: selectedProfile?.riskPosture?.dailyMaxLossPct,
+    // A trading save validates against the selected remote profile. Any other save leaves capital and risk unchanged,
+    // so it validates against the local snapshot.
+    const localCapital = localCapitalAndRisk(agent.unifiedConfig);
+    // A bound agent's unifiedConfig is stale, and a non-trading save cannot change remote capital or risk, so skip the check.
+    const capitalIssues = selectedBinding && !tradingEdit ? [] : validateDailyLossRequiresCapital({
+      dailyMaxLossPct: tradingEdit ? selectedProfile?.riskPosture?.dailyMaxLossPct : localCapital.risk.dailyMaxLossPct,
       maxDrawdownPct: parsed.data.maxDrawdownPct !== undefined
         ? parsed.data.maxDrawdownPct
-        : selectedProfile?.riskPosture?.maxDrawdownPct,
-      capital: parsed.data.capital !== undefined ? parsed.data.capital : selectedProfile?.capital,
+        : (tradingEdit ? selectedProfile?.riskPosture?.maxDrawdownPct : localCapital.risk.maxDrawdownPct),
+      capital: parsed.data.capital !== undefined
+        ? parsed.data.capital
+        : (tradingEdit ? selectedProfile?.capital : localCapital.capital),
     });
     if (capitalIssues.length > 0) {
       return reply.status(400).send({ error: 'validation_error', details: capitalIssues });
     }
 
-    const existingSkillIds = await listSkillIdsForAgent(id);
-    const mergedSkillIds = parsed.data.skillIds ?? existingSkillIds;
-    const tradingEdit = isTradingProfileEdit(parsed.data, existingSkillIds, mergedSkillIds);
     if (tradingEdit && agent.status === 'paused') {
       return reply.status(409).send(tradingEditWhilePausedPayload());
     }
@@ -394,7 +405,7 @@ export async function agentInteractivityRoutes(
       updatedAt: new Date(),
     };
     // Only a trading edit touches the trading profile. Any other edit writes the agent row alone.
-    const profileWriter = tradingEdit ? profileReconciliationSaga : localOnlyProfileWriter(db);
+    const profileWriter = tradingSaga ?? localOnlyProfileWriter(db);
     try {
       await profileWriter.executeStaged({
         ownerId: request.userId,
@@ -402,14 +413,13 @@ export async function agentInteractivityRoutes(
         localMutationId: crypto.randomUUID(),
         assertBeforeApply: tradingEdit ? pausedTradingEditGuard(db, id, request.userId) : undefined,
         preparePlannerInput: async () => {
-          // This PUT surface does not change capabilityMode/hybridMode/technical/
-          // style, so the scan config is the agent's current one — derive it and
-          // re-assert it (herobids is the source of truth) rather than trusting
-          // whatever traderton returned.
+          // This PUT surface does not change capabilityMode/hybridMode/technical, so the scan config
+          // is the agent's current one — derive it and re-assert it (herobids is the source of truth)
+          // rather than trusting whatever traderton returned. The style is the one being saved.
           const proposedProfiles = new Map([...profiles].map(([venueAccountId, profile]) => {
             const { changes, scanConfig } = deriveTradingProfileFields({
               unifiedConfig: (agent.unifiedConfig as UnifiedAgentConfig | null) ?? null,
-              style: agent.style ?? null,
+              style: parsed.data.style !== undefined ? (parsed.data.style ?? null) : (agent.style ?? null),
               preserveUnspecified: true,
               overrides: {
                 capital: agentUpdates.capital,

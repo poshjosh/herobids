@@ -313,6 +313,103 @@ describe('PUT /agents/:id', () => {
     expect(db.update).toHaveBeenCalled();
   });
 
+  it('reads no Traderton profile on a non-trading PUT', async () => {
+    const db = buildAgentDb({ ...stubAgent, skillIds: [] });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentInteractivityRoutes(app, db, buildMockRedis());
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/agents/${AGENT_ID}`,
+      payload: { name: 'Updated', prompt: 'New prompt' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(readCurrentProfiles).not.toHaveBeenCalled();
+  });
+
+  it('returns 200 on a non-trading PUT when the trading service is unavailable', async () => {
+    const db = buildAgentDb({ ...stubAgent, skillIds: [] });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await registerAgentInteractivityRoutes(app, skipActiveUpdateLookups(db), buildMockRedis());
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/agents/${AGENT_ID}`,
+      payload: { name: 'Updated', prompt: 'New prompt' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(db.update).toHaveBeenCalled();
+  });
+
+  it('still returns 503 on a trading PUT when the trading service is unavailable, and writes nothing', async () => {
+    const db = buildAgentDb({ ...stubAgent, skillIds: [] });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await registerAgentInteractivityRoutes(app, skipActiveUpdateLookups(db), buildMockRedis());
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/agents/${AGENT_ID}`,
+      payload: { name: 'Updated', prompt: 'New prompt', capital: '1000' },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toMatchObject({ error: 'precondition.not_ready' });
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it('checks a non-trading PUT capital limit against the local snapshot for an unbound agent', async () => {
+    // No active connections, so the agent is unbound and its unifiedConfig snapshot is the source of truth.
+    const db = buildAgentDb({ ...stubAgent, skillIds: [], unifiedConfig: { risk: { dailyMaxLossPct: 2 } } });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentInteractivityRoutes(app, db, buildMockRedis());
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/agents/${AGENT_ID}`,
+      payload: { name: 'Updated', prompt: 'New prompt' },
+    });
+
+    // The remote profile has capital, but the local snapshot does not, so the save is refused.
+    expect(response.statusCode).toBe(400);
+    expect(response.json().details).toEqual([expect.objectContaining({ path: ['dailyMaxLossPct'] })]);
+    expect(readCurrentProfiles).not.toHaveBeenCalled();
+  });
+
+  it('passes the submitted style into the profile build on a stopped agent', async () => {
+    currentProfiles = new Map([['venue-account-1', {
+      actorId: AGENT_ID, venueAccountId: 'venue-account-1', capital: '1000', riskPosture: null, executionDefaults: { mode: 'paper' as const },
+    }]]);
+    vi.mocked(loadActiveTradingProfileConnections).mockResolvedValue([{
+      connectionId: 'connection-1', venueAccountId: 'venue-account-1', active: true, ready: true,
+    }]);
+    const db = buildAgentDb({
+      ...stubAgent,
+      style: 'balanced',
+      skillIds: ['traderton/skills/crypto-trading'],
+      unifiedConfig: { allowedPresets: { allowed: [] } },
+    });
+    const app = Fastify();
+    decorateWithAuth(app);
+    await agentInteractivityRoutes(app, db, buildMockRedis());
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/agents/${AGENT_ID}`,
+      payload: { name: 'My Agent', prompt: 'Trade BTC aggressively', style: 'bold' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const built = stagedPlannerInputs[0] as { proposed: { profiles: Map<string, { presetPolicy: { styleTier: string } | null }> } };
+    // 'bold' maps to the premium preset tier; the stored 'balanced' would map to standard.
+    expect(built.proposed.profiles.get('venue-account-1')?.presetPolicy?.styleTier).toBe('premium');
+  });
+
   it('uses selected remote capital and risk posture when validating a risk overlay', async () => {
     currentProfiles = new Map([['venue-account-1', {
       actorId: AGENT_ID,
