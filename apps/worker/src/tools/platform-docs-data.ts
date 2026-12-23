@@ -307,7 +307,7 @@ Agent states:
 Lifecycle actions:
 - Start: Transitions from stopped → starting → active
 - Pause: Transitions to paused (takes effect by the next scheduled tick)
-- Resume: Transitions from paused → active (takes effect within the operator-configured pause poll interval). With pending edits, resume first rebuilds the agent (the update path, workspace kept) and shows "applying your edits". The user can instead use "Resume without applying edits", which keeps the edits pending. A paused agent with no running container cannot apply pending edits: stop it and start it again.
+- Resume: Transitions from paused → active (takes effect within the operator-configured pause poll interval). With pending edits, resume first rebuilds the agent (the update path, workspace kept) and shows "applying your edits". If the rebuild fails, the agent stays paused and the edits stay pending: retry the resume. A paused agent with no running container cannot apply pending edits: stop it and start it again.
 - Stop: Transitions from any running state → stopped. Clears workspace files
 - Restart: Stop then start. Clears workspace files
 - Update: The user moves a running agent to the latest agent version from its page in the web app. Workspace files are kept. Stopped and crashed agents cannot be updated
@@ -1417,7 +1417,7 @@ When a newer version of the agent software is available, open your agent's page 
 
 ## Can I edit my agent while it is paused?
 
-Yes. The agent stays paused. Trading profile changes apply immediately. Other changes apply when you resume: the agent is rebuilt on the current or latest image, keeps its workspace files, and then resumes. If the rebuild fails, the agent stays paused and your edits stay pending. Retry the resume, or use **Resume without applying edits** to resume on the old version and keep the edits pending.
+Yes. The agent stays paused. Trading profile changes apply immediately. Other changes apply when you resume: the agent is rebuilt on the current or latest image, keeps its workspace files, and then resumes. If the rebuild fails, the agent stays paused and your edits stay pending. Retry the resume to apply them.
 
 If a paused agent has no running container, it cannot apply pending edits. Stop it and start it again to apply them.
 

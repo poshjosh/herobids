@@ -324,11 +324,6 @@ export function AgentDetails({ agentId }: { agentId: string }) {
                 {applyingEdits ? intl.formatMessage({ id: 'agents.detail.applyingEdits' }) : intl.formatMessage({ id: 'agents.detail.resume' })}
               </Button>
             )}
-            {agent.status === 'paused' && agent.hasPendingConfigChanges && agent.pauseState?.requestedBy === 'user' && (
-              <Button variant="secondary" onClick={() => resumeMutation.mutate(true)} disabled={resumeMutation.isPending || applyingEdits}>
-                {intl.formatMessage({ id: 'agents.detail.resumeWithoutEdits' })}
-              </Button>
-            )}
             {agentUpdate.action !== 'hidden' && (
               <>
                 <Button
